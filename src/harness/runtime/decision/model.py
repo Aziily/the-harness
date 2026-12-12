@@ -7,6 +7,7 @@ harness content parts (`input_text`, `input_image`).
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import hashlib
 from http.client import HTTPException
 import json
 import os
@@ -57,14 +58,15 @@ class ChatReply:
 # [verifier]). Documentation; ChatModel reads them.
 MODEL_KEYS = {
     "service": "a service of the deploy instead of a hosted model: its client config, with this role's keys on top",
-    "backend": "openrouter (default), openai_chat (any OpenAI-compatible server), or acp: an agent that runs its "
+    "backend": "openrouter (default), openai_chat (any OpenAI-compatible Chat Completions server), "
+               "openai_responses (OpenAI Responses API / Open Responses /v1/responses), or acp: an agent that runs its "
                "own turns (AgentChoice), which only a conversation's agent can be",
     "agent": "acp: the agent, acp:<id> as the-harness agents list names it",
     "mode": "acp: the agent's session mode (default: the first it offers that asks before it acts)",
     "model_options": "acp: extra session/set_config_option values ({config_id: value}, e.g. context, fast, thinking)",
     "model": "the model id",
-    "base_url": "openai_chat: the server's URL, e.g. http://127.0.0.1:8800/v1",
-    "base_url_env": "openai_chat: environment variable holding the server URL; overrides base_url when set",
+    "base_url": "openai_chat / openai_responses: the server's URL, e.g. http://127.0.0.1:8800/v1",
+    "base_url_env": "openai_chat / openai_responses: environment variable holding the server URL; overrides base_url when set",
     "api_key_env": "the environment variable that holds the key (default OPENROUTER_API_KEY for openrouter)",
     "reasoning_effort": "the model provider’s reasoning option ID (effort_fields); omit to use its default",
     "max_output_tokens": "tokens per reply, reasoning included on OpenRouter (default: 16384, or 32768 for medium "
@@ -172,18 +174,37 @@ def effort_levels(backend: str, base_url, model: str) -> list:
 
 
 CHAT_COMPLETIONS = "/chat/completions"
+RESPONSES_ENDPOINT = "/responses"
 
 
-def chat_url(provider, base_url):
-    """The Chat Completions URL of a model config (backend, base_url)."""
+def endpoint_url(provider, base_url):
+    """Single source of truth for the HTTP endpoint URL of a model config (backend, base_url).
+    Shared by ChatModel and L4 network isolation (`runtime/safety/isolation.py`)."""
+    if provider == "openai_responses":
+        if not base_url:
+            raise ValueError("openai_responses requires base_url")
+        root = str(base_url).rstrip("/")
+        if root.endswith(RESPONSES_ENDPOINT):
+            return root
+        if root.endswith(CHAT_COMPLETIONS):
+            root = root[: -len(CHAT_COMPLETIONS)]
+        parts = urlsplit(root)
+        if not parts.path:
+            return root + "/v1" + RESPONSES_ENDPOINT
+        return root + RESPONSES_ENDPOINT
     if provider == "openrouter" and not base_url:
         return "https://openrouter.ai/api/v1/chat/completions"
     if not base_url:
         raise ValueError("openai_chat requires base_url")
-    root = base_url.rstrip("/")
+    root = str(base_url).rstrip("/")
     if root.endswith(CHAT_COMPLETIONS):
         return root
     return root + CHAT_COMPLETIONS
+
+
+def chat_url(provider, base_url):
+    """The completion URL of a model config (backend, base_url)."""
+    return endpoint_url(provider, base_url)
 
 
 def chat_part(part):
@@ -194,7 +215,7 @@ def chat_part(part):
     raise ValueError(f"Unsupported content part: {part['type']}")
 
 
-BUILT_IN = ("openrouter", "openai_chat")
+BUILT_IN = ("openrouter", "openai_chat", "openai_responses")
 
 
 def uses_native_tools_config(main: dict | None, runtime: dict | None = None) -> bool:
@@ -344,21 +365,23 @@ def chat_model(config: dict):
 
 
 class ChatModel:
-    """A Chat Completions client for one model role (MODEL_KEYS): OpenRouter or an
-    OpenAI-compatible server. The openrouter backend needs its key in the environment;
-    `transport` replaces the HTTP call (tests)."""
+    """A model completion client for one model role (MODEL_KEYS): OpenRouter, an
+    OpenAI-compatible Chat Completions server (`openai_chat`), or an OpenAI Responses API /
+    Open Responses server (`openai_responses`). The openrouter backend needs its key in the
+    environment; `transport` replaces the HTTP call (tests)."""
 
     def __init__(self, config: dict, transport=None):
         self.provider = config.get("backend", "openrouter")
         if self.provider not in BUILT_IN:
             raise ValueError(f"{str(config.get('agent') or self.provider).removeprefix('acp:')} works on its own and "
                              "cannot be called as a model: choose a model with an API key or a local one")
+        self.wire_protocol = "openai_responses" if self.provider == "openai_responses" else "openai_chat"
         self.model = config["model"]
         # A URL in base_url_env is resolved with the agent (config/agent.py _role).
         self.base_url = config.get("base_url")
-        if self.provider == "openai_chat" and not self.base_url:
+        if self.provider in ("openai_chat", "openai_responses") and not self.base_url:
             named = config.get("base_url_env")
-            raise ValueError(f"openai_chat requires base_url.{f' Set {named}.' if named else ''}")
+            raise ValueError(f"{self.provider} requires base_url.{f' Set {named}.' if named else ''}")
         # A self-hosted model placed on demand is started by the deploy's broker first.
         self.on_demand = config.get("on_demand")
         # What a call is estimated to cost where the provider reports none (spending.py).
@@ -369,7 +392,15 @@ class ChatModel:
             if isinstance(raw_win, (int, float)) and not isinstance(raw_win, bool) and int(raw_win) > 0
             else None
         )
-        self.url = chat_url(self.provider, self.base_url)
+        self.url = endpoint_url(self.provider, self.base_url)
+        hostname = (urlsplit(self.url).hostname or "").lower()
+        # Separate provider identity / endpoint characteristics from wire protocol internally.
+        self._is_openrouter = self.provider == "openrouter" or hostname == "openrouter.ai"
+        self._is_official_openai = hostname == "api.openai.com"
+        self.provider_id = str(
+            config.get("provider")
+            or ("openrouter" if self._is_openrouter else "openai" if self._is_official_openai else self.provider)
+        )
         self.timeout = float(config.get("timeout_seconds", 300.0))
         self.reasoning_effort = config.get("reasoning_effort")
         raw_max = config.get("max_output_tokens")
@@ -396,12 +427,20 @@ class ChatModel:
         # Set to True after a strict openai_chat gateway rejects stream_options so subsequent
         # calls on this instance omit it without incurring an extra failed round trip.
         self._omit_stream_options = False
+        # Set to True after an openai_responses endpoint explicitly rejects `include`.
+        self._omit_include = False
+        # Prefix fingerprints keyed by Responses reasoning item digest; invalidates cached
+        # reasoning items automatically whenever any earlier prefix message is mutated.
+        self._reasoning_prefix_fingerprints: dict[str, str] = {}
         self.supports_prefill = bool(config.get("supports_prefill", False))
         raw_tc = str(config.get("tool_calling") or "auto").strip().lower()
         if raw_tc not in ("auto", "native", "text"):
             raise ValueError(f"tool_calling must be 'auto', 'native', or 'text', got {raw_tc!r}")
         self.tool_calling = raw_tc
-        self.transport = transport or (sse_transport if self.stream else urllib_transport)
+        default_stream_transport = (
+            responses_sse_transport if self.wire_protocol == "openai_responses" else sse_transport
+        )
+        self.transport = transport or (default_stream_transport if self.stream else urllib_transport)
         key_env = config.get("api_key_env") or ("OPENROUTER_API_KEY" if self.provider == "openrouter" else None)
         self._api_key = os.environ.get(key_env) if key_env else None
         if self.provider == "openrouter" and not self._api_key:
@@ -417,13 +456,14 @@ class ChatModel:
         })
 
     def payload(self, system: str, messages: list[dict], *, tools: list[dict] | None = None) -> dict:
-        """The request body: `system` and the harness messages as chat messages, optional
-        OpenAI-format `tools`, intra-turn `tool_calls`/`reasoning_details` passback, the output
-        limit and extra_body fields, and on OpenRouter usage accounting and reasoning."""
+        """The request body: `system` and the harness messages as chat messages (or flat
+        Responses `input` items for `openai_responses`), optional OpenAI-format `tools`,
+        intra-turn `tool_calls`/`reasoning_details` passback, the output limit and extra_body
+        fields, and on OpenRouter usage accounting and reasoning."""
+        if self.wire_protocol == "openai_responses":
+            return self._responses_payload(system, messages, tools=tools)
         # Some models take no system message; an empty one is left out.
-        use_cache_marks = (
-            self.provider == "openrouter" or urlsplit(self.url).hostname == "openrouter.ai"
-        ) and marks_cache(self.model)
+        use_cache_marks = self._is_openrouter and marks_cache(self.model)
         converted = [{"role": "system", "content": system}] if system else []
         for message in messages:
             role = message["role"]
@@ -493,6 +533,128 @@ class ChatModel:
                                      self.max_output_tokens))
         return payload
 
+    def _responses_payload(self, system: str, messages: list[dict], *, tools: list[dict] | None = None) -> dict:
+        """Build a strictly stateless OpenAI Responses API / Open Responses (`/v1/responses`)
+        request payload with parameter isolation and prefix-mutation reasoning invalidation."""
+        prepared: list[dict] = []
+        for idx, message in enumerate(messages):
+            if message.get("role") == "assistant" and message.get("reasoning_details"):
+                raw_details = message.get("reasoning_details")
+                valid_items: list[dict] = []
+                if isinstance(raw_details, list):
+                    prefix_fp: str | None = None
+                    for item in raw_details:
+                        if not isinstance(item, dict) or item.get("type") != "reasoning":
+                            continue
+                        key = _reasoning_item_key(item)
+                        expected_fp = self._reasoning_prefix_fingerprints.get(key)
+                        if expected_fp is not None:
+                            if prefix_fp is None:
+                                prefix_fp = _prefix_fingerprint(system, messages[:idx])
+                            if prefix_fp != expected_fp:
+                                continue
+                        valid_items.append(dict(item))
+                if valid_items:
+                    prepared.append({**message, "reasoning_details": valid_items})
+                else:
+                    prepared.append({k: v for k, v in message.items() if k != "reasoning_details"})
+            else:
+                prepared.append(message)
+
+        if not supports_mid_conversation_system(self.provider, self.base_url, self.model):
+            prepared = _fold_mid_system_into_user(prepared, has_initial_system=False)
+
+        input_items: list[dict] = []
+        for message in prepared:
+            role = message["role"]
+            content = message.get("content")
+            if role == "assistant":
+                for item in message.get("reasoning_details") or ():
+                    if isinstance(item, dict) and item.get("type") == "reasoning":
+                        input_items.append(dict(item))
+                asst_content = _responses_assistant_parts(content)
+                if asst_content:
+                    input_items.append({"type": "message", "role": "assistant", "content": asst_content})
+                for tc in message.get("tool_calls") or ():
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        args_str = raw_args
+                    elif raw_args is None:
+                        args_str = "{}"
+                    else:
+                        args_str = json.dumps(raw_args, ensure_ascii=False)
+                    input_items.append({
+                        "type": "function_call",
+                        "call_id": str(tc.get("id") or ""),
+                        "name": str(fn.get("name") or ""),
+                        "arguments": args_str,
+                    })
+            elif role == "tool":
+                input_items.append({
+                    "type": "function_call_output",
+                    "call_id": str(message.get("tool_call_id") or ""),
+                    "output": _responses_tool_output_text(content),
+                })
+            else:
+                input_items.append({
+                    "type": "message",
+                    "role": role,
+                    "content": _responses_user_parts(content),
+                })
+
+        # Strict parameter isolation: never forward Chat Completions-only fields or stateful keys.
+        filtered_extra = {}
+        for key, value in self.extra_body.items():
+            if key in _RESPONSES_BLOCKED_EXTRA_KEYS:
+                continue
+            if key == "usage" and isinstance(value, dict) and set(value.keys()) == {"include"}:
+                continue
+            filtered_extra[key] = value
+
+        payload: dict = {
+            **filtered_extra,
+            "model": self.model,
+            "input": input_items,
+            "store": False,
+            "max_output_tokens": self.max_output_tokens,
+        }
+        if system:
+            payload["instructions"] = system
+        if tools:
+            payload["tools"] = _flatten_responses_tools(tools)
+        if self.stream:
+            payload["stream"] = True
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.reasoning_effort:
+            eff = str(self.reasoning_effort).strip()
+            if eff:
+                payload["reasoning"] = {"effort": eff} if eff.lower() == "none" else {"effort": eff, "summary": "auto"}
+        if (
+            self._is_official_openai
+            and self.reasoning_effort
+            and str(self.reasoning_effort).strip().lower() != "none"
+            and not self._omit_include
+            and "include" not in payload
+        ):
+            payload["include"] = ["reasoning.encrypted_content"]
+        return payload
+
+    def _record_reasoning_prefix_fingerprints(self, system: str, messages: list[dict], reasoning_details) -> None:
+        if not isinstance(reasoning_details, list) or not reasoning_details:
+            return
+        prefix_fp = _prefix_fingerprint(system, messages)
+        for item in reasoning_details:
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                key = _reasoning_item_key(item)
+                self._reasoning_prefix_fingerprints[key] = prefix_fp
+        while len(self._reasoning_prefix_fingerprints) > 64:
+            oldest = next(iter(self._reasoning_prefix_fingerprints))
+            del self._reasoning_prefix_fingerprints[oldest]
+
     def close(self) -> None:
         """Let go of what the transport holds (nothing for HTTP)."""
         close = getattr(self.transport, "close", None)
@@ -502,7 +664,9 @@ class ChatModel:
     @property
     def streams_text(self) -> bool:
         """Whether complete() can hand over the reply's text as it streams (on_text)."""
-        return self.stream and self.transport is sse_transport or bool(getattr(self.transport, "streams_text", False))
+        return (
+            self.stream and self.transport in (sse_transport, responses_sse_transport)
+        ) or bool(getattr(self.transport, "streams_text", False))
 
     def complete(self, system: str, messages: list[dict], on_text=None, *,
                  cancellation=None, tools: list[dict] | None = None) -> ChatReply:
@@ -526,10 +690,16 @@ class ChatModel:
             and "stream_options" not in self.extra_body
             and "stream_options" in payload
         )
+        auto_include = (
+            self.wire_protocol == "openai_responses"
+            and not self._omit_include
+            and "include" not in self.extra_body
+            and "include" in payload
+        )
         headers = {"authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         # Explicit OpenRouter backends include relays; compatible clients can also
         # target OpenRouter directly. Match the hostname, never URL substrings.
-        if self.provider == "openrouter" or urlsplit(self.url).hostname == "openrouter.ai":
+        if self._is_openrouter:
             headers.update({"http-referer": "https://harness.lmms-lab.com/",
                             "x-openrouter-title": "the-harness"})
         started = time.perf_counter()
@@ -555,7 +725,7 @@ class ChatModel:
             try:
                 body = self.transport(self.url, headers, payload, self.timeout,
                                       **({"cancellation": cancellation} if cancellation is not None
-                                         and (self.transport in (sse_transport, urllib_transport)
+                                         and (self.transport in (sse_transport, responses_sse_transport, urllib_transport)
                                               or getattr(self.transport, "cancellable", False)) else {}),
                                       **({"on_text": on_text} if on_text is not None and self.streams_text else {}))
             except Exception as error:
@@ -573,12 +743,59 @@ class ChatModel:
                     attempt -= 1
                     immediate_retry = True
                     continue
+                if (
+                    auto_include
+                    and ("Provider HTTP 400" in error_text or "Provider HTTP 422" in error_text)
+                    and _is_include_rejected(error_text)
+                ):
+                    self._omit_include = True
+                    auto_include = False
+                    payload = {k: v for k, v in payload.items() if k != "include"}
+                    attempt -= 1
+                    immediate_retry = True
+                    continue
+                if (
+                    self.wire_protocol == "openai_responses"
+                    and ("Provider HTTP 404" in error_text or "Provider HTTP 405" in error_text)
+                ):
+                    error_text = (
+                        f"{error_text}\nThis endpoint may not support the OpenAI Responses API "
+                        '(/v1/responses); set backend = "openai_chat" if it only supports '
+                        "/v1/chat/completions."
+                    )
                 last_error = RuntimeError(redact(error_text, self._api_key))
                 if getattr(error, "retryable", True) is False:
                     raise last_error from None
                 if "Provider HTTP 4" in error_text and "HTTP 429" not in error_text:
                     raise last_error from None  # a client error will not pass on retry
                 continue
+            if self.wire_protocol == "openai_responses":
+                if isinstance(body, dict) and (body.get("error") or str(body.get("status") or "").lower() == "failed"):
+                    detail = body.get("error") or {"message": "response failed"}
+                    code = str(detail.get("code") or "").strip().lower() if isinstance(detail, dict) else ""
+                    text = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
+                    if auto_include and _is_include_rejected(str(detail)):
+                        self._omit_include = True
+                        auto_include = False
+                        payload = {k: v for k, v in payload.items() if k != "include"}
+                        attempt -= 1
+                        immediate_retry = True
+                        continue
+                    last_error = RuntimeError(f"{self.provider} error: {redact(text, self._api_key)}")
+                    if code in _NON_RETRYABLE_RESPONSES_ERRORS:
+                        raise last_error from None
+                    continue
+                if not isinstance(body, dict) or ("output" not in body and "output_text" not in body and "status" not in body):
+                    last_error = ValueError("Expected Responses API payload with 'output' or 'status'")
+                    continue
+                reply = _normalize_responses_reply(
+                    body,
+                    tools=tools,
+                    started=started,
+                    context_window=self.context_window,
+                )
+                self._record_reasoning_prefix_fingerprints(system, messages, reply.reasoning_details)
+                return reply
             if isinstance(body, dict) and body.get("error"):
                 detail = body["error"]
                 text = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
@@ -627,11 +844,289 @@ class ChatModel:
 
 
 _STREAM_OPTIONS_REJECTED = re.compile(r"stream_options|include_usage", re.IGNORECASE)
+_INCLUDE_REJECTED = re.compile(
+    r"reasoning\.encrypted_content"
+    r"|['\"`]include['\"`]"
+    r"|(?:unknown|unsupported|invalid|unrecognized)\s+(?:parameter|field|argument)[^.\n]*\binclude\b"
+    r"|\binclude\b[^.\n]*(?:not supported|unsupported|unknown|unrecognized|invalid|not allowed)",
+    re.IGNORECASE,
+)
+_RESPONSES_BLOCKED_EXTRA_KEYS = frozenset({
+    "max_tokens",
+    "max_completion_tokens",
+    "stream_options",
+    "cache_control",
+    "previous_response_id",
+    "store",
+})
+_NON_RETRYABLE_RESPONSES_ERRORS = frozenset({
+    "invalid_request_error",
+    "invalid_prompt",
+    "context_length_exceeded",
+    "content_filter",
+    "model_not_found",
+    "authentication_error",
+    "permission_error",
+})
 
 
 def _is_stream_options_rejected(detail: str) -> bool:
     """Whether an error message indicates the endpoint rejected `stream_options`."""
     return bool(_STREAM_OPTIONS_REJECTED.search(detail or ""))
+
+
+def _is_include_rejected(detail: str) -> bool:
+    """Whether an error message indicates the endpoint explicitly rejected `include`."""
+    return bool(_INCLUDE_REJECTED.search(detail or ""))
+
+
+def _prefix_fingerprint(system: str, prefix_messages: list[dict]) -> str:
+    """Lightweight deterministic digest of the message prefix preceding a reasoning item."""
+    raw = json.dumps(
+        {"system": system, "messages": prefix_messages},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _reasoning_item_key(item: dict) -> str:
+    """Stable digest identifying a Responses `reasoning` item for prefix-fingerprint tracking."""
+    raw = json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _flatten_responses_tools(tools: list[dict]) -> list[dict]:
+    """Flatten Chat Completions tool schemas into Responses API top-level function definitions."""
+    flattened: list[dict] = []
+    for tool in tools or ():
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+            fn = tool["function"]
+            entry: dict = {"type": "function", "name": fn.get("name", "")}
+            if fn.get("description") is not None:
+                entry["description"] = fn["description"]
+            if fn.get("parameters") is not None:
+                entry["parameters"] = fn["parameters"]
+            if "strict" in fn:
+                entry["strict"] = fn["strict"]
+            elif "strict" in tool:
+                entry["strict"] = tool["strict"]
+            flattened.append(entry)
+        else:
+            flattened.append(dict(tool))
+    return flattened
+
+
+def _responses_user_parts(content):
+    """Convert harness user/system message content to Responses `input_text`/`input_image` parts."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts: list[dict] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype in ("input_text", "text"):
+            parts.append({"type": "input_text", "text": str(part.get("text") or "")})
+        elif ptype == "input_image":
+            img = {"type": "input_image", "image_url": part["image_url"]}
+            if part.get("detail"):
+                img["detail"] = part["detail"]
+            parts.append(img)
+        elif ptype == "image_url":
+            raw_img = part.get("image_url")
+            url = raw_img.get("url") if isinstance(raw_img, dict) else raw_img
+            img = {"type": "input_image", "image_url": url}
+            if isinstance(raw_img, dict) and raw_img.get("detail"):
+                img["detail"] = raw_img["detail"]
+            parts.append(img)
+        else:
+            raise ValueError(f"Unsupported content part: {ptype}")
+    non_empty = [p for p in parts if not (p.get("type") == "input_text" and p.get("text") == "")]
+    if non_empty:
+        parts = non_empty
+    return parts if parts else ""
+
+
+def _responses_assistant_parts(content):
+    """Convert harness assistant message content to Responses assistant `output_text` or string."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts: list[dict] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype in ("output_text", "input_text", "text"):
+            text = str(part.get("text") or "")
+            if text:
+                parts.append({"type": "output_text", "text": text})
+    return parts
+
+
+def _responses_tool_output_text(content) -> str:
+    """Convert a `role: "tool"` message's content into the string `output` for `function_call_output`."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("text")]
+        return "\n".join(chunks)
+    return str(content)
+
+
+def _normalize_responses_tool_calls(calls) -> list[dict]:
+    """Normalize Responses `function_call` items into standard OpenAI replay shape with `id = call_id`."""
+    out: list[dict] = []
+    for idx, call in enumerate(calls or ()):
+        if not isinstance(call, dict):
+            continue
+        name = str(call.get("name") or "").strip()
+        raw_args = call.get("arguments")
+        if isinstance(raw_args, str):
+            args_str = raw_args
+        elif raw_args is None:
+            args_str = "{}"
+        else:
+            args_str = json.dumps(raw_args, ensure_ascii=False)
+        call_id = str(call.get("call_id") or call.get("id") or f"call_{idx}")
+        out.append({
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": args_str},
+        })
+    return out
+
+
+def _normalize_responses_reply(
+    body: dict,
+    *,
+    tools: list[dict] | None,
+    started: float,
+    context_window: int | None,
+) -> ChatReply:
+    """Normalize a Responses API JSON body (from either streaming or non-streaming) into `ChatReply`."""
+    status = str(body.get("status") or "completed").strip().lower()
+    text_parts: list[str] = []
+    refusal_parts: list[str] = []
+    reasoning_summaries: list[str] = []
+    reasoning_items: list[dict] = []
+    raw_function_calls: list[dict] = []
+    annotations: list[dict] = []
+
+    for item in body.get("output") or ():
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "reasoning":
+            reasoning_items.append(dict(item))
+            item_summaries: list[str] = []
+            for summary_part in item.get("summary") or ():
+                if isinstance(summary_part, dict) and summary_part.get("text"):
+                    item_summaries.append(str(summary_part["text"]))
+                elif isinstance(summary_part, str) and summary_part:
+                    item_summaries.append(summary_part)
+            if item_summaries:
+                reasoning_summaries.extend(item_summaries)
+            else:
+                for content_part in item.get("content") or ():
+                    if isinstance(content_part, dict) and content_part.get("text"):
+                        reasoning_summaries.append(str(content_part["text"]))
+                    elif isinstance(content_part, str) and content_part:
+                        reasoning_summaries.append(content_part)
+        elif itype == "message":
+            for part in item.get("content") or ():
+                if isinstance(part, dict):
+                    ptype = part.get("type")
+                    if ptype in ("output_text", "text"):
+                        if part.get("text"):
+                            text_parts.append(str(part["text"]))
+                        for ann in part.get("annotations") or ():
+                            if isinstance(ann, dict):
+                                annotations.append(dict(ann))
+                    elif ptype == "refusal":
+                        ref_text = part.get("refusal") or part.get("text") or ""
+                        if ref_text:
+                            refusal_parts.append(str(ref_text))
+                elif isinstance(part, str) and part:
+                    text_parts.append(part)
+        elif itype == "function_call":
+            raw_function_calls.append(item)
+
+    if not text_parts and isinstance(body.get("output_text"), str) and body["output_text"]:
+        text_parts.append(body["output_text"])
+
+    incomplete_details = body.get("incomplete_details") or {}
+    incomplete_reason = (
+        str(incomplete_details.get("reason") or "").strip()
+        if isinstance(incomplete_details, dict)
+        else ""
+    )
+
+    if status == "incomplete":
+        # Never execute any function_call from an incomplete response.
+        raw_function_calls = []
+        structured_calls: list[dict] = []
+        if incomplete_reason == "max_output_tokens":
+            finish_reason = "length"
+        else:
+            finish_reason = f"incomplete:{incomplete_reason}" if incomplete_reason else "incomplete"
+    else:
+        normalized_calls = _normalize_responses_tool_calls(raw_function_calls)
+        structured_calls = normalized_calls if tools else []
+        if normalized_calls:
+            finish_reason = "tool_calls"
+        elif refusal_parts and not text_parts:
+            finish_reason = "refusal"
+        else:
+            finish_reason = "stop"
+
+    raw_text = "".join(text_parts)
+    if not raw_text and refusal_parts:
+        raw_text = "\n".join(refusal_parts)
+    text_out = raw_text if tools else (raw_text + _tool_blocks(_normalize_responses_tool_calls(raw_function_calls)))
+
+    usage = body.get("usage") or {}
+    input_details = usage.get("input_tokens_details") or {}
+    cached_tokens = input_details.get("cached_tokens") if isinstance(input_details, dict) else None
+    resolved_window = usage.get("context_window") or context_window
+
+    usage_dict: dict = {
+        "input_tokens": usage.get("input_tokens", 0),
+        "output_tokens": usage.get("output_tokens", 0),
+        "cost_usd": usage.get("cost"),
+        "finish_reason": finish_reason,
+    }
+    if cached_tokens is not None:
+        usage_dict["cached_tokens"] = cached_tokens
+    if usage.get("context_tokens") is not None:
+        usage_dict["context_tokens"] = int(usage["context_tokens"])
+    if resolved_window:
+        usage_dict["context_window"] = int(resolved_window)
+    if status == "incomplete" and incomplete_reason:
+        usage_dict["incomplete_reason"] = incomplete_reason
+    if refusal_parts:
+        usage_dict["refusal"] = "\n".join(refusal_parts)
+
+    return ChatReply(
+        text=text_out,
+        reasoning="\n".join(reasoning_summaries),
+        reasoning_details=reasoning_items or None,
+        tool_calls=structured_calls,
+        annotations=annotations,
+        usage=usage_dict,
+        response_id=body.get("id"),
+        seconds=time.perf_counter() - started,
+    )
 
 
 # Context-window overflow error detection (SSOT across TaskRun, Session, and onboarding).
@@ -859,6 +1354,205 @@ def _read_sse(lines, on_text=None):
                                      **({"tool_calls": [tools[index] for index in sorted(tools)]}
                                         if tools else {})},
                          "finish_reason": finish}]}
+
+
+def responses_sse_transport(url, headers, payload, timeout, on_text=None, *, cancellation=None):
+    """POST a streamed OpenAI Responses API (`/v1/responses`) request and assemble SSE
+    lifecycle events into the canonical non-streamed Responses JSON shape."""
+    options = {"cancellation": cancellation} if cancellation is not None else {}
+    with _provider_errors(), open_url(url, payload, headers, timeout, **options) as response:
+        return _read_responses_sse(response, on_text)
+
+
+def _read_responses_sse(lines, on_text=None) -> dict:
+    """Indexed SSE state machine for OpenAI Responses API / Open Responses streams.
+
+    Tracks in-flight output items by `output_index` (falling back to `item_id`) so parallel
+    `function_call` streams never collide or duplicate between deltas and finalized items.
+    Finalization precedence: `response.completed.response.output` > `response.output_item.done`
+    > accumulated deltas. Terminal events (`response.completed`, `response.incomplete`,
+    `response.failed`) end the stream without requiring a trailing `[DONE]` sentinel.
+    """
+    response_id = None
+    terminal_response: dict | None = None
+    terminal_status: str | None = None
+    output_items: dict[int, dict] = {}
+    finalized_items: dict[int, dict] = {}
+    item_id_to_index: dict[str, int] = {}
+
+    def _resolve_index(chunk: dict, item: dict | None = None) -> int:
+        raw_idx = chunk.get("output_index")
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+            item_id = (item or {}).get("id") or chunk.get("item_id")
+            if item_id:
+                item_id_to_index[str(item_id)] = raw_idx
+            return raw_idx
+        item_id = (item or {}).get("id") or chunk.get("item_id")
+        if item_id and str(item_id) in item_id_to_index:
+            return item_id_to_index[str(item_id)]
+        next_idx = (max(output_items.keys(), default=-1) + 1)
+        if item_id:
+            item_id_to_index[str(item_id)] = next_idx
+        return next_idx
+
+    def _ensure_content_part(item: dict, content_index: int, part_type: str = "output_text") -> dict:
+        parts = item.setdefault("content", [])
+        while len(parts) <= content_index:
+            parts.append({"type": part_type, "text": ""})
+        if not isinstance(parts[content_index], dict):
+            parts[content_index] = {"type": part_type, "text": str(parts[content_index] or "")}
+        return parts[content_index]
+
+    def _ensure_summary_part(item: dict, summary_index: int) -> dict:
+        parts = item.setdefault("summary", [])
+        while len(parts) <= summary_index:
+            parts.append({"type": "summary_text", "text": ""})
+        if not isinstance(parts[summary_index], dict):
+            parts[summary_index] = {"type": "summary_text", "text": str(parts[summary_index] or "")}
+        return parts[summary_index]
+
+    for event, data in read_sse(lines):
+        if event is None:
+            if on_text is not None:
+                on_text("", "")
+            continue
+        data = data.strip()
+        if not data:
+            if on_text is not None:
+                on_text("", "")
+            continue
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError as err:
+            raise OSError(f"stream returned truncated JSON chunk: {err}") from err
+        if not isinstance(chunk, dict):
+            continue
+        ev_type = str(chunk.get("type") or event or "").strip()
+
+        if ev_type == "error" or (chunk.get("error") and ev_type != "response.failed"):
+            return {"error": chunk.get("error") or chunk}
+
+        if ev_type in ("response.created", "response.in_progress"):
+            resp = chunk.get("response") or {}
+            if isinstance(resp, dict):
+                response_id = response_id or resp.get("id")
+        elif ev_type == "response.output_item.added":
+            item = dict(chunk.get("item") or {})
+            idx = _resolve_index(chunk, item)
+            if item.get("type") == "function_call":
+                item.setdefault("arguments", "")
+            elif item.get("type") == "message":
+                item.setdefault("content", [])
+            elif item.get("type") == "reasoning":
+                item.setdefault("summary", [])
+            output_items[idx] = item
+        elif ev_type == "response.content_part.added":
+            idx = _resolve_index(chunk)
+            item = output_items.setdefault(idx, {"type": "message", "role": "assistant", "content": []})
+            c_idx = int(chunk.get("content_index") or 0)
+            part = chunk.get("part")
+            if isinstance(part, dict):
+                parts = item.setdefault("content", [])
+                while len(parts) <= c_idx:
+                    parts.append({"type": "output_text", "text": ""})
+                parts[c_idx] = dict(part)
+        elif ev_type == "response.reasoning_summary_text.delta":
+            delta = chunk.get("delta") or ""
+            idx = _resolve_index(chunk)
+            item = output_items.setdefault(idx, {"type": "reasoning", "summary": []})
+            s_idx = int(chunk.get("summary_index") or 0)
+            part = _ensure_summary_part(item, s_idx)
+            part["text"] = (part.get("text") or "") + delta
+            if delta and on_text is not None:
+                on_text("reasoning", delta)
+        elif ev_type == "response.reasoning_summary_text.done":
+            text = chunk.get("text")
+            if isinstance(text, str):
+                idx = _resolve_index(chunk)
+                item = output_items.setdefault(idx, {"type": "reasoning", "summary": []})
+                s_idx = int(chunk.get("summary_index") or 0)
+                part = _ensure_summary_part(item, s_idx)
+                part["text"] = text
+        elif ev_type == "response.reasoning_text.delta":
+            delta = chunk.get("delta") or ""
+            idx = _resolve_index(chunk)
+            item = output_items.setdefault(idx, {"type": "reasoning", "summary": [], "content": []})
+            c_idx = int(chunk.get("content_index") or 0)
+            part = _ensure_content_part(item, c_idx, "reasoning_text")
+            part["text"] = (part.get("text") or "") + delta
+            if delta and on_text is not None:
+                on_text("reasoning", delta)
+        elif ev_type == "response.reasoning_text.done":
+            text = chunk.get("text")
+            if isinstance(text, str):
+                idx = _resolve_index(chunk)
+                item = output_items.setdefault(idx, {"type": "reasoning", "summary": [], "content": []})
+                c_idx = int(chunk.get("content_index") or 0)
+                part = _ensure_content_part(item, c_idx, "reasoning_text")
+                part["text"] = text
+        elif ev_type == "response.output_text.delta":
+            delta = chunk.get("delta") or ""
+            idx = _resolve_index(chunk)
+            item = output_items.setdefault(idx, {"type": "message", "role": "assistant", "content": []})
+            c_idx = int(chunk.get("content_index") or 0)
+            part = _ensure_content_part(item, c_idx, "output_text")
+            part["text"] = (part.get("text") or "") + delta
+            if delta and on_text is not None:
+                on_text("text", delta)
+        elif ev_type == "response.refusal.delta":
+            delta = chunk.get("delta") or ""
+            idx = _resolve_index(chunk)
+            item = output_items.setdefault(idx, {"type": "message", "role": "assistant", "content": []})
+            c_idx = int(chunk.get("content_index") or 0)
+            part = _ensure_content_part(item, c_idx, "refusal")
+            part["type"] = "refusal"
+            part["refusal"] = (part.get("refusal") or "") + delta
+        elif ev_type == "response.output_text.annotation.added":
+            ann = chunk.get("annotation")
+            if isinstance(ann, dict):
+                idx = _resolve_index(chunk)
+                item = output_items.setdefault(idx, {"type": "message", "role": "assistant", "content": []})
+                c_idx = int(chunk.get("content_index") or 0)
+                part = _ensure_content_part(item, c_idx, "output_text")
+                part.setdefault("annotations", []).append(dict(ann))
+        elif ev_type == "response.function_call_arguments.delta":
+            delta = chunk.get("delta") or ""
+            idx = _resolve_index(chunk)
+            item = output_items.setdefault(idx, {"type": "function_call", "call_id": "", "name": "", "arguments": ""})
+            item["arguments"] = (item.get("arguments") or "") + delta
+        elif ev_type == "response.function_call_arguments.done":
+            idx = _resolve_index(chunk)
+            item = output_items.setdefault(idx, {"type": "function_call", "call_id": "", "name": "", "arguments": ""})
+            if isinstance(chunk.get("arguments"), str):
+                item["arguments"] = chunk["arguments"]
+            if chunk.get("name"):
+                item["name"] = chunk["name"]
+        elif ev_type == "response.output_item.done":
+            item = chunk.get("item")
+            if isinstance(item, dict):
+                idx = _resolve_index(chunk, item)
+                finalized_items[idx] = dict(item)
+        elif ev_type in ("response.completed", "response.incomplete", "response.failed"):
+            resp = chunk.get("response")
+            terminal_response = dict(resp) if isinstance(resp, dict) else {}
+            terminal_status = str(terminal_response.get("status") or ev_type.split(".", 1)[1])
+            response_id = response_id or terminal_response.get("id")
+            break
+
+    if terminal_response is None:
+        raise OSError("stream ended before a terminal response event arrived")
+
+    terminal_response.setdefault("id", response_id)
+    terminal_response.setdefault("status", terminal_status or "completed")
+    if not (isinstance(terminal_response.get("output"), list) and terminal_response["output"]):
+        all_indices = sorted(set(output_items) | set(finalized_items))
+        terminal_response["output"] = [
+            finalized_items[i] if i in finalized_items else output_items[i]
+            for i in all_indices
+        ]
+    return terminal_response
 
 
 def scripted_models(script) -> dict:

@@ -2,7 +2,7 @@
 
 Rules:
 - Generates a concise title in the conversation's own language (3-7 words / <= 48 chars).
-- For built-in HTTP providers (`BUILT_IN`: openrouter, openai_chat), runs a dedicated one-shot
+- For built-in HTTP providers (`BUILT_IN`: openrouter, openai_chat, openai_responses), runs a dedicated one-shot
   lightweight non-thinking `ChatModel` call and charges token usage to the identity's spending
   account. Never borrows the shared chat model instance and never spawns external-agent/ACP
   sessions for titling.

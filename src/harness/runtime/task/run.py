@@ -3761,12 +3761,14 @@ class TaskRun:
                 trace.emit("malformed_dropped", messages=dropped)
                 loop.malformed_from = None
             return "tool_calls", tool_calls
-        if (not reply.text.strip() and reply.usage.get("finish_reason") != "length"
+        finish_reason = str(reply.usage.get("finish_reason") or "")
+        is_incomplete = finish_reason == "length" or finish_reason.startswith("incomplete")
+        if (not reply.text.strip() and not is_incomplete
                 and loop.empties < decisions.EMPTY_RETRIES):
             return "empty", None
         loop.empties = 0
         # An empty reply is a format error after EMPTY_RETRIES, never an answer.
-        plain = (reply.usage.get("finish_reason") != "length"
+        plain = (not is_incomplete
                  and bool(reply.text.strip()) and not looks_like_action(reply.text))
         if self.uses_native_tools and plain:
             parsed = ProtocolError("plain prose reply")
@@ -3774,8 +3776,10 @@ class TaskRun:
             presentation = {"kind": "message", "body": reply.text.strip()}
         else:
             try:
-                if reply.usage.get("finish_reason") == "length":
+                if finish_reason == "length":
                     raise ProtocolError("The reply was truncated; nothing ran")
+                if finish_reason.startswith("incomplete"):
+                    raise ProtocolError(f"The reply was incomplete ({finish_reason}); nothing ran")
                 parsed = parse_reply(reply.text, loop.kinds)
                 parsed.program = (loop.actions(parsed.body, skills=frozenset(loop.skills),
                                                allow_skills=bool(self.config.runtime.get("fixed_skills", False)))

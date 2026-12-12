@@ -223,7 +223,7 @@ def user_site() -> Path | None:
 
 def endpoints(options: dict) -> set[tuple[str, int]]:
     """(host, port) of every service named in the kernel options."""
-    from harness.runtime.decision.model import chat_url
+    from harness.runtime.decision.model import endpoint_url
 
     urls = []
 
@@ -239,7 +239,7 @@ def endpoints(options: dict) -> set[tuple[str, int]]:
                 scan(item)
 
     scan(options)
-    urls += [chat_url(config.get("backend", "openrouter"), config.get("base_url"))
+    urls += [endpoint_url(config.get("backend", "openrouter"), config.get("base_url"))
              for config in _model_configs(options)]
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
         if os.environ.get(name):

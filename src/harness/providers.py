@@ -234,7 +234,7 @@ def models_url(settings: dict) -> str:
         base = base or "https://openrouter.ai/api/v1"
     if not base:
         raise ValueError("give the base URL of the endpoint")
-    base = base.rstrip("/").removesuffix("/chat/completions")
+    base = base.rstrip("/").removesuffix("/chat/completions").removesuffix("/responses")
     return base + ("/key" if provider.backend == "openrouter" else "/models")
 
 
@@ -280,9 +280,9 @@ def catalog(directory: Path, identifier: str, *, base_url: str | None = None, ke
     chosen = load(directory)
     base = given_base or (chosen.get("base_url") if chosen["provider"] == identifier else None) or provider.base_url
     if provider.backend == "openrouter":
-        url = (base or "https://openrouter.ai/api/v1").rstrip("/").removesuffix("/chat/completions") + "/models"
+        url = (base or "https://openrouter.ai/api/v1").rstrip("/").removesuffix("/chat/completions").removesuffix("/responses") + "/models"
     elif base:
-        url = base.rstrip("/").removesuffix("/chat/completions") + "/models"
+        url = base.rstrip("/").removesuffix("/chat/completions").removesuffix("/responses") + "/models"
     else:
         raise ValueError("configure the endpoint before looking up models")
     given_key = str(key or "").strip() or None
@@ -388,6 +388,13 @@ def model_role(settings: dict, advanced: dict | None = None) -> dict:
     if provider is None:
         # An ACP agent runs its own turns (runtime/decision/model.py AgentChoice).
         role.update(backend="acp", agent=settings["provider"])
+    elif (settings.get("backend") or advanced.get("backend")) == "openai_responses":
+        # Opt-in OpenAI Responses API / Open Responses (/v1/responses) backend.
+        default_base = "https://openrouter.ai/api/v1" if provider.backend == "openrouter" else provider.base_url
+        role.update(backend="openai_responses", base_url=settings.get("base_url") or default_base,
+                    stream=stream)
+        if provider.key_env:
+            role["api_key_env"] = provider.key_env
     elif provider.backend == "openrouter":
         # Streamed by default, as configs/models' OpenRouter files are: chunks keep coming
         # while the model thinks, so a dropped connection shows within the read timeout.

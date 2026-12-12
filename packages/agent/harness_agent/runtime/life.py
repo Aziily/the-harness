@@ -1952,7 +1952,7 @@ class Life(
                 provider_id = cfg.get("agent") or cfg.get("provider") or cfg.get("backend")
         except Exception:
             pass
-        if not model_id or provider_id in (None, "", "openai_chat"):
+        if not model_id or provider_id in (None, "", "openai_chat", "openai_responses"):
             try:
                 from harness.sdk import data as harness_data, model_list
 
@@ -1961,7 +1961,7 @@ class Life(
                 if isinstance(entry, dict):
                     if not model_id and entry.get("model"):
                         model_id = entry["model"]
-                    if provider_id in (None, "", "openai_chat") and entry.get("provider"):
+                    if provider_id in (None, "", "openai_chat", "openai_responses") and entry.get("provider"):
                         if not model_id or entry.get("model") == model_id:
                             provider_id = entry["provider"]
             except Exception:
@@ -1993,7 +1993,7 @@ class Life(
         info = target_info if isinstance(target_info, dict) else self._resolve_target_model_info(chat)
         if not model_id and info.get("model"):
             model_id = info["model"]
-        if provider_id in (None, "", "openai_chat") and info.get("provider"):
+        if provider_id in (None, "", "openai_chat", "openai_responses") and info.get("provider"):
             if not model_id or not info.get("model") or info.get("model") == model_id:
                 provider_id = info["provider"]
         out = {}
