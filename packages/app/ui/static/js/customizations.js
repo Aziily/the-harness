@@ -66,6 +66,7 @@ let simOpen = false
 let simResult = null
 let simDraft = { preset: 'owner', event: 'owner.message', place: 'main', addressed: true, facts: '' }
 let treeOpMode = '' // '' | 'share' | 'import' | 'compress'
+let treeOpIdentity = ''
 let impactAnimTimer = null
 const prefersReducedMotion = () => (typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
 let shareState = {
@@ -1362,6 +1363,23 @@ function renderImpactBarHtml() {
 }
 
 async function renderTree(app, body) {
+    if (treeOpIdentity && app.identity && app.identity.id !== treeOpIdentity) {
+        if (impactAnimTimer) { clearInterval(impactAnimTimer); impactAnimTimer = null }
+        treeOpMode = ''
+        shareState.bundle = null
+        shareState.shareId = ''
+        shareState.statusText = ''
+        importState.preview = null
+        importState.error = ''
+        importState.nodeStrategies = {}
+        importState.skillStrategies = {}
+        compressState.data = null
+        compressState.preview = null
+        compressState.selectedRoot = ''
+        compressState.error = ''
+        canvasCollapsed = null
+    }
+    treeOpIdentity = (app.identity && app.identity.id) || ''
     const got = await get('/api/agent/tree', { identity: app.identity.id, all: 1 })
     if (!got) { body.innerHTML = problem(failed.get('/api/agent/tree'), { retry: 'customizations' }); return }
     treeNodes = got.nodes || []
@@ -1427,7 +1445,11 @@ async function renderTree(app, body) {
             </div>
         </div>
         <div class="cu-split">
-            <div class="bt-stage"${isCanvas ? '' : ' hidden'}>
+            <div class="cu-left bt-list-pane"${isCanvas ? ' hidden' : ''}>
+                <div class="bt-explorer" data-bt-root></div>
+            </div>
+            ${sashHtml('custom')}
+            <div class="bt-stage">
                 <div class="st-hud" aria-label="${esc(tt('树统计', 'Tree stats'))}">
                     ${hudItems.map((txt) => `<span class="st-chip">${esc(txt)}</span>`).join('')}
                 </div>
@@ -1448,12 +1470,8 @@ async function renderTree(app, body) {
                     <button type="button" class="b quiet st-fit" data-st-zoom-fit>${tt('适配', 'Fit')}</button>
                 </div>
             </div>
-            <div class="cu-left bt-list-pane"${isCanvas ? ' hidden' : ''}>
-                <div class="bt-explorer" data-bt-root></div>
-            </div>
-            ${sashHtml('custom')}
-            <div class="cu-right bt-detail-pane${isCanvas && !treeDrawerOpen && !addingNode && !simOpen && !treeOpMode ? ' collapsed' : ''}" data-bt-drawer>
-                ${isCanvas ? `<div class="bt-drawer-bar"><span class="bt-drawer-title" data-bt-drawer-title>${tt('节点详情', 'Inspector')}</span><button type="button" class="pa" data-bt-drawer-close aria-label="${esc(tt('收起', 'Close'))}">${icon('close', 13)}</button></div>` : ''}
+            <div class="cu-right bt-detail-pane${!treeDrawerOpen && !addingNode && !simOpen && !treeOpMode ? ' collapsed' : ''}" data-bt-drawer>
+                <div class="bt-drawer-bar"><span class="bt-drawer-title" data-bt-drawer-title>${tt('节点详情', 'Inspector')}</span><button type="button" class="pa" data-bt-drawer-close aria-label="${esc(tt('收起', 'Close'))}">${icon('close', 13)}</button></div>
                 <div data-bt-sim${simOpen ? '' : ' hidden'}>${simFormHtml()}</div>
                 <div data-bt-detail></div>
             </div>
@@ -1502,7 +1520,7 @@ async function renderTree(app, body) {
 
     const syncDrawer = () => {
         syncOpButtons()
-        if (!drawerEl || !isCanvas) return
+        if (!drawerEl) return
         const show = treeDrawerOpen || addingNode || simOpen || Boolean(treeOpMode)
         drawerEl.classList.toggle('collapsed', !show)
     }
@@ -1619,7 +1637,8 @@ async function renderTree(app, body) {
         })
         const prevLayout = layout
         const prevState = viewport ? { ...viewport.state } : null
-        layout = computeTreeLayout(projected.nodes, { layout: treeLayoutMode })
+        const effectiveLayout = isCanvas ? treeLayoutMode : 'right'
+        layout = computeTreeLayout(projected.nodes, { layout: effectiveLayout })
 
         let initialState = null
         if (!refit && prevLayout && prevState) {
@@ -2190,6 +2209,7 @@ async function renderTree(app, body) {
             const next = viewBtn.dataset.btView === 'list' ? 'list' : 'canvas'
             if (next !== treeViewMode) {
                 treeViewMode = next
+                if (next === 'list') treeDrawerOpen = true
                 prefs.set('customizations.treeView', treeViewMode)
                 await renderTree(app, body)
             }
@@ -2510,7 +2530,7 @@ async function renderTree(app, body) {
             treeDrawerOpen = true
             syncDrawer()
             drawExplorer()
-            drawCanvas()
+            drawCanvas({ anchorName: selectedNode })
             drawInspector()
             return
         }

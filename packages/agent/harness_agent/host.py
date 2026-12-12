@@ -1047,20 +1047,26 @@ def tree(server, body):
         from harness_agent.tree import bundle as tree_bundle
 
         ref = _one(body.get("ref")) or name or "HEAD"
-        return tree_bundle.snapshot_tree_at_ref(found.tree, str(ref))
+        try:
+            return tree_bundle.snapshot_tree_at_ref(found.tree, str(ref))
+        except ValueError as exc:
+            raise Problem(str(exc), "pass a valid Git commit SHA or branch name", code="bad_request") from exc
     elif action == "export_bundle":
         from harness_agent.tree import bundle as tree_bundle
 
         root_node = _one(body.get("root_node")) or _one(body.get("name")) or None
         include_skills = body.get("include_skills", True) is not False
         extra_skills = body.get("extra_skills") or ()
-        return tree_bundle.export_skill_tree(
-            found.identity,
-            tree=found.tree,
-            root_node=root_node,
-            include_skills=include_skills,
-            extra_skills=extra_skills,
-        )
+        try:
+            return tree_bundle.export_skill_tree(
+                found.identity,
+                tree=found.tree,
+                root_node=root_node,
+                include_skills=include_skills,
+                extra_skills=extra_skills,
+            )
+        except ValueError as exc:
+            raise Problem(str(exc), "check the selected subtree or remove leaked credentials before exporting", code="bad_request") from exc
     elif action == "publish_share_id":
         from harness_agent.tree import bundle as tree_bundle
 
@@ -1069,23 +1075,33 @@ def tree(server, body):
         target = str(_one(body.get("target")) or "local")
         slug = _one(body.get("slug")) or None
         public = bool(body.get("public", False))
-        return tree_bundle.publish_skill_tree_id(
-            found.identity,
-            tree=found.tree,
-            root_node=root_node,
-            include_skills=include_skills,
-            target=target,
-            slug=slug,
-            public=public,
-        )
+        try:
+            return tree_bundle.publish_skill_tree_id(
+                found.identity,
+                tree=found.tree,
+                root_node=root_node,
+                include_skills=include_skills,
+                target=target,
+                slug=slug,
+                public=public,
+                root=found.identity.root.parent,
+            )
+        except ValueError as exc:
+            raise Problem(str(exc), "verify export scope and target settings before publishing", code="bad_request") from exc
     elif action == "resolve_share_id":
         from harness_agent.tree import bundle as tree_bundle
 
-        return tree_bundle.resolve_share_id(str(_one(body.get("share_id")) or ""))
+        try:
+            return tree_bundle.resolve_share_id(
+                str(_one(body.get("share_id")) or ""),
+                root=found.identity.root.parent,
+            )
+        except ValueError as exc:
+            raise Problem(str(exc), "check that the Share ID exists and is formatted correctly", code="bad_request") from exc
     elif action == "list_share_ids":
         from harness_agent.tree import bundle as tree_bundle
 
-        return {"ok": True, "items": tree_bundle.list_published_share_ids()}
+        return {"ok": True, "items": tree_bundle.list_published_share_ids(root=found.identity.root.parent)}
     elif action == "compress_candidates":
         from harness_agent.tree import bundle as tree_bundle
 
@@ -1094,29 +1110,38 @@ def tree(server, body):
         from harness_agent.tree import bundle as tree_bundle
 
         root_node = _one(body.get("root_node")) or _one(body.get("name")) or ""
-        return tree_bundle.preview_compress_subtree(
-            found.identity,
-            tree=found.tree,
-            root_node=str(root_node),
-            new_name=_one(body.get("new_name")) or None,
-            skill_name=_one(body.get("skill_name")) or None,
-        )
+        try:
+            return tree_bundle.preview_compress_subtree(
+                found.identity,
+                tree=found.tree,
+                root_node=str(root_node),
+                new_name=_one(body.get("new_name")) or None,
+                skill_name=_one(body.get("skill_name")) or None,
+            )
+        except ValueError as exc:
+            raise Problem(str(exc), "select a soft multi-node subtree to compress", code="bad_request") from exc
     elif action == "compress_apply":
         from harness_agent.tree import bundle as tree_bundle
 
         root_node = _one(body.get("root_node")) or _one(body.get("name")) or ""
-        return tree_bundle.compress_subtree(
-            found.identity,
-            tree=found.tree,
-            root_node=str(root_node),
-            new_name=_one(body.get("new_name")) or None,
-            skill_name=_one(body.get("skill_name")) or None,
-        )
+        try:
+            return tree_bundle.compress_subtree(
+                found.identity,
+                tree=found.tree,
+                root_node=str(root_node),
+                new_name=_one(body.get("new_name")) or None,
+                skill_name=_one(body.get("skill_name")) or None,
+            )
+        except ValueError as exc:
+            raise Problem(str(exc), "select a soft multi-node subtree to compress", code="bad_request") from exc
     elif action == "decompress_apply":
         from harness_agent.tree import bundle as tree_bundle
 
         node_name = _one(body.get("node_name")) or _one(body.get("name")) or ""
-        return tree_bundle.decompress_node(found.identity, tree=found.tree, node_name=str(node_name))
+        try:
+            return tree_bundle.decompress_node(found.identity, tree=found.tree, node_name=str(node_name))
+        except ValueError as exc:
+            raise Problem(str(exc), "select a compressed node with a stored subtree snapshot", code="bad_request") from exc
     elif action in ("merge_preview", "merge_apply"):
         from harness_agent.tree import bundle as tree_bundle
 
@@ -1140,14 +1165,17 @@ def tree(server, body):
             "node_strategies": body.get("node_strategies") if isinstance(body.get("node_strategies"), dict) else None,
             "skill_strategies": body.get("skill_strategies") if isinstance(body.get("skill_strategies"), dict) else None,
         }
-        if action == "merge_preview":
-            plan = tree_bundle.preview_skill_tree_merge(found.identity, **kwargs)
-            return {k: v for k, v in plan.items() if not k.startswith("_")}
-        return tree_bundle.apply_skill_tree_merge(
-            found.identity,
-            **kwargs,
-            enable_imported=bool(body.get("enable_imported", False)),
-        )
+        try:
+            if action == "merge_preview":
+                plan = tree_bundle.preview_skill_tree_merge(found.identity, **kwargs)
+                return {k: v for k, v in plan.items() if not k.startswith("_")}
+            return tree_bundle.apply_skill_tree_merge(
+                found.identity,
+                **kwargs,
+                enable_imported=bool(body.get("enable_imported", False)),
+            )
+        except ValueError as exc:
+            raise Problem(str(exc), "verify the import source, Share ID, or bundle format and try again", code="bad_request") from exc
     elif action:
         raise Problem(
             f"no action {action!r} for the tree",

@@ -38,7 +38,7 @@ from urllib.request import Request, urlopen
 from harness.sdk import atomic_write, data as harness_data, hidden_window_kwargs
 from harness_agent.identity import take
 from harness_agent.memory.learning import parse_skill_md
-from harness_agent.memory.state import Identity, read, save
+from harness_agent.memory.state import Identity, save
 from harness_agent.tree.reactions import Tree
 from harness_agent.tree.tree_git import (
     SEED_NODE_NAMES,

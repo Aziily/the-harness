@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest import mock
 
+from harness.sdk import Problem
 from harness_agent import host as agent_host
 from harness_agent.memory import state
 from harness_agent.tree import bundle as tree_bundle
@@ -28,6 +31,9 @@ def _write_skill(identity: state.Identity, name: str, *, desc: str, program: str
 
 class SkillTreeShareMergeTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._env = mock.patch.dict(os.environ, {"HARNESS_OFFLINE_REGISTRY": "1"})
+        self._env.start()
+        self.addCleanup(self._env.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix="harness-skill-tree-test-")
         self.root = Path(self._tmp.name) / "agents"
         self.atlas = state.create("atlas", root=self.root)
@@ -330,6 +336,22 @@ class SkillTreeShareMergeTests(unittest.TestCase):
             cdec = agent_host.tree(server, {"identity": "atlas", "action": "decompress_apply", "node_name": "research_ops"})
             self.assertTrue(cdec["ok"])
             self.assertEqual(cdec["decompressed"]["count"], 3)
+
+            # Share ID round-trip via host.tree uses identity's own data root consistently
+            pub = agent_host.tree(server, {"identity": "atlas", "action": "publish_share_id", "root_node": "research_ops"})
+            self.assertTrue(pub["ok"])
+            listed = agent_host.tree(server, {"identity": "atlas", "action": "list_share_ids"})
+            self.assertIn(pub["share_id"], [item["share_id"] for item in listed["items"]])
+            resolved = agent_host.tree(server, {"identity": "nova", "action": "resolve_share_id", "share_id": pub["share_id"]})
+            self.assertTrue(resolved["ok"])
+
+            # Invalid inputs return clean Problem(code="bad_request") rather than raw ValueError
+            with self.assertRaises(Problem) as cm:
+                agent_host.tree(server, {"identity": "atlas", "action": "compress_apply", "root_node": "dispatch"})
+            self.assertEqual(cm.exception.code, "bad_request")
+            with self.assertRaises(Problem) as cm2:
+                agent_host.tree(server, {"identity": "nova", "action": "resolve_share_id", "share_id": "nonexistent-000000"})
+            self.assertEqual(cm2.exception.code, "bad_request")
 
     def test_share_id_publish_resolve_and_import_by_id(self) -> None:
         pub = tree_bundle.publish_skill_tree_id(

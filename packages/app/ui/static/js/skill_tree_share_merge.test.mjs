@@ -7,7 +7,7 @@ globalThis.localStorage = {
     setItem: (k, v) => store.set(k, String(v)),
     removeItem: (k) => store.delete(k),
 }
-globalThis.location = { search: '', origin: 'http://127.0.0.1:18890', pathname: '/', hash: '' }
+globalThis.location = { search: '', origin: 'http://localhost', pathname: '/', hash: '' }
 globalThis.window = {
     innerWidth: 1400,
     location: globalThis.location,
@@ -275,7 +275,28 @@ test('Behavior Tree runs Share, Import, and Compress in-place inside drawer and 
     assert.match(canvasHost.innerHTML, /data-st-impact="compress"/)
     assert.match(impactBar.innerHTML, /data-cmp-apply/)
 
-    // Closing drawer exits preview cleanly
+    // Switching to Outline (list) view keeps the horizontal mind-map canvas visible and synchronized
+    await click('[data-bt-view]', { btView: 'list' })
+    assert.match(body.innerHTML, /class="bt-shell mode-list"/)
+    assert.match(body.innerHTML, /<div class="bt-stage">/)
+    assert.match(canvasHost.innerHTML, /data-st-impact="compress"/)
+    assert.equal(explorer.dataset.stImpact, 'compress')
+
+    // Switching identities cleanly resets active tree operation state without leaking previews
+    const otherApp = {
+        ...app,
+        identity: { id: 'atlas', name: 'Atlas' },
+    }
+    await customizations.open(otherApp, 'tree')
+    assert.doesNotMatch(canvasHost.innerHTML, /data-st-impact=/)
+    assert.equal(explorer.dataset.stImpact, undefined)
+
+    // Switch back to canvas view and verify closing drawer exits preview cleanly
+    await customizations.open(app, 'tree')
+    await click('[data-bt-view]', { btView: 'canvas' })
+    await click('[data-bt-compress]')
+    await new Promise((r) => setTimeout(r, 15))
+    assert.match(canvasHost.innerHTML, /data-st-impact="compress"/)
     await click('[data-bt-drawer-close]')
     assert.doesNotMatch(canvasHost.innerHTML, /data-st-impact=/)
 })
