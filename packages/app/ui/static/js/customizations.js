@@ -65,6 +65,43 @@ let editorDirty = false
 let simOpen = false
 let simResult = null
 let simDraft = { preset: 'owner', event: 'owner.message', place: 'main', addressed: true, facts: '' }
+let treeOpMode = '' // '' | 'share' | 'import' | 'compress'
+let impactAnimTimer = null
+const prefersReducedMotion = () => (typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+let shareState = {
+    scope: '__all__',
+    includeSkills: true,
+    bundle: null,
+    shareId: '',
+    statusText: '',
+    loading: false,
+    error: '',
+    phase: 'scope',
+}
+let importState = {
+    sourceMode: 'identity', // 'identity' | 'share_id' | 'branch' | 'bundle'
+    sourceIdentity: '',
+    sourceBranch: '',
+    shareId: '',
+    publishedIds: [],
+    bundleText: '',
+    defaultStrategy: 'skip',
+    enableImported: false,
+    nodeStrategies: {},
+    skillStrategies: {},
+    preview: null,
+    loading: false,
+    error: '',
+    phase: 'after',
+}
+let compressState = {
+    data: null,
+    selectedRoot: '',
+    preview: null,
+    loading: false,
+    error: '',
+    phase: 'before',
+}
 
 function highlight(text, lang) {
     if (window.hljs) {
@@ -1032,6 +1069,8 @@ function inspectorHtml(node, situations) {
     const editDoOpts = btDoOptions(true)
     const curEditDo = editDoOpts.find((o) => o.value === ans.kind) || editDoOpts[editDoOpts.length - 1]
     const dispTitle = displayNodeLabel(node, 2)
+    const compressedCount = Number(node.origin?.compressed_count || 0)
+    const canCompressNode = !isHard && node.name !== 'root' && Array.isArray(node.children) && node.children.length > 0
     return `<form class="bt-form" data-bt-edit="${esc(node.name)}">
         <div class="cu-ins-head">
             <div><h3>${esc(dispTitle)}</h3><p class="cu-sub">${esc(node.name)} · ${kindLabel} · ${isHard ? tt('硬不变式', 'Hard invariant') : tt('可变节点', 'Soft')}${originMeta ? ' · ' + esc(originMeta) : ''}</p></div>
@@ -1039,6 +1078,9 @@ function inspectorHtml(node, situations) {
                 ${mark(e.text, e.cls)}
                 <span class="fv">${statsText}</span>
                 ${node.name === 'root' ? '' : `<button type="button" class="b quiet" data-bt-test-node="${esc(node.name)}" title="${esc(tt('按该节点条件运行推演', 'Simulate with this node condition'))}">${tt('测试', 'Test')}</button>`}
+                ${compressedCount > 0 ? `<button type="button" class="b quiet" data-bt-decompress-node="${esc(node.name)}">${tt('解压还原', 'Decompress')}</button>` : ''}
+                ${canCompressNode ? `<button type="button" class="b quiet" data-bt-compress-node="${esc(node.name)}">${tt('压缩', 'Compress')}</button>` : ''}
+                ${!isHard && node.name !== 'root' ? `<button type="button" class="b quiet" data-bt-share-node="${esc(node.name)}">${tt('分享', 'Share')}</button>` : ''}
                 ${node.name === 'root' ? '' : `<button type="button" class="b${node.enabled === false ? '' : ' quiet'}" data-bt-enable="${esc(node.name)}" data-on="${node.enabled === false ? '1' : '0'}">${node.enabled === false ? tt('启用', 'Enable') : tt('停用', 'Disable')}</button>`}
                 ${isHard ? '' : `<button type="button" class="b quiet danger" data-bt-del="${esc(node.name)}">${tt('删除', 'Delete')}</button>`}
             </div>
@@ -1053,6 +1095,270 @@ function inspectorHtml(node, situations) {
                <label data-arg-row${['remind', 'stop_remind', 'skill', 'inject'].includes(ans.kind) ? '' : ' hidden'}><span>${tt('参数', 'Argument')}</span><input class="field" name="do_arg" value="${esc(ans.arg)}"></label>
                <div class="cu-form-foot"><button type="submit" class="b">${tt('保存修改', 'Save changes')}</button></div>`}
     </form>`
+}
+
+function downloadJsonFile(filename, obj) {
+    const blob = new Blob([JSON.stringify(obj, null, 2) + '\n'], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const IMPORT_STRATEGY_OPTIONS = () => [
+    { value: 'skip', label: tt('保留本地', 'Keep ours') },
+    { value: 'theirs', label: tt('采用传入', 'Take theirs') },
+    { value: 'rename', label: tt('重命名共存', 'Rename both') },
+]
+
+function importBadgeHtml(status, strategy) {
+    if (status === 'add') return `<span class="bt-op-badge add">+ ${tt('新增', 'Add')}</span>`
+    if (status === 'conflict') {
+        const s = strategy === 'theirs' ? tt('覆盖', 'theirs') : strategy === 'rename' ? tt('重命名', 'rename') : tt('保留', 'ours')
+        return `<span class="bt-op-badge conflict">~ ${tt('冲突', 'Diff')} · ${s}</span>`
+    }
+    if (status === 'protected') return `<span class="bt-op-badge protected">⊘ ${tt('锁定', 'Locked')}</span>`
+    return `<span class="bt-op-badge same">${tt('一致', 'Same')}</span>`
+}
+
+function renderSharePanelHtml(app, curNode) {
+    const canSubtree = !!(curNode && curNode.name && curNode.name !== 'root' && curNode.invariant !== 'hard')
+    const scopeOpts = [
+        { value: '__all__', label: tt('全部自定义技能树', 'All custom skill tree') },
+        ...(canSubtree ? [{ value: curNode.name, label: `${tt('当前子树', 'Subtree')} · ${displayNodeLabel(curNode, 2)}` }] : []),
+    ]
+    const curOpt = scopeOpts.find((o) => o.value === shareState.scope) || scopeOpts[0]
+    const b = shareState.bundle
+    const nodes = (b && b.nodes) || []
+    const skills = (b && b.skills) || []
+    const scrubbed = (b && b.scrubbed) || {}
+    const hardCount = (scrubbed.hard_invariants_excluded || []).length
+
+    let bodyHtml = ''
+    if (shareState.loading) bodyHtml = `<div class="bt-op-status">${loading()}</div>`
+    else if (shareState.error) bodyHtml = `<div class="bt-op-status c-failed">✕ ${esc(shareState.error)}</div>`
+    else if (b) {
+        bodyHtml = `<div class="bt-op-summary">
+                <span class="bt-op-badge add">${tt(`${nodes.length} 节点`, `${nodes.length} nodes`)}</span>
+                <span class="bt-op-badge skill">${tt(`${skills.length} 技能`, `${skills.length} skills`)}</span>
+                <span class="bt-op-badge same">${tt(`排除 ${hardCount} 硬不变式`, `${hardCount} hard excluded`)}</span>
+            </div>
+            ${shareState.shareId ? `<div class="bt-op-id-bar">
+                <code class="mono">${esc(shareState.shareId)}</code>
+                <button type="button" class="b quiet" data-sh-copy>${icon('copy', 12)}${tt('复制', 'Copy')}</button>
+            </div>` : ''}
+            ${shareState.statusText ? `<div class="fv mono">${esc(shareState.statusText)}</div>` : ''}
+            ${nodes.length ? `<div class="bt-op-chips">${nodes.map((n) => `<button type="button" class="bt-op-chip" data-bt-sel="${esc(n.name)}">${esc(n.name)}</button>`).join('')}</div>` : `<div class="bt-op-empty">${tt('无可导出节点', 'No exportable nodes')}</div>`}
+            ${skills.length ? `<div class="cu-sec">${tt('关联技能', 'Skills')} (${skills.length})</div><div class="bt-op-chips">${skills.map((s) => `<span class="bt-op-chip skill">${icon('bolt', 11)}${esc(s.name)}</span>`).join('')}</div>` : ''}`
+    }
+
+    const canExport = !!(b && !shareState.loading)
+    const canPub = !!(b && !shareState.loading && (nodes.length > 0 || skills.length > 0))
+    return `<div class="bt-op-panel" data-bt-op-panel="share">
+        <div class="bt-op-head">
+            <div>
+                <h3>${icon('share', 14)} ${tt('分享技能树', 'Share Skill Tree')}</h3>
+                <p class="cu-sub">${esc(app.identity.name || app.identity.id)}</p>
+            </div>
+            <button type="button" class="b quiet" data-bt-op-close>${tt('关闭', 'Close')}</button>
+        </div>
+        <div class="bt-op-scroll">
+            <div class="bt-op-fields">
+                <label><span>${tt('范围', 'Scope')}</span>${selectTriggerHtml({ cls: 'field', value: curOpt.value, label: curOpt.label, attrs: 'data-sh-scope' })}</label>
+                <label class="bt-sim-check"><input type="checkbox" data-sh-skills${shareState.includeSkills ? ' checked' : ''}><span>${tt('包含关联技能', 'Include linked skills')}</span></label>
+            </div>
+            ${bodyHtml}
+        </div>
+        <div class="bt-op-foot">
+            <button type="button" class="b quiet" data-sh-dl${canExport ? '' : ' disabled'}>${icon('download', 12)}${tt('导出 .pack', 'Export .pack')}</button>
+            <button type="button" class="b pri" data-sh-pub${canPub ? '' : ' disabled'}>${icon('share', 12)}${tt('获取共享 ID', 'Get Share ID')}</button>
+        </div>
+    </div>`
+}
+
+function renderImportPanelHtml(app, { gitBranches, curGitBranch }) {
+    const otherIdentities = (app.identities || []).filter((i) => i.id !== app.identity.id && !i.moved)
+    const otherBranches = (gitBranches || []).filter((b) => b !== curGitBranch)
+    if (importState.sourceMode === 'identity' && !otherIdentities.length) {
+        importState.sourceMode = 'share_id'
+    }
+    if (!importState.sourceIdentity && otherIdentities.length) importState.sourceIdentity = otherIdentities[0].id
+    if (!importState.sourceBranch && otherBranches.length) importState.sourceBranch = otherBranches[0]
+
+    const stratOpts = IMPORT_STRATEGY_OPTIONS()
+    const curStrat = stratOpts.find((o) => o.value === importState.defaultStrategy) || stratOpts[0]
+
+    let sourceHtml = ''
+    if (importState.sourceMode === 'identity') {
+        const curId = otherIdentities.find((i) => i.id === importState.sourceIdentity) || otherIdentities[0]
+        sourceHtml = otherIdentities.length
+            ? `<label><span>${tt('来源身份', 'Source identity')}</span>${selectTriggerHtml({ cls: 'field', value: curId.id, label: curId.name || curId.id, attrs: 'data-imp-src-id' })}</label>`
+            : `<div class="bt-op-empty">${tt('无其他本地身份', 'No other identities')}</div>`
+    } else if (importState.sourceMode === 'share_id') {
+        const pubList = Array.isArray(importState.publishedIds) ? importState.publishedIds : []
+        sourceHtml = `<div class="bt-op-id-in">
+            <input class="field mono" data-imp-share-id value="${esc(importState.shareId)}" spellcheck="false" placeholder="${esc(tt('粘贴共享 ID（如 research-ops-500d81）', 'Paste Share ID'))}">
+            <button type="button" class="b" data-imp-load>${tt('读取', 'Load')}</button>
+        </div>
+        ${pubList.length ? `<div class="bt-op-chips">${pubList.slice(0, 6).map((item) => `<button type="button" class="bt-op-chip${importState.shareId === item.share_id ? ' on' : ''}" data-imp-pick-id="${esc(item.share_id)}">${esc(item.share_id)}</button>`).join('')}</div>` : ''}`
+    } else if (importState.sourceMode === 'branch') {
+        const curBr = otherBranches.includes(importState.sourceBranch) ? importState.sourceBranch : (otherBranches[0] || '')
+        sourceHtml = otherBranches.length
+            ? `<label><span>${tt('来源分支', 'Source branch')}</span>${selectTriggerHtml({ cls: 'field', value: curBr, label: curBr, attrs: 'data-imp-src-br' })}</label>`
+            : `<div class="bt-op-empty">${tt('无其他 Git 分支', 'No other branches')}</div>`
+    } else {
+        sourceHtml = `<div class="bt-op-id-in">
+            <input type="file" accept=".json,.skilltree.json,application/json" data-imp-file>
+            <button type="button" class="b quiet" data-imp-load>${tt('读取', 'Load')}</button>
+        </div>
+        <textarea class="field mono" rows="3" data-imp-json spellcheck="false" placeholder='${esc('{"format":"harness.skill_tree.v1","nodes":[...]}')}' >${esc(importState.bundleText)}</textarea>`
+    }
+
+    const pv = importState.preview
+    const sum = pv && pv.summary ? pv.summary : null
+    const canApply = !!(pv && sum && sum.total_changes > 0 && !importState.loading)
+
+    let bodyHtml = ''
+    if (importState.loading) bodyHtml = `<div class="bt-op-status">${loading()}</div>`
+    else if (importState.error) bodyHtml = `<div class="bt-op-status c-failed">✕ ${esc(importState.error)}</div>`
+    else if (pv) {
+        const nodesList = pv.nodes || []
+        const skillsList = pv.skills || []
+        const stratBtns = (kind, item) => {
+            if (item.status !== 'conflict') return ''
+            return `<div class="bt-op-res">${[['skip', tt('保留', 'Ours')], ['theirs', tt('覆盖', 'Theirs')], ['rename', tt('重命名', 'Rename')]].map(([v, l]) =>
+                `<button type="button" class="cu-scope-pill${item.strategy === v ? ' on' : ''}" data-imp-item-strat="${v}" data-imp-kind="${kind}" data-imp-name="${esc(item.name)}">${esc(l)}</button>`
+            ).join('')}</div>`
+        }
+        bodyHtml = `<div class="bt-op-summary">
+                <span class="bt-op-badge add">+${sum.nodes_add} ${tt('节点', 'nodes')}</span>
+                <span class="bt-op-badge conflict">~${sum.nodes_conflict} ${tt('冲突', 'conflicts')}</span>
+                ${sum.nodes_protected ? `<span class="bt-op-badge protected">⊘${sum.nodes_protected}</span>` : ''}
+                <span class="bt-op-badge skill">⚡ +${sum.skills_add}</span>
+            </div>
+            ${nodesList.length ? `<div class="cu-sec">${tt('节点变更', 'Nodes')} (${nodesList.length})</div>` + nodesList.map((n) => `<div class="bt-op-row ms-${esc(n.status)}" data-imp-row="${esc(n.final_name)}">
+                <div class="bt-op-row-top"><b>${esc(n.final_name)}</b>${importBadgeHtml(n.status, n.strategy)}</div>
+                ${stratBtns('node', n)}
+                <div class="bt-op-meta mono">parent: ${esc(n.resolved_parent || 'root')}${n.diff_fields?.length ? ` · ${esc(n.diff_fields.join(', '))}` : ''}</div>
+            </div>`).join('') : ''}
+            ${skillsList.length ? `<div class="cu-sec">${tt('关联技能', 'Skills')} (${skillsList.length})</div>` + skillsList.map((s) => `<div class="bt-op-row ms-${esc(s.status)}">
+                <div class="bt-op-row-top"><b>${esc(s.final_name)}</b>${importBadgeHtml(s.status, s.strategy)}</div>
+                ${stratBtns('skill', s)}
+            </div>`).join('') : ''}`
+    } else {
+        bodyHtml = `<div class="bt-op-empty">${tt('选择来源以查看变动', 'Select a source')}</div>`
+    }
+
+    return `<div class="bt-op-panel" data-bt-op-panel="import">
+        <div class="bt-op-head">
+            <div>
+                <h3>${icon('merge', 14)} ${tt('导入技能树', 'Import Skill Tree')}</h3>
+                <p class="cu-sub">${esc(app.identity.name || app.identity.id)} · ${esc(curGitBranch || 'main')}</p>
+            </div>
+            <button type="button" class="b quiet" data-bt-op-close>${tt('关闭', 'Close')}</button>
+        </div>
+        <div class="bt-op-scroll">
+            <div class="cu-scope-pills" role="tablist">
+                ${[['identity', tt('身份', 'Identity')], ['share_id', tt('共享 ID', 'Share ID')], ['branch', tt('分支', 'Branch')], ['bundle', tt('文件', 'Pack')]].map(([m, l]) =>
+                    `<button type="button" class="cu-scope-pill${importState.sourceMode === m ? ' on' : ''}" data-imp-mode="${m}">${esc(l)}</button>`
+                ).join('')}
+            </div>
+            <div class="bt-op-fields">
+                ${sourceHtml}
+                <label><span>${tt('冲突策略', 'Conflict policy')}</span>${selectTriggerHtml({ cls: 'field', value: curStrat.value, label: curStrat.label, attrs: 'data-imp-strat' })}</label>
+                <label class="bt-sim-check"><input type="checkbox" data-imp-disabled${importState.enableImported ? '' : ' checked'}><span>${tt('导入节点默认停用', 'Start imported disabled')}</span></label>
+            </div>
+            ${bodyHtml}
+        </div>
+        <div class="bt-op-foot">
+            <button type="button" class="b quiet" data-bt-op-close>${tt('取消', 'Cancel')}</button>
+            <button type="button" class="b pri" data-imp-apply${canApply ? '' : ' disabled'}>${icon('check', 12)}${tt('确认导入', 'Apply import')}</button>
+        </div>
+    </div>`
+}
+
+function renderCompressPanelHtml(app) {
+    const data = compressState.data
+    const candidates = (data && data.candidates) || []
+    const compressed = (data && data.compressed) || []
+    const pv = compressState.preview
+
+    let detailHtml = ''
+    if (compressState.loading) detailHtml = `<div class="bt-op-status">${loading()}</div>`
+    else if (compressState.error) detailHtml = `<div class="bt-op-status c-failed">✕ ${esc(compressState.error)}</div>`
+    else if (pv) {
+        detailHtml = `<div class="bt-op-summary">
+                <span class="bt-op-badge compress">${pv.before_count} → 1 ${tt('节点', 'node')}</span>
+                <span class="bt-op-badge skill">⚡ ${esc(pv.skill_name)}</span>
+            </div>
+            <div class="bt-op-chips">${(pv.folded_nodes || []).map((n) => `<span class="bt-op-chip">${esc(n)}</span>`).join('')}</div>
+            <details class="bt-op-fold"><summary>${tt('合成条件 (When)', 'Composed condition')}</summary><pre class="cu-code"><code>${esc(JSON.stringify(pv.composed_when, null, 2))}</code></pre></details>
+            <details class="bt-op-fold"><summary>${tt('合成技能 (SKILL.md)', 'Synthesized skill')}</summary><pre class="cu-code"><code>${esc(pv.skill_md)}</code></pre></details>`
+    }
+
+    const candRows = candidates.length
+        ? candidates.map((c) => `<button type="button" class="bt-op-row bt-cmp-pick${compressState.selectedRoot === c.root_node ? ' on' : ''}" data-cmp-pick="${esc(c.root_node)}">
+            <div class="bt-op-row-top"><b>${esc(c.root_node)}</b><span class="bt-op-badge compress">${c.total_nodes}→1</span></div>
+            <div class="bt-op-meta">${esc(c.about)}</div>
+        </button>`).join('')
+        : `<div class="bt-op-empty">${tt('无可压缩子树', 'No compressible subtrees')}</div>`
+
+    const decompRows = compressed.length
+        ? `<div class="cu-sec">${tt('已压缩节点', 'Compressed')} (${compressed.length})</div>`
+            + compressed.map((c) => `<div class="bt-op-row">
+                <div class="bt-op-row-top"><b>${esc(c.name)}</b><button type="button" class="b quiet" data-bt-decompress-node="${esc(c.name)}">${tt('解压还原', 'Decompress')}</button></div>
+                <div class="bt-op-meta mono">${esc((c.original_nodes || []).join(' · '))}</div>
+            </div>`).join('')
+        : ''
+
+    return `<div class="bt-op-panel" data-bt-op-panel="compress">
+        <div class="bt-op-head">
+            <div>
+                <h3>${tt('子树压缩 (N → 1)', 'Subtree Compression')}</h3>
+                <p class="cu-sub">${esc(app.identity.name || app.identity.id)} · ${candidates.length} ${tt('候选', 'candidates')} · ${compressed.length} ${tt('已压缩', 'compressed')}</p>
+            </div>
+            <button type="button" class="b quiet" data-bt-op-close>${tt('关闭', 'Close')}</button>
+        </div>
+        <div class="bt-op-scroll">
+            <div class="cu-sec">${tt('可压缩子树', 'Compressible subtrees')} (${candidates.length})</div>
+            ${candRows}
+            ${detailHtml}
+            ${decompRows}
+        </div>
+        <div class="bt-op-foot">
+            <button type="button" class="b quiet" data-bt-op-close>${tt('取消', 'Cancel')}</button>
+            <button type="button" class="b pri" data-cmp-apply${pv && !compressState.loading ? '' : ' disabled'}>${icon('check', 12)}${tt('确认压缩', 'Apply')}</button>
+        </div>
+    </div>`
+}
+
+function renderImpactBarHtml() {
+    if (treeOpMode === 'compress' && compressState.preview && compressState.selectedRoot) {
+        const pv = compressState.preview
+        return `<span class="st-imp-dot compress"></span>
+            <span class="st-imp-text">${tt(`压缩 · ${pv.before_count}→1`, `Compress · ${pv.before_count}→1`)} <small class="mono">${esc(pv.skill_name || '')}</small></span>
+            <button type="button" class="b quiet" data-bt-op-close>${tt('取消', 'Cancel')}</button>
+            <button type="button" class="b pri" data-cmp-apply>${icon('check', 11)}${tt('确认压缩', 'Apply')}</button>`
+    }
+    if (treeOpMode === 'import' && importState.preview && importState.preview.summary) {
+        const s = importState.preview.summary
+        const canApply = Number(s.total_changes || 0) > 0
+        return `<span class="st-imp-dot import"></span>
+            <span class="st-imp-text">${tt('导入', 'Import')} <span class="bt-op-badge add">+${s.nodes_add || 0}</span>${s.nodes_conflict ? ` <span class="bt-op-badge conflict">~${s.nodes_conflict}</span>` : ''}</span>
+            <button type="button" class="b quiet" data-bt-op-close>${tt('取消', 'Cancel')}</button>
+            <button type="button" class="b pri" data-imp-apply${canApply ? '' : ' disabled'}>${icon('check', 11)}${tt('确认导入', 'Import')}</button>`
+    }
+    if (treeOpMode === 'share' && shareState.bundle) {
+        const cnt = (shareState.bundle.nodes || []).length
+        return `<span class="st-imp-dot share"></span>
+            <span class="st-imp-text">${tt(`分享范围 · ${cnt} 节点`, `Share · ${cnt} nodes`)}</span>
+            <button type="button" class="b quiet" data-bt-op-close>${tt('关闭', 'Close')}</button>`
+    }
+    return ''
 }
 
 async function renderTree(app, body) {
@@ -1113,6 +1419,9 @@ async function renderTree(app, body) {
             <input class="field bt-search" type="search" data-bt-q value="${esc(treeQuery)}" placeholder="${tt('搜索行为树节点…', 'Search tree…')}">
             ${gitControls}
             <div class="bt-tb-acts">
+                <button type="button" class="b${treeOpMode === 'share' ? ' pri' : ' quiet'}" data-bt-share aria-pressed="${treeOpMode === 'share'}">${icon('share', 12)}${tt('分享', 'Share')}</button>
+                <button type="button" class="b${treeOpMode === 'import' ? ' pri' : ' quiet'}" data-bt-import aria-pressed="${treeOpMode === 'import'}">${icon('merge', 12)}${tt('导入', 'Import')}</button>
+                <button type="button" class="b${treeOpMode === 'compress' ? ' pri' : ' quiet'}" data-bt-compress aria-pressed="${treeOpMode === 'compress'}">${tt('压缩', 'Compress')}</button>
                 <button type="button" class="b" data-bt-new>${icon('plus', 13)}${tt('新建', 'New')}</button>
                 <button type="button" class="b" data-bt-sim-toggle aria-pressed="${simOpen}">${tt('仿真', 'Simulate')}</button>
             </div>
@@ -1123,6 +1432,7 @@ async function renderTree(app, body) {
                     ${hudItems.map((txt) => `<span class="st-chip">${esc(txt)}</span>`).join('')}
                 </div>
                 <div class="st-canvas" data-bt-canvas></div>
+                <div class="st-impact-bar" data-bt-impact-bar hidden></div>
                 <div class="st-legend" aria-hidden="true">
                     <span><i class="sw sw-comp"></i>${tt('组合', 'Combinator')}</span>
                     <span><i class="sw sw-leaf"></i>${tt('效应', 'Effect')}</span>
@@ -1142,8 +1452,8 @@ async function renderTree(app, body) {
                 <div class="bt-explorer" data-bt-root></div>
             </div>
             ${sashHtml('custom')}
-            <div class="cu-right bt-detail-pane${isCanvas && !treeDrawerOpen && !addingNode && !simOpen ? ' collapsed' : ''}" data-bt-drawer>
-                ${isCanvas ? `<div class="bt-drawer-bar"><span class="bt-drawer-title">${tt('节点详情', 'Inspector')}</span><button type="button" class="pa" data-bt-drawer-close aria-label="${esc(tt('收起', 'Close'))}">${icon('close', 13)}</button></div>` : ''}
+            <div class="cu-right bt-detail-pane${isCanvas && !treeDrawerOpen && !addingNode && !simOpen && !treeOpMode ? ' collapsed' : ''}" data-bt-drawer>
+                ${isCanvas ? `<div class="bt-drawer-bar"><span class="bt-drawer-title" data-bt-drawer-title>${tt('节点详情', 'Inspector')}</span><button type="button" class="pa" data-bt-drawer-close aria-label="${esc(tt('收起', 'Close'))}">${icon('close', 13)}</button></div>` : ''}
                 <div data-bt-sim${simOpen ? '' : ' hidden'}>${simFormHtml()}</div>
                 <div data-bt-detail></div>
             </div>
@@ -1152,8 +1462,10 @@ async function renderTree(app, body) {
 
     const exp = body.querySelector('[data-bt-root]')
     const canvasHost = body.querySelector('[data-bt-canvas]')
+    const impactBar = body.querySelector('[data-bt-impact-bar]')
     const stageEl = body.querySelector('.bt-stage')
     const drawerEl = body.querySelector('[data-bt-drawer]')
+    const drawerTitle = body.querySelector('[data-bt-drawer-title]')
     const detail = body.querySelector('[data-bt-detail]')
     const sim = body.querySelector('[data-bt-sim]')
     const simToggle = body.querySelector('[data-bt-sim-toggle]')
@@ -1164,9 +1476,34 @@ async function renderTree(app, body) {
     let layout = null
     let viewport = null
 
+    const stopImpactAnim = () => {
+        if (impactAnimTimer) { clearInterval(impactAnimTimer); impactAnimTimer = null }
+    }
+
+    const syncOpButtons = () => {
+        for (const [sel, mode] of [['[data-bt-share]', 'share'], ['[data-bt-import]', 'import'], ['[data-bt-compress]', 'compress']]) {
+            body.querySelectorAll(sel).forEach((b) => {
+                const on = treeOpMode === mode
+                b.setAttribute('aria-pressed', String(on))
+                b.classList.toggle('pri', on)
+                b.classList.toggle('quiet', !on)
+            })
+        }
+        if (drawerTitle) {
+            drawerTitle.textContent = treeOpMode === 'share'
+                ? tt('分享技能树', 'Share')
+                : treeOpMode === 'import'
+                    ? tt('导入技能树', 'Import')
+                    : treeOpMode === 'compress'
+                        ? tt('子树压缩', 'Compress')
+                        : tt('节点详情', 'Inspector')
+        }
+    }
+
     const syncDrawer = () => {
+        syncOpButtons()
         if (!drawerEl || !isCanvas) return
-        const show = treeDrawerOpen || addingNode || simOpen
+        const show = treeDrawerOpen || addingNode || simOpen || Boolean(treeOpMode)
         drawerEl.classList.toggle('collapsed', !show)
     }
 
@@ -1176,7 +1513,62 @@ async function renderTree(app, body) {
         foldAllBtn.textContent = hasFolded ? tt('展开', 'Expand') : tt('收拢', 'Fold')
     }
 
+    const syncImpactBar = () => {
+        if (!impactBar) return
+        const html = renderImpactBarHtml()
+        impactBar.innerHTML = html
+        impactBar.hidden = !html
+    }
+
+    const syncImpactAnim = () => {
+        stopImpactAnim()
+        if (prefersReducedMotion() || !treeOpMode) return
+        const hasData = (treeOpMode === 'compress' && compressState.preview)
+            || (treeOpMode === 'import' && importState.preview)
+            || (treeOpMode === 'share' && shareState.bundle)
+        if (!hasData) return
+        impactAnimTimer = setInterval(() => {
+            if (!body.isConnected || !treeOpMode) { stopImpactAnim(); return }
+            let nextPhase = ''
+            if (treeOpMode === 'compress' && compressState.preview) {
+                compressState.phase = compressState.phase === 'before' ? 'after' : 'before'
+                nextPhase = compressState.phase
+            } else if (treeOpMode === 'import' && importState.preview) {
+                importState.phase = importState.phase === 'after' ? 'before' : 'after'
+                nextPhase = importState.phase
+            } else if (treeOpMode === 'share' && shareState.bundle) {
+                shareState.phase = shareState.phase === 'scope' ? 'all' : 'scope'
+                nextPhase = shareState.phase
+            } else {
+                stopImpactAnim()
+                return
+            }
+            const svg = canvasHost && canvasHost.querySelector('.st-svg')
+            if (svg) svg.dataset.stPhase = nextPhase
+            if (exp) exp.dataset.stPhase = nextPhase
+        }, 2000)
+        if (impactAnimTimer && typeof impactAnimTimer.unref === 'function') impactAnimTimer.unref()
+    }
+
+    const closeOpMode = () => {
+        stopImpactAnim()
+        treeOpMode = ''
+        syncDrawer()
+        syncImpactBar()
+        drawExplorer()
+        drawCanvas()
+        drawInspector()
+    }
+
+    const collectMergeForcedNames = (nodes, out) => {
+        for (const n of nodes || []) {
+            if (n.merge_status && n.merge_status !== 'existing') out.add(n.name)
+            if (n.children) collectMergeForcedNames(n.children, out)
+        }
+    }
+
     const drawCanvas = ({ refit = false, anchorName = null } = {}) => {
+        syncImpactBar()
         if (!canvasHost) return
         if (!treeNodes.length) {
             canvasHost.innerHTML = empty(tt('行为树为空', 'No nodes'))
@@ -1188,9 +1580,39 @@ async function renderTree(app, body) {
         const ctxSet = new Set(simResult?.contexts.map((node) => node.name))
         const forceVisible = new Set([...pathSet, ...ctxSet])
         if (hitName) forceVisible.add(hitName)
-        const projected = projectSkillTree(treeNodes, {
+
+        let sourceNodes = treeNodes
+        let impact = null
+        let activeCollapsed = canvasCollapsed
+        if (treeOpMode === 'import' && importState.preview && Array.isArray(importState.preview.preview_tree)) {
+            sourceNodes = importState.preview.preview_tree
+            collectMergeForcedNames(sourceNodes, forceVisible)
+            impact = { mode: 'import', phase: importState.phase }
+            activeCollapsed = new Set()
+        } else if (treeOpMode === 'compress' && compressState.preview && compressState.selectedRoot) {
+            const folded = compressState.preview.folded_nodes || []
+            for (const fn of folded) forceVisible.add(fn)
+            impact = {
+                mode: 'compress',
+                phase: compressState.phase,
+                foldRoot: compressState.selectedRoot,
+                foldSet: new Set(folded),
+                beforeCount: compressState.preview.before_count,
+            }
+            activeCollapsed = new Set([...canvasCollapsed].filter((k) => !folded.includes(k)))
+        } else if (treeOpMode === 'share' && shareState.bundle) {
+            const sharedNames = (shareState.bundle.nodes || []).map((n) => n.name)
+            for (const sn of sharedNames) forceVisible.add(sn)
+            impact = {
+                mode: 'share',
+                phase: shareState.phase,
+                shareSet: new Set(sharedNames),
+            }
+        }
+
+        const projected = projectSkillTree(sourceNodes, {
             focusMode: curFocus,
-            collapsed: canvasCollapsed,
+            collapsed: activeCollapsed,
             expandedCore: canvasExpandedCore,
             forceVisible,
             query: q,
@@ -1219,12 +1641,42 @@ async function renderTree(app, body) {
             simHitName: hitName,
             simCtxSet: ctxSet,
             simHalted: Boolean(simResult?.halted),
+            impact,
         })
         viewport = wireSkillTreeViewport(stageEl || canvasHost, layout, {
             initialState,
             onSelect: (name) => {
                 addingNode = false
                 selectedNode = name
+                if (treeOpMode === 'compress') {
+                    const cands = (compressState.data && compressState.data.candidates) || []
+                    if (cands.some((c) => c.root_node === name) && name !== compressState.selectedRoot) {
+                        runCompressPreview(name)
+                        return
+                    }
+                    drawCanvas({ anchorName: name })
+                    return
+                }
+                if (treeOpMode === 'share') {
+                    const picked = findNode(treeNodes, name)
+                    if (picked && picked.name !== 'root' && picked.invariant !== 'hard') {
+                        shareState.scope = name
+                        runSharePreview()
+                        return
+                    }
+                    drawCanvas({ anchorName: name })
+                    return
+                }
+                if (treeOpMode === 'import') {
+                    drawCanvas({ anchorName: name })
+                    const row = detail && detail.querySelector(`[data-imp-row="${CSS.escape ? CSS.escape(name) : name}"]`)
+                    if (row) {
+                        detail.querySelectorAll('.bt-op-row.is-spot').forEach((el) => el.classList.remove('is-spot'))
+                        row.classList.add('is-spot')
+                        if (row.scrollIntoView) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                    }
+                    return
+                }
                 treeDrawerOpen = true
                 syncDrawer()
                 drawExplorer()
@@ -1245,6 +1697,10 @@ async function renderTree(app, body) {
                     if (pop) pop.hidden = true
                     if (btn) btn.setAttribute('aria-expanded', 'false')
                 }
+                if (treeOpMode) {
+                    closeOpMode()
+                    return
+                }
                 if (treeDrawerOpen && !simOpen && !addingNode) {
                     treeDrawerOpen = false
                     syncDrawer()
@@ -1252,6 +1708,7 @@ async function renderTree(app, body) {
             },
         })
         syncFoldAllBtn()
+        syncImpactAnim()
     }
 
     const drawExplorer = () => {
@@ -1260,12 +1717,268 @@ async function renderTree(app, body) {
         const pathSet = new Set(simResult?.lit_paths.flat())
         const hitName = simResult?.primary?.name
         const ctxSet = new Set(simResult?.contexts.map((node) => node.name))
-        exp.innerHTML = treeNodes.length
-            ? (renderTreeNodesHtml(treeNodes, 0, q, pathSet, hitName, ctxSet, curFocus === 'learned') || empty(tt('没有匹配的节点', 'No matching nodes'), ''))
+        const source = (treeOpMode === 'import' && importState.preview && Array.isArray(importState.preview.preview_tree))
+            ? importState.preview.preview_tree
+            : treeNodes
+        exp.innerHTML = source.length
+            ? (renderTreeNodesHtml(source, 0, q, pathSet, hitName, ctxSet, curFocus === 'learned') || empty(tt('没有匹配的节点', 'No matching nodes'), ''))
             : empty(tt('行为树为空', 'No nodes'))
+        if (treeOpMode) {
+            exp.dataset.stImpact = treeOpMode
+            exp.dataset.stPhase = treeOpMode === 'compress' ? compressState.phase : treeOpMode === 'import' ? importState.phase : shareState.phase
+            const shareSet = treeOpMode === 'share' ? new Set((shareState.bundle?.nodes || []).map((n) => n.name)) : null
+            const foldSet = treeOpMode === 'compress' ? new Set(compressState.preview?.folded_nodes || []) : null
+            const impMap = treeOpMode === 'import' ? new Map((importState.preview?.nodes || []).map((n) => [n.final_name, n.status])) : null
+            exp.querySelectorAll('.bt-row[data-bt-node]').forEach((row) => {
+                const nm = row.dataset.btNode
+                if (shareSet) row.classList.add(shareSet.has(nm) ? 'bt-op-in' : 'bt-op-out')
+                if (foldSet && compressState.selectedRoot) {
+                    if (nm === compressState.selectedRoot) row.classList.add('bt-op-fold-target')
+                    else if (foldSet.has(nm)) row.classList.add('bt-op-fold-child')
+                }
+                if (impMap) {
+                    const st = impMap.get(nm)
+                    if (st && st !== 'same') row.classList.add(`bt-op-${st}`)
+                }
+            })
+        } else {
+            delete exp.dataset.stImpact
+            delete exp.dataset.stPhase
+        }
+    }
+
+    const buildImportPayload = () => {
+        const base = {
+            identity: app.identity.id,
+            default_strategy: importState.defaultStrategy,
+            node_strategies: importState.nodeStrategies,
+            skill_strategies: importState.skillStrategies,
+            include_skills: true,
+        }
+        if (importState.sourceMode === 'identity') {
+            if (!importState.sourceIdentity) return null
+            return { ...base, source_identity: importState.sourceIdentity }
+        }
+        if (importState.sourceMode === 'share_id') {
+            const sid = importState.shareId.trim()
+            if (!sid) return null
+            return { ...base, share_id: sid }
+        }
+        if (importState.sourceMode === 'branch') {
+            if (!importState.sourceBranch) return null
+            return { ...base, source_branch: importState.sourceBranch }
+        }
+        const raw = importState.bundleText.trim()
+        if (!raw) return null
+        return { ...base, bundle: JSON.parse(raw) }
+    }
+
+    const runSharePreview = async () => {
+        shareState.loading = true
+        shareState.error = ''
+        shareState.shareId = ''
+        shareState.statusText = ''
+        drawInspector()
+        const root_node = shareState.scope === '__all__' ? null : shareState.scope
+        const r = await post('/api/agent/tree', {
+            identity: app.identity.id,
+            action: 'export_bundle',
+            root_node,
+            include_skills: shareState.includeSkills,
+        })
+        shareState.loading = false
+        if (!r.ok) {
+            shareState.bundle = null
+            shareState.error = r.error || tt('导出失败', 'Export failed')
+        } else {
+            shareState.bundle = r.data
+            shareState.error = ''
+            shareState.phase = 'scope'
+        }
+        drawInspector()
+        drawExplorer()
+        drawCanvas()
+    }
+
+    const loadPublishedIds = async () => {
+        const r = await post('/api/agent/tree', { identity: app.identity.id, action: 'list_share_ids' })
+        if (r.ok && r.data && Array.isArray(r.data.items)) {
+            importState.publishedIds = r.data.items
+            if (treeOpMode === 'import' && importState.sourceMode === 'share_id') drawInspector()
+        }
+    }
+
+    const runImportPreview = async () => {
+        let payload
+        try {
+            payload = buildImportPayload()
+        } catch {
+            importState.preview = null
+            importState.error = tt('JSON 格式有误', 'Invalid JSON')
+            drawInspector()
+            return
+        }
+        if (!payload) {
+            importState.preview = null
+            importState.error = ''
+            drawInspector()
+            drawExplorer()
+            drawCanvas()
+            return
+        }
+        importState.loading = true
+        importState.error = ''
+        drawInspector()
+        const r = await post('/api/agent/tree', { ...payload, action: 'merge_preview' })
+        importState.loading = false
+        if (!r.ok) {
+            importState.preview = null
+            importState.error = r.error || tt('读取失败', 'Preview failed')
+        } else {
+            importState.preview = r.data
+            importState.error = ''
+            importState.phase = 'after'
+        }
+        drawInspector()
+        drawExplorer()
+        drawCanvas({ refit: true })
+    }
+
+    const runCompressPreview = async (rootName) => {
+        compressState.selectedRoot = rootName || ''
+        if (!rootName) {
+            compressState.preview = null
+            compressState.error = ''
+            drawInspector()
+            drawExplorer()
+            drawCanvas()
+            return
+        }
+        compressState.loading = true
+        compressState.error = ''
+        compressState.phase = 'before'
+        drawInspector()
+        const r = await post('/api/agent/tree', { identity: app.identity.id, action: 'compress_preview', root_node: rootName })
+        compressState.loading = false
+        if (!r.ok) {
+            compressState.preview = null
+            compressState.error = r.error || tt('压缩预览失败', 'Compression preview failed')
+        } else {
+            compressState.preview = r.data
+            compressState.error = ''
+            compressState.phase = 'before'
+        }
+        drawInspector()
+        drawExplorer()
+        drawCanvas({ anchorName: rootName })
+    }
+
+    const openCompressPanel = async (preferredRoot = '') => {
+        stopImpactAnim()
+        treeOpMode = 'compress'
+        treeDrawerOpen = true
+        compressState.loading = true
+        compressState.error = ''
+        compressState.preview = null
+        syncDrawer()
+        drawInspector()
+        const r = await post('/api/agent/tree', { identity: app.identity.id, action: 'compress_candidates' })
+        compressState.loading = false
+        if (!r.ok) {
+            compressState.error = r.error || tt('扫描失败', 'Scan failed')
+            drawInspector()
+            return
+        }
+        compressState.data = r.data
+        const cands = (r.data && r.data.candidates) || []
+        const pick = (preferredRoot && cands.some((c) => c.root_node === preferredRoot))
+            ? preferredRoot
+            : (cands[0] ? cands[0].root_node : '')
+        if (pick) await runCompressPreview(pick)
+        else { drawInspector(); drawExplorer(); drawCanvas() }
     }
 
     const drawInspector = () => {
+        syncOpButtons()
+        if (treeOpMode === 'share') {
+            const cur = selectedNode ? findNode(treeNodes, selectedNode) : null
+            detail.innerHTML = renderSharePanelHtml(app, cur)
+            const canSubtree = !!(cur && cur.name && cur.name !== 'root' && cur.invariant !== 'hard')
+            const scopeOpts = [
+                { value: '__all__', label: tt('全部自定义技能树', 'All custom skill tree') },
+                ...(canSubtree ? [{ value: cur.name, label: `${tt('当前子树', 'Subtree')} · ${displayNodeLabel(cur, 2)}` }] : []),
+            ]
+            const scopeSel = detail.querySelector('[data-sh-scope]')
+            if (scopeSel) {
+                wireSelect(scopeSel, {
+                    options: scopeOpts,
+                    value: scopeOpts.some((o) => o.value === shareState.scope) ? shareState.scope : '__all__',
+                    onChange: (val) => { shareState.scope = val; runSharePreview() },
+                })
+            }
+            const skCk = detail.querySelector('[data-sh-skills]')
+            if (skCk) skCk.onchange = () => { shareState.includeSkills = skCk.checked; runSharePreview() }
+            return
+        }
+        if (treeOpMode === 'import') {
+            detail.innerHTML = renderImportPanelHtml(app, { gitBranches, curGitBranch })
+            const otherIdentities = (app.identities || []).filter((i) => i.id !== app.identity.id && !i.moved)
+            const otherBranches = (gitBranches || []).filter((b) => b !== curGitBranch)
+            const srcIdSel = detail.querySelector('[data-imp-src-id]')
+            if (srcIdSel && otherIdentities.length) {
+                wireSelect(srcIdSel, {
+                    options: otherIdentities.map((i) => ({ value: i.id, label: i.name || i.id })),
+                    value: importState.sourceIdentity,
+                    onChange: (val) => {
+                        importState.sourceIdentity = val
+                        importState.nodeStrategies = {}
+                        importState.skillStrategies = {}
+                        runImportPreview()
+                    },
+                })
+            }
+            const srcBrSel = detail.querySelector('[data-imp-src-br]')
+            if (srcBrSel && otherBranches.length) {
+                wireSelect(srcBrSel, {
+                    options: otherBranches.map((b) => ({ value: b, label: b })),
+                    value: importState.sourceBranch,
+                    onChange: (val) => {
+                        importState.sourceBranch = val
+                        importState.nodeStrategies = {}
+                        importState.skillStrategies = {}
+                        runImportPreview()
+                    },
+                })
+            }
+            const stratSel = detail.querySelector('[data-imp-strat]')
+            if (stratSel) {
+                wireSelect(stratSel, {
+                    options: IMPORT_STRATEGY_OPTIONS(),
+                    value: importState.defaultStrategy,
+                    onChange: (val) => { importState.defaultStrategy = val; runImportPreview() },
+                })
+            }
+            const disCk = detail.querySelector('[data-imp-disabled]')
+            if (disCk) disCk.onchange = () => { importState.enableImported = !disCk.checked }
+            const sidIn = detail.querySelector('[data-imp-share-id]')
+            if (sidIn) sidIn.oninput = () => { importState.shareId = sidIn.value }
+            const jsonTa = detail.querySelector('[data-imp-json]')
+            if (jsonTa) jsonTa.oninput = () => { importState.bundleText = jsonTa.value }
+            const fileIn = detail.querySelector('[data-imp-file]')
+            if (fileIn) fileIn.onchange = async () => {
+                const f = fileIn.files && fileIn.files[0]
+                if (!f) return
+                importState.bundleText = await f.text()
+                importState.nodeStrategies = {}
+                importState.skillStrategies = {}
+                runImportPreview()
+            }
+            return
+        }
+        if (treeOpMode === 'compress') {
+            detail.innerHTML = renderCompressPanelHtml(app)
+            return
+        }
         const cur = selectedNode ? findNode(treeNodes, selectedNode) : null
         detail.innerHTML = inspectorHtml(cur, situations)
         const kindSel = detail.querySelector('[data-bt-kind]')
@@ -1473,6 +2186,7 @@ async function renderTree(app, body) {
         const viewBtn = e.target.closest('[data-bt-view]')
         if (viewBtn) {
             layoutMenuOpen = false
+            stopImpactAnim()
             const next = viewBtn.dataset.btView === 'list' ? 'list' : 'canvas'
             if (next !== treeViewMode) {
                 treeViewMode = next
@@ -1543,7 +2257,199 @@ async function renderTree(app, body) {
             await runSimulatePayload(probe)
             return
         }
+        if (e.target.closest('[data-bt-share]')) {
+            if (treeOpMode === 'share') { closeOpMode(); return }
+            stopImpactAnim()
+            addingNode = false
+            treeOpMode = 'share'
+            treeDrawerOpen = true
+            const cur = selectedNode ? findNode(treeNodes, selectedNode) : null
+            shareState.scope = (cur && cur.name !== 'root' && cur.invariant !== 'hard') ? cur.name : '__all__'
+            shareState.bundle = null
+            shareState.shareId = ''
+            shareState.statusText = ''
+            syncDrawer()
+            runSharePreview()
+            return
+        }
+        const shareNodeBtn = e.target.closest('[data-bt-share-node]')
+        if (shareNodeBtn) {
+            stopImpactAnim()
+            addingNode = false
+            treeOpMode = 'share'
+            treeDrawerOpen = true
+            shareState.scope = shareNodeBtn.dataset.btShareNode || '__all__'
+            shareState.bundle = null
+            shareState.shareId = ''
+            shareState.statusText = ''
+            syncDrawer()
+            runSharePreview()
+            return
+        }
+        if (e.target.closest('[data-sh-dl]')) {
+            if (!shareState.bundle) return
+            const tag = shareState.bundle.source?.root_node ? `-${shareState.bundle.source.root_node}` : ''
+            downloadJsonFile(`${app.identity.id}${tag}.skilltree.json`, shareState.bundle)
+            shareState.statusText = `✓ ${tt('已导出 .pack', 'Exported')}`
+            drawInspector()
+            return
+        }
+        if (e.target.closest('[data-sh-pub]')) {
+            const btn = e.target.closest('[data-sh-pub]')
+            btn.disabled = true
+            const root_node = shareState.scope === '__all__' ? null : shareState.scope
+            const r = await post('/api/agent/tree', {
+                identity: app.identity.id,
+                action: 'publish_share_id',
+                root_node,
+                include_skills: shareState.includeSkills,
+            })
+            btn.disabled = false
+            if (!r.ok) shareState.statusText = `✕ ${r.error || tt('发布失败', 'Publish failed')}`
+            else {
+                shareState.shareId = r.data.share_id || ''
+                shareState.statusText = `✓ ${tt('共享 ID 已生成', 'Share ID ready')}`
+            }
+            drawInspector()
+            return
+        }
+        if (e.target.closest('[data-sh-copy]')) {
+            if (shareState.shareId) {
+                try {
+                    await navigator.clipboard.writeText(shareState.shareId)
+                    shareState.statusText = `✓ ${tt('已复制', 'Copied')}`
+                    drawInspector()
+                } catch {}
+            }
+            return
+        }
+        if (e.target.closest('[data-bt-import]')) {
+            if (treeOpMode === 'import') { closeOpMode(); return }
+            stopImpactAnim()
+            addingNode = false
+            treeOpMode = 'import'
+            treeDrawerOpen = true
+            syncDrawer()
+            drawInspector()
+            loadPublishedIds()
+            if ((importState.sourceMode !== 'bundle' || importState.bundleText.trim())
+                && (importState.sourceMode !== 'share_id' || importState.shareId.trim())) {
+                runImportPreview()
+            }
+            return
+        }
+        const impModeBtn = e.target.closest('[data-imp-mode]')
+        if (impModeBtn) {
+            importState.sourceMode = impModeBtn.dataset.impMode
+            importState.nodeStrategies = {}
+            importState.skillStrategies = {}
+            importState.preview = null
+            importState.error = ''
+            drawInspector()
+            drawExplorer()
+            drawCanvas()
+            if (importState.sourceMode === 'share_id') loadPublishedIds()
+            if ((importState.sourceMode !== 'bundle' || importState.bundleText.trim())
+                && (importState.sourceMode !== 'share_id' || importState.shareId.trim())) {
+                runImportPreview()
+            }
+            return
+        }
+        const pickSid = e.target.closest('[data-imp-pick-id]')
+        if (pickSid) {
+            importState.shareId = pickSid.dataset.impPickId
+            importState.nodeStrategies = {}
+            importState.skillStrategies = {}
+            runImportPreview()
+            return
+        }
+        if (e.target.closest('[data-imp-load]')) {
+            runImportPreview()
+            return
+        }
+        const impStrat = e.target.closest('[data-imp-item-strat]')
+        if (impStrat) {
+            if (impStrat.dataset.impKind === 'node') importState.nodeStrategies[impStrat.dataset.impName] = impStrat.dataset.impItemStrat
+            else importState.skillStrategies[impStrat.dataset.impName] = impStrat.dataset.impItemStrat
+            runImportPreview()
+            return
+        }
+        if (e.target.closest('[data-imp-apply]')) {
+            let payload
+            try { payload = buildImportPayload() } catch { return toast(tt('JSON 格式有误', 'Invalid JSON'), { error: true }) }
+            if (!payload) return
+            const btn = e.target.closest('[data-imp-apply]')
+            btn.disabled = true
+            const r = await post('/api/agent/tree', { ...payload, action: 'merge_apply', enable_imported: importState.enableImported })
+            btn.disabled = false
+            if (!r.ok) return said(r)
+            const ap = r.data?.applied || {}
+            const nCnt = (ap.nodes_added || []).length + (ap.nodes_updated || []).length + (ap.nodes_renamed || []).length
+            const sCnt = (ap.skills_added || []).length + (ap.skills_updated || []).length + (ap.skills_renamed || []).length
+            toast(tt(`导入完成：${nCnt} 个节点，${sCnt} 个技能`, `Imported ${nCnt} node(s), ${sCnt} skill(s)`))
+            stopImpactAnim()
+            treeOpMode = ''
+            importState.preview = null
+            canvasCollapsed = null
+            renderTree(app, body)
+            return
+        }
+        if (e.target.closest('[data-bt-compress]')) {
+            if (treeOpMode === 'compress') { closeOpMode(); return }
+            addingNode = false
+            openCompressPanel(selectedNode || '')
+            return
+        }
+        const cmpNodeBtn = e.target.closest('[data-bt-compress-node]')
+        if (cmpNodeBtn) {
+            addingNode = false
+            openCompressPanel(cmpNodeBtn.dataset.btCompressNode || '')
+            return
+        }
+        const cmpPick = e.target.closest('[data-cmp-pick]')
+        if (cmpPick) {
+            runCompressPreview(cmpPick.dataset.cmpPick)
+            return
+        }
+        if (e.target.closest('[data-cmp-apply]')) {
+            if (!compressState.selectedRoot) return
+            stopImpactAnim()
+            const btn = e.target.closest('[data-cmp-apply]')
+            btn.disabled = true
+            const r = await post('/api/agent/tree', { identity: app.identity.id, action: 'compress_apply', root_node: compressState.selectedRoot })
+            btn.disabled = false
+            if (!r.ok) return said(r)
+            const info = r.data?.compressed || {}
+            toast(tt(`已压缩：${info.before_count} → 1 (${info.node})`, `Compressed ${info.before_count} → 1 (${info.node})`))
+            treeOpMode = ''
+            compressState.preview = null
+            selectedNode = info.node || selectedNode
+            canvasCollapsed = null
+            renderTree(app, body)
+            return
+        }
+        const decompBtn = e.target.closest('[data-bt-decompress-node]')
+        if (decompBtn) {
+            stopImpactAnim()
+            const targetName = decompBtn.dataset.btDecompressNode
+            decompBtn.disabled = true
+            const r = await post('/api/agent/tree', { identity: app.identity.id, action: 'decompress_apply', node_name: targetName })
+            decompBtn.disabled = false
+            if (!r.ok) return said(r)
+            const dec = r.data?.decompressed || {}
+            toast(tt(`已解压还原 ${dec.count || 0} 个节点`, `Decompressed ${dec.count || 0} nodes`))
+            treeOpMode = ''
+            selectedNode = targetName
+            canvasCollapsed = null
+            renderTree(app, body)
+            return
+        }
+        if (e.target.closest('[data-bt-op-close]')) {
+            closeOpMode()
+            return
+        }
         if (e.target.closest('[data-bt-drawer-close]')) {
+            if (treeOpMode) { closeOpMode(); treeDrawerOpen = false; syncDrawer(); return }
             treeDrawerOpen = false
             addingNode = false
             syncDrawer()
@@ -1563,7 +2469,7 @@ async function renderTree(app, body) {
             drawCanvas()
             return
         }
-        if (e.target.closest('[data-bt-new]')) { addingNode = true; treeDrawerOpen = true; syncDrawer(); drawExplorer(); drawCanvas(); drawInspector(); return }
+        if (e.target.closest('[data-bt-new]')) { stopImpactAnim(); treeOpMode = ''; addingNode = true; treeDrawerOpen = true; syncDrawer(); drawExplorer(); drawCanvas(); drawInspector(); return }
         if (e.target.closest('[data-bt-cancel]')) { addingNode = false; syncDrawer(); drawExplorer(); drawCanvas(); drawInspector(); return }
         const tog = e.target.closest('[data-bt-toggle]')
         if (tog) {
@@ -1575,6 +2481,32 @@ async function renderTree(app, body) {
         if (sel) {
             addingNode = false
             selectedNode = sel.dataset.btSel
+            if (treeOpMode === 'compress') {
+                const cands = (compressState.data && compressState.data.candidates) || []
+                if (cands.some((c) => c.root_node === selectedNode) && selectedNode !== compressState.selectedRoot) {
+                    runCompressPreview(selectedNode)
+                    return
+                }
+                drawExplorer()
+                drawCanvas({ anchorName: selectedNode })
+                return
+            }
+            if (treeOpMode === 'share') {
+                const picked = findNode(treeNodes, selectedNode)
+                if (picked && picked.name !== 'root' && picked.invariant !== 'hard') {
+                    shareState.scope = selectedNode
+                    runSharePreview()
+                    return
+                }
+                drawExplorer()
+                drawCanvas({ anchorName: selectedNode })
+                return
+            }
+            if (treeOpMode === 'import') {
+                drawExplorer()
+                drawCanvas({ anchorName: selectedNode })
+                return
+            }
             treeDrawerOpen = true
             syncDrawer()
             drawExplorer()

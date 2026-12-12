@@ -931,6 +931,15 @@ export function renderSkillTreeSvg(layout, state = {}) {
     const simHalted = !!state.simHalted
     const simActive = simPathSet.size > 0 || !!simHitName || simCtxSet.size > 0
 
+    // Optional live impact overlay for Share / Import / Compress (alternating light/dim in-place)
+    const impact = state.impact && typeof state.impact === 'object' ? state.impact : null
+    const impMode = impact ? String(impact.mode || '') : ''
+    const impPhase = impact ? String(impact.phase || (impMode === 'share' ? 'scope' : (impMode === 'compress' ? 'before' : 'after'))) : ''
+    const shareSet = impact && impact.shareSet instanceof Set ? impact.shareSet : new Set()
+    const foldRoot = impact && impact.foldRoot ? String(impact.foldRoot) : ''
+    const foldSet = impact && impact.foldSet instanceof Set ? impact.foldSet : new Set()
+    const foldRootItem = foldRoot && layout.byName ? layout.byName.get(foldRoot) : null
+
     const matchSet = new Set()
     if (query) {
         for (const item of layout.nodes) {
@@ -951,6 +960,11 @@ export function renderSkillTreeSvg(layout, state = {}) {
         const queryActive = query.length > 0
         const queryHit = !queryActive || matchSet.has(edge.from) || matchSet.has(edge.to)
         const simDim = simActive && !onSimPath
+        const toMergeStatus = impMode === 'import' && toItem?.node?.merge_status && toItem.node.merge_status !== 'existing'
+            ? `st-imp-${toItem.node.merge_status}`
+            : (impMode === 'import' ? 'st-imp-base' : '')
+        const isFoldEdge = impMode === 'compress' && foldRoot && foldSet.has(edge.to) && edge.to !== foldRoot
+        const shareEdgeCls = impMode === 'share' ? (shareSet.has(edge.to) ? 'st-share-in' : 'st-share-out') : ''
         const cls = [
             'st-edge',
             edge.isSkeleton ? 'skeleton' : '',
@@ -959,6 +973,9 @@ export function renderSkillTreeSvg(layout, state = {}) {
             onSimPath ? (isSimStopEdge ? 'sim-stop' : (isSimCtxEdge ? 'sim-ctx' : 'sim-path')) : '',
             simDim ? 'sim-dim' : '',
             queryActive && !queryHit ? 'muted' : '',
+            toMergeStatus,
+            isFoldEdge ? 'st-fold-edge' : (impMode === 'compress' && foldRoot ? 'st-fold-bg' : ''),
+            shareEdgeCls,
         ].filter(Boolean).join(' ')
         const ordHtml = edge.order !== null
             ? `<text class="st-ord${simDim ? ' sim-dim' : ''}" x="${edge.orderX}" y="${edge.orderY}" text-anchor="middle">${edge.order}</text>`
@@ -976,6 +993,14 @@ export function renderSkillTreeSvg(layout, state = {}) {
         const isSimDim = simActive && !isSimPath && !isSimHit && !isSimCtx
         const isQueryMatch = query.length > 0 && matchSet.has(item.name)
         const isMuted = query.length > 0 && !isQueryMatch && !isSelected
+
+        const ms = impMode === 'import' && item.node?.merge_status && item.node.merge_status !== 'existing'
+            ? item.node.merge_status
+            : ''
+        const isFoldTarget = impMode === 'compress' && foldRoot && item.name === foldRoot
+        const isFoldChild = impMode === 'compress' && foldRoot && item.name !== foldRoot && foldSet.has(item.name) && !!foldRootItem
+        const isShareIn = impMode === 'share' && shareSet.has(item.name)
+        const compressedCount = Number(item.node?.origin?.compressed_count || 0)
 
         const cls = [
             'st-node',
@@ -997,6 +1022,11 @@ export function renderSkillTreeSvg(layout, state = {}) {
             isSimDim ? 'sim-dim' : '',
             isQueryMatch ? 'q-hit' : '',
             isMuted ? 'muted' : '',
+            compressedCount > 0 ? 'st-compressed' : '',
+            ms ? `st-imp-${ms}` : (impMode === 'import' ? 'st-imp-base' : ''),
+            isFoldTarget ? 'st-fold-target' : '',
+            isFoldChild ? 'st-fold-child' : (impMode === 'compress' && foldRoot && !isFoldTarget ? 'st-fold-bg' : ''),
+            impMode === 'share' ? (isShareIn ? 'st-share-in' : 'st-share-out') : '',
         ].filter(Boolean).join(' ')
 
         const shortLabel = truncateLabel(item.label, 18)
@@ -1058,6 +1088,22 @@ export function renderSkillTreeSvg(layout, state = {}) {
             </g>`
         }
 
+        // Impact micro-pill (Import status / Compress N->1 / Compressed node indicator)
+        let impactBadge = ''
+        if (isFoldTarget) {
+            const txt = `${impact.beforeCount || 2}→1`
+            const bw = Math.max(32, txt.length * 6.5 + 12)
+            impactBadge = `<g class="st-imp-pill is-compress" transform="translate(0, ${(-item.r - 13).toFixed(1)})"><rect x="${(-bw / 2).toFixed(1)}" y="-8" width="${bw}" height="16" rx="8"/><text x="0" y="3" text-anchor="middle">${esc(txt)}</text></g>`
+        } else if (ms && ms !== 'same') {
+            const txt = ms === 'add' ? tt('+新增', '+NEW') : ms === 'conflict' ? tt('~冲突', '~DIFF') : ms === 'rename' ? tt('重命名', 'RENAME') : tt('锁定', 'LOCK')
+            const bw = Math.max(34, txt.length * 7.2 + 12)
+            impactBadge = `<g class="st-imp-pill is-${esc(ms)}" transform="translate(0, ${(-item.r - 13).toFixed(1)})"><rect x="${(-bw / 2).toFixed(1)}" y="-8" width="${bw}" height="16" rx="8"/><text x="0" y="3" text-anchor="middle">${esc(txt)}</text></g>`
+        } else if (compressedCount > 0 && !impMode) {
+            const txt = `${compressedCount}→1`
+            const bw = Math.max(30, txt.length * 6.4 + 10)
+            impactBadge = `<g class="st-imp-pill is-compressed-tag" transform="translate(0, ${(-item.r - 12).toFixed(1)})"><rect x="${(-bw / 2).toFixed(1)}" y="-7.5" width="${bw}" height="15" rx="7.5"/><text x="0" y="3" text-anchor="middle">${esc(txt)}</text></g>`
+        }
+
         const customDot = item.isCustom && !simActive
             ? `<circle class="st-custom-dot" cx="0" cy="${(-item.r - 5.5).toFixed(1)}" r="2.3" />`
             : ''
@@ -1069,21 +1115,29 @@ export function renderSkillTreeSvg(layout, state = {}) {
             item.uses ? `· ${item.uses}` : '',
         ].filter(Boolean).join(' ')
 
-        return `<g class="${cls}" transform="translate(${item.x}, ${item.y})" data-bt-sel="${esc(item.name)}" data-bt-node="${esc(item.name)}" tabindex="0" role="button" aria-label="${esc(item.label)}">
+        const foldStyle = isFoldChild
+            ? ` style="--fold-dx:${Math.round(foldRootItem.x - item.x)}px;--fold-dy:${Math.round(foldRootItem.y - item.y)}px"`
+            : ''
+
+        return `<g class="${cls}" transform="translate(${item.x}, ${item.y})" data-bt-sel="${esc(item.name)}" data-bt-node="${esc(item.name)}" tabindex="0" role="button" aria-label="${esc(item.label)}"${foldStyle}>
             <title>${esc(titleParts)}</title>
-            ${atomShapeSvg(item)}
-            ${ATOM_ICONS[item.atom] || ATOM_ICONS.nothing}
-            ${gateSvg}
-            ${coolSvg}
-            ${customDot}
-            ${resSvg}
-            ${foldBadge}
-            ${coreBadge}
-            <text class="st-lbl-text" x="0" y="${labelY}" text-anchor="middle">${esc(shortLabel)}</text>
+            <g class="st-node-inner">
+                ${atomShapeSvg(item)}
+                ${ATOM_ICONS[item.atom] || ATOM_ICONS.nothing}
+                ${gateSvg}
+                ${coolSvg}
+                ${customDot}
+                ${resSvg}
+                ${foldBadge}
+                ${coreBadge}
+                ${impactBadge}
+                <text class="st-lbl-text" x="0" y="${labelY}" text-anchor="middle">${esc(shortLabel)}</text>
+            </g>
         </g>`
     }).join('')
 
-    return `<svg class="st-svg" data-layout-w="${layout.width}" data-layout-h="${layout.height}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(tt('生长行为树', 'Growing Behavior Tree'))}">
+    const impAttrs = impMode ? ` data-st-impact="${esc(impMode)}" data-st-phase="${esc(impPhase)}"` : ''
+    return `<svg class="st-svg" data-layout-w="${layout.width}" data-layout-h="${layout.height}"${impAttrs} xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(tt('生长行为树', 'Growing Behavior Tree'))}">
         <g class="st-vp" data-st-viewport>
             <g class="st-edges">${edgesHtml}</g>
             <g class="st-nodes">${nodesHtml}</g>
