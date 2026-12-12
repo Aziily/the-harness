@@ -951,6 +951,7 @@ export function renderSkillTreeSvg(layout, state = {}) {
         const queryActive = query.length > 0
         const queryHit = !queryActive || matchSet.has(edge.from) || matchSet.has(edge.to)
         const simDim = simActive && !onSimPath
+        const isNewEdge = Boolean(toItem?.node?.preview_new)
         const cls = [
             'st-edge',
             edge.isSkeleton ? 'skeleton' : '',
@@ -959,6 +960,7 @@ export function renderSkillTreeSvg(layout, state = {}) {
             onSimPath ? (isSimStopEdge ? 'sim-stop' : (isSimCtxEdge ? 'sim-ctx' : 'sim-path')) : '',
             simDim ? 'sim-dim' : '',
             queryActive && !queryHit ? 'muted' : '',
+            isNewEdge ? 'st-new-edge' : '',
         ].filter(Boolean).join(' ')
         const ordHtml = edge.order !== null
             ? `<text class="st-ord${simDim ? ' sim-dim' : ''}" x="${edge.orderX}" y="${edge.orderY}" text-anchor="middle">${edge.order}</text>`
@@ -976,6 +978,7 @@ export function renderSkillTreeSvg(layout, state = {}) {
         const isSimDim = simActive && !isSimPath && !isSimHit && !isSimCtx
         const isQueryMatch = query.length > 0 && matchSet.has(item.name)
         const isMuted = query.length > 0 && !isQueryMatch && !isSelected
+        const isNewPreview = Boolean(item.node?.preview_new)
 
         const cls = [
             'st-node',
@@ -997,6 +1000,7 @@ export function renderSkillTreeSvg(layout, state = {}) {
             isSimDim ? 'sim-dim' : '',
             isQueryMatch ? 'q-hit' : '',
             isMuted ? 'muted' : '',
+            isNewPreview ? 'st-new-preview' : '',
         ].filter(Boolean).join(' ')
 
         const shortLabel = truncateLabel(item.label, 18)
@@ -1058,7 +1062,17 @@ export function renderSkillTreeSvg(layout, state = {}) {
             </g>`
         }
 
-        const customDot = item.isCustom && !simActive
+        let newBadge = ''
+        if (isNewPreview) {
+            const txt = tt('+ 新建', '+ NEW')
+            const bw = Math.max(34, Math.round(txt.length * 6.4 + 10))
+            newBadge = `<g class="st-new-pill" transform="translate(${(item.r + bw / 2 + 3).toFixed(1)}, ${(-item.r + 2).toFixed(1)})">
+                <rect x="${(-bw / 2).toFixed(1)}" y="-7" width="${bw}" height="14" rx="7" />
+                <text x="0" y="3" text-anchor="middle">${esc(txt)}</text>
+            </g>`
+        }
+
+        const customDot = item.isCustom && !simActive && !isNewPreview
             ? `<circle class="st-custom-dot" cx="0" cy="${(-item.r - 5.5).toFixed(1)}" r="2.3" />`
             : ''
 
@@ -1069,13 +1083,18 @@ export function renderSkillTreeSvg(layout, state = {}) {
             item.uses ? `· ${item.uses}` : '',
         ].filter(Boolean).join(' ')
 
-        return `<g class="${cls}" transform="translate(${item.x}, ${item.y})" data-bt-sel="${esc(item.name)}" data-bt-node="${esc(item.name)}" tabindex="0" role="button" aria-label="${esc(item.label)}">
+        const selAttrs = isNewPreview
+            ? ' data-bt-preview-new="1" aria-hidden="true"'
+            : ` data-bt-sel="${esc(item.name)}" data-bt-node="${esc(item.name)}" tabindex="0" role="button" aria-label="${esc(item.label)}"`
+
+        return `<g class="${cls}" transform="translate(${item.x}, ${item.y})"${selAttrs}>
             <title>${esc(titleParts)}</title>
             ${atomShapeSvg(item)}
             ${ATOM_ICONS[item.atom] || ATOM_ICONS.nothing}
             ${gateSvg}
             ${coolSvg}
             ${customDot}
+            ${newBadge}
             ${resSvg}
             ${foldBadge}
             ${coreBadge}
