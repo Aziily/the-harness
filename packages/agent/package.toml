@@ -1,6 +1,6 @@
 [package]
 name = "agent"
-version = "0.5.1"
+version = "0.6.0"
 summary = "Ghost Bot: persistent identity, multi-turn dialogue and private memory over the Harness task engine"
 harness = ">=0.91.1,<2"
 

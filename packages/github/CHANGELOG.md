@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- Watched-repository `github.notification` events now include a bounded `body` preview and enrich matching `/notifications` updates in the same poll with `author`, `state`, `draft`, `labels`, and `body` without extra GitHub API calls.
+
 ## 0.3.0
 
 - `github` can now watch specific repositories (`repos` channel field or `--repos owner/repo,...`) directly for new and updated issues and pull requests without GitHub Watch, adds `pulls_and_issues`, `pulls` and `issues` wake policies, and includes pull request file diffs and recent issue/PR comments in `github.read`.
