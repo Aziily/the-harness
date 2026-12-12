@@ -1043,10 +1043,117 @@ def tree(server, body):
         found.tree.git_revert(str(body.get("ref") or name or ""))
     elif action == "git_cherry_pick":
         found.tree.git_cherry_pick(str(body.get("ref") or name or ""))
+    elif action == "git_snapshot":
+        from harness_agent.tree import bundle as tree_bundle
+
+        ref = _one(body.get("ref")) or name or "HEAD"
+        return tree_bundle.snapshot_tree_at_ref(found.tree, str(ref))
+    elif action == "export_bundle":
+        from harness_agent.tree import bundle as tree_bundle
+
+        root_node = _one(body.get("root_node")) or _one(body.get("name")) or None
+        include_skills = body.get("include_skills", True) is not False
+        extra_skills = body.get("extra_skills") or ()
+        return tree_bundle.export_skill_tree(
+            found.identity,
+            tree=found.tree,
+            root_node=root_node,
+            include_skills=include_skills,
+            extra_skills=extra_skills,
+        )
+    elif action == "publish_share_id":
+        from harness_agent.tree import bundle as tree_bundle
+
+        root_node = _one(body.get("root_node")) or _one(body.get("name")) or None
+        include_skills = body.get("include_skills", True) is not False
+        target = str(_one(body.get("target")) or "local")
+        slug = _one(body.get("slug")) or None
+        public = bool(body.get("public", False))
+        return tree_bundle.publish_skill_tree_id(
+            found.identity,
+            tree=found.tree,
+            root_node=root_node,
+            include_skills=include_skills,
+            target=target,
+            slug=slug,
+            public=public,
+        )
+    elif action == "resolve_share_id":
+        from harness_agent.tree import bundle as tree_bundle
+
+        return tree_bundle.resolve_share_id(str(_one(body.get("share_id")) or ""))
+    elif action == "list_share_ids":
+        from harness_agent.tree import bundle as tree_bundle
+
+        return {"ok": True, "items": tree_bundle.list_published_share_ids()}
+    elif action == "compress_candidates":
+        from harness_agent.tree import bundle as tree_bundle
+
+        return tree_bundle.list_compression_candidates(found.identity, tree=found.tree)
+    elif action == "compress_preview":
+        from harness_agent.tree import bundle as tree_bundle
+
+        root_node = _one(body.get("root_node")) or _one(body.get("name")) or ""
+        return tree_bundle.preview_compress_subtree(
+            found.identity,
+            tree=found.tree,
+            root_node=str(root_node),
+            new_name=_one(body.get("new_name")) or None,
+            skill_name=_one(body.get("skill_name")) or None,
+        )
+    elif action == "compress_apply":
+        from harness_agent.tree import bundle as tree_bundle
+
+        root_node = _one(body.get("root_node")) or _one(body.get("name")) or ""
+        return tree_bundle.compress_subtree(
+            found.identity,
+            tree=found.tree,
+            root_node=str(root_node),
+            new_name=_one(body.get("new_name")) or None,
+            skill_name=_one(body.get("skill_name")) or None,
+        )
+    elif action == "decompress_apply":
+        from harness_agent.tree import bundle as tree_bundle
+
+        node_name = _one(body.get("node_name")) or _one(body.get("name")) or ""
+        return tree_bundle.decompress_node(found.identity, tree=found.tree, node_name=str(node_name))
+    elif action in ("merge_preview", "merge_apply"):
+        from harness_agent.tree import bundle as tree_bundle
+
+        source_identity_name = _one(body.get("source_identity"))
+        source_identity = None
+        source_tree = None
+        if source_identity_name:
+            src_life = _life(server, {"identity": source_identity_name})
+            source_identity = src_life.identity
+            source_tree = src_life.tree
+        kwargs = {
+            "target_tree": found.tree,
+            "bundle": body.get("bundle") if isinstance(body.get("bundle"), dict) else None,
+            "share_id": _one(body.get("share_id")) or None,
+            "source_identity": source_identity,
+            "source_tree": source_tree,
+            "source_branch": _one(body.get("source_branch")) or None,
+            "root_node": _one(body.get("root_node")) or None,
+            "include_skills": body.get("include_skills", True) is not False,
+            "default_strategy": str(_one(body.get("default_strategy")) or "skip"),
+            "node_strategies": body.get("node_strategies") if isinstance(body.get("node_strategies"), dict) else None,
+            "skill_strategies": body.get("skill_strategies") if isinstance(body.get("skill_strategies"), dict) else None,
+        }
+        if action == "merge_preview":
+            plan = tree_bundle.preview_skill_tree_merge(found.identity, **kwargs)
+            return {k: v for k, v in plan.items() if not k.startswith("_")}
+        return tree_bundle.apply_skill_tree_merge(
+            found.identity,
+            **kwargs,
+            enable_imported=bool(body.get("enable_imported", False)),
+        )
     elif action:
         raise Problem(
             f"no action {action!r} for the tree",
-            "the actions are add, edit, move, wrap, enable, disable, remove, simulate, and git_*",
+            "the actions are add, edit, move, wrap, enable, disable, remove, simulate, git_*, "
+            "export_bundle, publish_share_id, resolve_share_id, list_share_ids, "
+            "compress_candidates, compress_preview, compress_apply, decompress_apply, merge_preview, and merge_apply",
             code="no_action",
         )
     if body.get("all") is True or _flag(body.get("all")):

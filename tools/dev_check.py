@@ -120,6 +120,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_app_host_path_and_symlink_safety",
     "test_app_terminal_shell",
     "test_tree_git_option_injection",
+    "test_skill_tree_share_merge",
     "test_windows_isolation_and_codex_mcp_approval",
     "test_auto_title_fixes",
     "test_bt_skill_waiting_protocol",
