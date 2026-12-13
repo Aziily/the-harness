@@ -5253,11 +5253,22 @@ class Life(
         if verdict == "approve":
             from harness.sdk import approval as approval_ssot
 
+            vocab_effect = None
+            try:
+                verbs = place.vocabulary().get("verbs") or {} if hasattr(place, "vocabulary") else {}
+                vocab_effect = (verbs.get(verb) or {}).get("effect")
+            except Exception:
+                vocab_effect = None
             place_label = (getattr(place, "row", {}) or {}).get("name") or place.id
             args_dict = args if isinstance(args, dict) else {}
             target_hint = str(args_dict.get("text") or args_dict.get("command") or args_dict.get("path") or obj or "").strip()
             presented = approval_ssot.present(
-                {"verb": verb, "target": target_hint, "input": args_dict},
+                {
+                    "verb": verb,
+                    "target": target_hint,
+                    "input": args_dict,
+                    **({"effect": vocab_effect} if vocab_effect else {}),
+                },
                 place_name=place_label,
             )
             state, why = self.approvals.ask(
@@ -5321,6 +5332,24 @@ class Life(
             own_place = meta.get("place") == getattr(place, "id", None)
         else:
             own_place = meta.get("place") == getattr(place, "id", None) or chat == MAIN
+        values = row.get("values") if isinstance(row.get("values"), dict) else {}
+        channel_kind = row.get("channel") or (place_id if (place_id and place_id in self.channel_kinds) else None)
+        declared_reply = ((self.channel_kinds.get(channel_kind or place_id) or {}).get("messages") or {}).get("reply")
+        reply_verb = declared_reply or (f"{channel_kind}.reply" if channel_kind else None)
+        raw_reply_policy = str(values.get("reply_policy") or "").strip().lower()
+        scoped_reply_policy = (
+            raw_reply_policy
+            if (
+                resolved_kind == "space"
+                and proactive == "do"
+                and own_place
+                and in_chat
+                and raw_reply_policy in ("approve", "auto")
+                and reply_verb
+                and verb == reply_verb
+            )
+            else None
+        )
         return safety.evaluate_policy(
             level=self.levels.get(chat, "own"),
             effect=(effect or "change").lower(),
@@ -5333,6 +5362,7 @@ class Life(
             mode=self._chat_mode(chat),
             norms=self.norms,
             place_id=getattr(place, "id", None),
+            reply_policy=scoped_reply_policy,
         )
 
     def approve_send(self, chat, request) -> tuple:

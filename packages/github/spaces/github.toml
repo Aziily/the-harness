@@ -8,14 +8,32 @@ entry = "harness_github.space:main"
 # an account is connected (the agent package's channels.py reads this table).
 [channel]
 name = { en = "GitHub", zh = "GitHub" }
-about = { en = "Your GitHub notifications through the gh command line (signed in with gh auth login)", zh = "通过 gh 命令行接入你的 GitHub 通知（用 gh auth login 登录）" }
-serve = ["--config", "{config}", "--wake", "{wake}", "--scope", "{scope}"]
+about = { en = "GitHub notifications and watched repositories through gh", zh = "通过 gh 接入 GitHub 通知与所关注仓库" }
+serve = ["--config", "{config}", "--wake", "{wake}", "--scope", "{scope}", "--reply-policy", "{reply_policy}"]
 
 [[channel.fields]]
 id = "repos"
 kind = "text"
 label = { en = "Repositories", zh = "仓库" }
 help = { en = "owner/repo, comma-separated; watches issues and pull requests directly", zh = "owner/repo，用逗号分隔；直接跟进这些仓库的 Issue 和 PR" }
+
+[[channel.fields]]
+id = "reply_policy"
+kind = "choice"
+label = { en = "Replies", zh = "回复方式" }
+default = "local"
+choices = [
+    { value = "local", en = "Local chat only", zh = "仅本地对话" },
+    { value = "approve", en = "Ask before posting in watched repositories", zh = "在所填仓库发布前询问" },
+    { value = "auto", en = "Post automatically in watched repositories", zh = "在所填仓库自动发布" },
+]
+
+[[channel.fields]]
+id = "token"
+kind = "secret"
+env = "HARNESS_GITHUB_TOKEN"
+label = { en = "Token", zh = "Token" }
+help = { en = "Optional bot or fine-grained token; uses gh auth login when empty", zh = "可选的机器人或细粒度 Token；留空则使用 gh auth login" }
 
 [[channel.fields]]
 id = "wake"

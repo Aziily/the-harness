@@ -1744,6 +1744,13 @@ class _LifeSkillsMixin:
         place = self.places.get(meta.get("place"))
         kind = place.kind if place is not None else None
         place_policy = places_module.proactive(self.identity, place.row) if place is not None else "do"
+        if (
+            place is not None
+            and place_policy == "off"
+            and (place.row.get("channel") or (place.id and place.id in self.channel_kinds))
+            and not places_module.is_explicit_off(self.identity, {"id": str(place.id or ""), **(place.row or {})})
+        ):
+            place_policy = "learn"
         row = next((r for r in self.learning.skills() if r["name"] == name), None)
         skill_dir = self.learning.skills_root / name
         program_path = skill_dir / "program.py"

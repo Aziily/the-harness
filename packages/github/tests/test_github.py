@@ -1,11 +1,15 @@
 """The GitHub space against a fake gh: what arrives, what wakes, and one outcome for each act."""
 
 import asyncio
-from datetime import datetime, timezone
+import base64
+from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
+from typing import Any
 import unittest
+from unittest import mock
 
 from agent_space import End, Participant, generate_key
 
@@ -13,13 +17,18 @@ from harness_github import space as github
 
 
 class FakeGh:
-    """GitHub's notifications, repo issues/PRs, files and comments API as `gh api` gives it."""
+    """GitHub's notifications, repo issues/PRs, reviews, files, contents and search API as `gh api` gives it."""
 
     def __init__(self):
         self.rows, self.calls, self.comments, self.read = [], [], [], []
         self.repo_issues: dict[str, list[dict]] = {}
         self.pr_files: dict[tuple[str, int], list[dict]] = {}
+        self.pr_reviews: dict[tuple[str, int], list[dict]] = {}
+        self.pr_review_comments: dict[tuple[str, int], list[dict]] = {}
         self.issue_comments: dict[tuple[str, int], list[dict]] = {}
+        self.repo_contents: dict[tuple[str, str, str], Any] = {}
+        self.search_code_items: list[dict] = []
+        self.search_issue_items: list[dict] = []
         self.subjects: dict[str, dict] = {}
         self.comment_timestamp: str | None = None
         self.failing = None
@@ -35,20 +44,23 @@ class FakeGh:
             "repository": {"full_name": repo, "html_url": f"https://github.com/{repo}"}}]
 
     def open_item(self, repo, number, *, kind="PullRequest", title="Add tests",
-                  updated="2026-12-01T10:00:00Z", author="dev", body="Details.", state="open",
-                  draft=False, labels=(), base="main", head="feat/tests", files=(), comments=()):
+                  updated="2026-12-01T10:00:00Z", created=None, author="dev", author_type="User",
+                  body="Details.", state="open", draft=False, labels=(), base="main", head="feat/tests",
+                  files=(), comments=(), reviews=(), review_comments=()):
         is_pr = kind == "PullRequest"
         api = f"https://api.github.com/repos/{repo}/{'pulls' if is_pr else 'issues'}/{number}"
         page = f"https://github.com/{repo}/{'pull' if is_pr else 'issues'}/{number}"
         label_rows = [{"name": lbl} for lbl in labels]
+        user_obj = {"login": author, **({"type": author_type} if author_type else {})}
         item = {
             "number": number,
             "title": title,
             "state": state,
             "updated_at": updated,
+            **({"created_at": created} if created else {}),
             "url": f"https://api.github.com/repos/{repo}/issues/{number}",
             "html_url": page,
-            "user": {"login": author},
+            "user": user_obj,
             "body": body,
             "labels": label_rows,
         }
@@ -60,7 +72,7 @@ class FakeGh:
         subj = {
             "number": number,
             "state": state,
-            "user": {"login": author},
+            "user": user_obj,
             "body": body,
             "labels": label_rows,
         }
@@ -79,8 +91,28 @@ class FakeGh:
             self.pr_files[(repo, number)] = list(files)
         if comments:
             self.issue_comments[(repo, number)] = list(comments)
+        if reviews:
+            self.pr_reviews[(repo, number)] = list(reviews)
+        if review_comments:
+            self.pr_review_comments[(repo, number)] = list(review_comments)
+
+    def set_file(self, repo: str, path: str, text: str, *, ref: str = ""):
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        self.repo_contents[(repo, path.strip("/"), ref)] = {
+            "type": "file",
+            "name": path.strip("/").rsplit("/", 1)[-1],
+            "path": path.strip("/"),
+            "encoding": "base64",
+            "content": encoded,
+            "size": len(text.encode("utf-8")),
+        }
+
+    def set_dir(self, repo: str, path: str, entries: list[dict], *, ref: str = ""):
+        self.repo_contents[(repo, path.strip("/"), ref)] = list(entries)
 
     def __call__(self, args, body=None):
+        import urllib.parse
+
         self.calls.append((list(args), body))
         if self.failing:
             raise github.GhError(*self.failing)
@@ -88,16 +120,12 @@ class FakeGh:
         if first == "user":
             return {}, {"login": "octo"}
         if first.startswith("notifications?"):
-            import urllib.parse
-
             query = dict(urllib.parse.parse_qsl(first.split("?", 1)[1]))
             since, page = query["since"], int(query.get("page", 1))
             assert query.get("participating") == "true"
             found = sorted((r for r in self.rows if r["updated_at"] >= since), key=lambda r: r["updated_at"], reverse=True)
             return {"x-poll-interval": self.poll}, found[(page - 1) * github.PAGE:page * github.PAGE]
         if first.startswith("repos/") and "/issues?" in first:
-            import urllib.parse
-
             path_part, qs = first.split("?", 1)
             repo = path_part[len("repos/"):-len("/issues")]
             query = dict(urllib.parse.parse_qsl(qs))
@@ -114,12 +142,40 @@ class FakeGh:
             repo, tail = rest.split("/pulls/", 1)
             number = int(tail.split("/", 1)[0])
             return {}, list(self.pr_files.get((repo, number), ()))
+        if first.startswith("repos/") and "/pulls/" in first and "/reviews" in first:
+            path_part = first.split("?", 1)[0]
+            rest = path_part[len("repos/"):]
+            repo, tail = rest.split("/pulls/", 1)
+            number = int(tail.split("/", 1)[0])
+            return {}, list(self.pr_reviews.get((repo, number), ()))
+        if first.startswith("repos/") and "/pulls/" in first and "/comments" in first:
+            path_part = first.split("?", 1)[0]
+            rest = path_part[len("repos/"):]
+            repo, tail = rest.split("/pulls/", 1)
+            number = int(tail.split("/", 1)[0])
+            return {}, list(self.pr_review_comments.get((repo, number), ()))
         if first.startswith("repos/") and "/issues/" in first and "/comments" in first:
             path_part = first.split("?", 1)[0]
             rest = path_part[len("repos/"):]
             repo, tail = rest.split("/issues/", 1)
             number = int(tail.split("/", 1)[0])
             return {}, list(self.issue_comments.get((repo, number), ()))
+        if first.startswith("repos/") and "/contents" in first:
+            path_part, _, qs = first.partition("?")
+            query = dict(urllib.parse.parse_qsl(qs))
+            ref = query.get("ref", "")
+            rest = path_part[len("repos/"):]
+            repo, _, subpath = rest.partition("/contents")
+            subpath = urllib.parse.unquote(subpath.lstrip("/"))
+            if (repo, subpath, ref) in self.repo_contents:
+                return {}, self.repo_contents[(repo, subpath, ref)]
+            if (repo, subpath, "") in self.repo_contents:
+                return {}, self.repo_contents[(repo, subpath, "")]
+            raise github.GhError("gh.failed", f"HTTP 404: Not Found ({repo}/{subpath})")
+        if first.startswith("search/code?"):
+            return {}, {"items": list(self.search_code_items)}
+        if first.startswith("search/issues?"):
+            return {}, {"items": list(self.search_issue_items)}
         if first == "-X" and args[1] == "PATCH":
             self.read.append(args[2])
             return {}, None
@@ -140,10 +196,12 @@ class FakeGh:
 
 
 class World:
-    def __init__(self, wake="involved", repos=None, setup_gh=None):  # noqa: D107
+    def __init__(self, wake="involved", repos=None, reply_policy="local", setup_gh=None):  # noqa: D107
         self.wake = wake
         self.repos = repos
+        self.reply_policy = reply_policy
         self.setup_gh = setup_gh
+        self.now_dt = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
 
     async def __aenter__(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -153,9 +211,9 @@ class World:
         self.gh.notify(1, title="old", updated="2026-11-01T00:00:00Z")      # before it connects: never an event
         if self.setup_gh:
             self.setup_gh(self.gh)
-        clock = lambda: datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)  # noqa: E731
         self.space = github.GitHubSpace(settings=github.Settings(self.config), wake=self.wake, repos=self.repos,
-                                        poll=0.05, gh=self.gh, clock=clock)
+                                        reply_policy=self.reply_policy,
+                                        poll=0.05, gh=self.gh, clock=lambda: self.now_dt)
         self.listening = asyncio.Event()
         self.task = asyncio.get_running_loop().create_task(self.space.serve("ws://127.0.0.1:0", self._ready))
         await asyncio.wait_for(self.listening.wait(), 10)
@@ -520,6 +578,180 @@ class Pages(unittest.TestCase):
         self.assertEqual(github.html_url("https://api.github.com/repos/a/b/issues/4", "https://github.com/a/b"),
                          "https://github.com/a/b/issues/4")
         self.assertEqual(github.html_url(None, "https://github.com/a/b"), "https://github.com/a/b")
+
+
+class RepliesAndContext(unittest.TestCase):
+    def test_run_gh_injects_harness_github_token_into_gh_token(self):
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured["env"] = kwargs.get("env") or {}
+            return mock.Mock(returncode=0, stdout="HTTP/1.1 200 OK\r\n\r\n{\"login\": \"bot-acct\"}", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.dict(os.environ, {"HARNESS_GITHUB_TOKEN": "ghp_secret_bot"}, clear=False):
+            _, data = github.run_gh(["user"])
+        self.assertEqual(data, {"login": "bot-acct"})
+        self.assertEqual(captured["env"].get("GH_TOKEN"), "ghp_secret_bot")
+
+    def test_empty_reply_policy_normalizes_to_config_or_local(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = Path(folder) / "github.json"
+            cfg.write_text(json.dumps({"identity": "default", "reply_policy": "approve"}), encoding="utf-8")
+            space_cfg = github.GitHubSpace(settings=github.Settings(cfg), reply_policy="", gh=FakeGh())
+            self.assertEqual(space_cfg.reply_policy, "approve")
+            self.assertEqual(space_cfg.space.vocabulary["verbs"]["github.reply"]["effect"], "send")
+
+            cfg2 = Path(folder) / "github2.json"
+            cfg2.write_text(json.dumps({"identity": "default"}), encoding="utf-8")
+            space_default = github.GitHubSpace(settings=github.Settings(cfg2), reply_policy="", gh=FakeGh())
+            self.assertEqual(space_default.reply_policy, "local")
+
+    def test_author_type_and_pr_reviews_and_inline_review_comments(self):
+        async def go():
+            async with World(wake="pulls_and_issues", repos="acme/app") as w:
+                w.gh.open_item(
+                    "acme/app", 60, kind="PullRequest", title="Automated dependency bump",
+                    updated="2026-12-01T10:00:00Z", author="dependabot[bot]", author_type="",
+                    reviews=[
+                        {"user": {"login": "alice", "type": "User"}, "state": "CHANGES_REQUESTED",
+                         "body": "Please pin minor version.", "submitted_at": "2026-12-01T10:01:00Z"},
+                        {"user": {"login": "ci[bot]", "type": "Bot"}, "state": "COMMENTED", "body": ""},
+                    ],
+                    review_comments=[
+                        {"user": {"login": "bob", "type": "User"}, "path": "pyproject.toml", "line": 42,
+                         "body": "Keep >=3.11", "created_at": "2026-12-01T10:02:00Z"},
+                    ],
+                    comments=[
+                        {"user": {"login": "codecov[bot]", "type": "Bot"}, "body": "Coverage 92%",
+                         "created_at": "2026-12-01T10:03:00Z"},
+                    ],
+                )
+                ev = await w.arrived(1)
+                self.assertEqual((ev["data"]["author"], ev["data"]["author_type"]), ("dependabot[bot]", "Bot"))
+
+                out = await w.agent.act("github.read", ev["data"]["message"])
+                self.assertIs(out.end, End.DONE)
+                res = out.result
+                self.assertEqual(res["author_type"], "Bot")
+                self.assertEqual(res["comments"][0]["author_type"], "Bot")
+                self.assertEqual(len(res["reviews"]), 1)
+                self.assertEqual((res["reviews"][0]["author"], res["reviews"][0]["state"]),
+                                 ("alice", "CHANGES_REQUESTED"))
+                self.assertEqual(len(res["review_comments"]), 1)
+                self.assertEqual((res["review_comments"][0]["path"], res["review_comments"][0]["line"]),
+                                 ("pyproject.toml", 42))
+        run(go())
+
+    def test_tree_file_and_scoped_search_verbs(self):
+        async def go():
+            async with World(wake="pulls_and_issues", repos="acme/app") as w:
+                w.gh.set_dir("acme/app", "", [
+                    {"name": "src", "path": "src", "type": "dir", "size": 0},
+                    {"name": "README.md", "path": "README.md", "type": "file", "size": 120},
+                ])
+                w.gh.set_file("acme/app", "src/parser.py", "line1\nline2\nline3\nline4\n", ref="feat/tests")
+                w.gh.set_dir("acme/app", "src", [
+                    {"name": "parser.py", "path": "src/parser.py", "type": "file", "size": 24},
+                ])
+                w.gh.search_code_items = [
+                    {"path": "src/parser.py", "html_url": "https://github.com/acme/app/blob/main/src/parser.py"},
+                ]
+                w.gh.search_issue_items = [
+                    {"number": 12, "state": "open", "title": "Parser crash",
+                     "html_url": "https://github.com/acme/app/issues/12"},
+                ]
+                w.gh.open_item("acme/app", 70, kind="Issue", title="How does parser work?",
+                               updated="2026-12-01T10:00:00Z", author="alice")
+                msg = (await w.arrived(1))["data"]["message"]
+
+                tree = await w.agent.act("github.tree", msg, {})
+                self.assertIs(tree.end, End.DONE)
+                self.assertEqual([e["path"] for e in tree.result["entries"]], ["src", "README.md"])
+
+                sliced = await w.agent.act("github.file", msg, {"path": "src/parser.py", "ref": "feat/tests",
+                                                                "start_line": 2, "end_line": 3})
+                self.assertIs(sliced.end, End.DONE)
+                self.assertEqual(sliced.result["content"], "line2\nline3")
+                self.assertEqual(sliced.result["total_lines"], 4)
+
+                is_dir = await w.agent.act("github.file", msg, {"path": "src"})
+                self.assertEqual((is_dir.end, is_dir.reason.code), (End.REFUSED, "github.is_directory"))
+
+                trav = await w.agent.act("github.file", msg, {"path": "../secret.txt"})
+                self.assertEqual((trav.end, trav.reason.code), (End.REFUSED, "github.invalid_path"))
+
+                bad_range = await w.agent.act("github.file", msg, {"path": "src/parser.py", "start_line": 4, "end_line": 2})
+                self.assertEqual((bad_range.end, bad_range.reason.code), (End.REFUSED, "github.invalid_range"))
+
+                # Prompt-injected repo:/org: qualifiers are stripped and scoped strictly to thread['repo'].
+                code_search = await w.agent.act("github.search", msg, {"query": "parse repo:evil/secret org:other"})
+                self.assertIs(code_search.end, End.DONE)
+                self.assertEqual(code_search.result["items"][0]["path"], "src/parser.py")
+                last_search_q = [c[0][0] for c in w.gh.calls if c[0][0].startswith("search/code?")][-1]
+                self.assertIn("repo%3Aacme%2Fapp", last_search_q)
+                self.assertNotIn("evil", last_search_q)
+
+                empty_q = await w.agent.act("github.search", msg, {"query": "repo:evil/secret"})
+                self.assertEqual((empty_q.end, empty_q.reason.code), (End.REFUSED, "github.empty_query"))
+
+                iss_search = await w.agent.act("github.search", msg, {"query": "crash", "kind": "issues"})
+                self.assertIs(iss_search.end, End.DONE)
+                self.assertEqual((iss_search.result["items"][0]["number"], iss_search.result["items"][0]["kind"]),
+                                 (12, "Issue"))
+        run(go())
+
+    def test_reply_policy_modes_watched_scope_and_anti_loop_caps(self):
+        async def go():
+            # 1. local mode refuses github.reply with github.replies_disabled.
+            async with World(wake="pulls_and_issues", repos="acme/app", reply_policy="local") as w:
+                self.assertEqual(w.space.space.vocabulary["verbs"]["github.reply"]["effect"], "send")
+                w.gh.open_item("acme/app", 10, kind="Issue", title="Bug", updated="2026-12-01T10:00:00Z")
+                msg = (await w.arrived(1))["data"]["message"]
+                out = await w.agent.act("github.reply", msg, {"text": "Fixed"})
+                self.assertEqual((out.end, out.reason.code), (End.REFUSED, "github.replies_disabled"))
+
+            # 2. approve and auto modes both keep effect="send"; auto scopes to watched repos and caps bursts.
+            self.assertEqual(github.build_vocabulary("approve")["verbs"]["github.reply"]["effect"], "send")
+            async with World(wake="pulls_and_issues", repos="acme/app", reply_policy="auto") as w:
+                self.assertEqual(w.space.space.vocabulary["verbs"]["github.reply"]["effect"], "send")
+
+                # Unwatched repo notification -> refused.
+                w.gh.notify(99, reason="mention", kind="Issue", title="Other repo",
+                            updated="2026-12-01T10:00:00Z", repo="other/repo")
+                unwatched_msg = (await w.arrived(1))["data"]["message"]
+                ref = await w.agent.act("github.reply", unwatched_msg, {"text": "Should not post"})
+                self.assertEqual((ref.end, ref.reason.code), (End.REFUSED, "github.unwatched_repo"))
+
+                # Watched repo issue -> succeeds, duplicate on same update refused, burst capped at 3/hour.
+                w.gh.open_item("acme/app", 20, kind="Issue", title="Question", updated="2026-12-01T10:01:00Z")
+                m1 = (await w.arrived(2))["data"]["message"]
+                w.gh.comment_timestamp = "2026-12-01T10:01:30Z"
+                r1 = await w.agent.act("github.reply", m1, {"text": "Answer 1"})
+                self.assertIs(r1.end, End.DONE)
+
+                # Same thread update cannot be replied to twice.
+                dup = await w.agent.act("github.reply", m1, {"text": "Duplicate"})
+                self.assertEqual((dup.end, dup.reason.code), (End.REFUSED, "github.already_replied"))
+
+                # Own comment timestamp does not self-echo.
+                w.gh.open_item("acme/app", 20, kind="Issue", title="Question", updated="2026-12-01T10:01:30Z")
+                await asyncio.sleep(0.15)
+                self.assertEqual(len(w.notifications()), 2)
+
+                # Two more external updates succeed (total 3 within 1 hour), 4th hits rate limit.
+                for idx, ts in enumerate(("2026-12-01T10:05:00Z", "2026-12-01T10:10:00Z", "2026-12-01T10:15:00Z"), start=2):
+                    w.now_dt = w.now_dt + timedelta(minutes=5)
+                    w.gh.open_item("acme/app", 20, kind="Issue", title="Question", updated=ts)
+                    mi = (await w.arrived(idx + 1))["data"]["message"]
+                    w.gh.comment_timestamp = ts
+                    res = await w.agent.act("github.reply", mi, {"text": f"Answer {idx}"})
+                    if idx <= github.REPLY_BURST_MAX:
+                        self.assertIs(res.end, End.DONE)
+                    else:
+                        self.assertEqual((res.end, res.reason.code), (End.REFUSED, "github.rate_limited"))
+        run(go())
 
 
 if __name__ == "__main__":
