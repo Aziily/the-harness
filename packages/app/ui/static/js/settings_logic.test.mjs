@@ -20,6 +20,7 @@ import {
     normalizeOptimizeRecommendation,
     mergeOptimizeModalItems,
     reconcileOptimizeSessionItems,
+    shortenHomePath,
 } from './settings_logic.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -182,6 +183,7 @@ test('SSOT: Ghost Bot Optimize recommendations come from Python backend /api/age
     assert.ok(optJs.includes('/api/agent/optimize'), 'optimize.js must consume /api/agent/optimize SSOT endpoint')
     assert.ok(!logicJs.includes('buildOptimizeRecommendations'), 'settings_logic.js must not duplicate Python recommendation rules')
     assert.ok(!logicJs.includes('pickLightweightReviewModel'), 'settings_logic.js must not duplicate lightweight model selection rules')
+    assert.ok(!logicJs.includes('deriveRecommendedBotName'), 'settings_logic.js must not duplicate SOUL.md display name extraction')
     assert.ok(!logicJs.includes('LIGHT_MODEL_RE'), 'settings_logic.js must not duplicate model tier regexes')
     assert.ok(!optJs.includes('/api/agent/learned'), 'optimize.js must not re-aggregate raw endpoints client-side')
 })
@@ -260,4 +262,25 @@ test('reconcileOptimizeSessionItems prunes invalidated dependent pending rows wi
     ]
     const next = reconcileOptimizeSessionItems(session, fresh)
     assert.deepEqual(next.map((x) => x.key), ['learning.review_model', 'agent.daily_budget'])
+})
+
+test('shortenHomePath and reconcileOptimizeSessionItems support rename, move, and pick_project session updates', () => {
+    assert.equal(shortenHomePath('/Users/alex/.harness/workspaces/Nova', '/Users/alex'), '~/.harness/workspaces/Nova')
+    assert.equal(shortenHomePath('/tmp/custom/workspaces/Nova', '/Users/alex'), '/tmp/custom/workspaces/Nova')
+
+    const updatedSession = reconcileOptimizeSessionItems(
+        [
+            { key: 'identity.name', actionKind: 'rename', state: 'accepted', fromLabel: 'default', toLabel: 'Nova', recommendedValue: 'Nova', hadOwn: true, prevOwn: 'default' },
+            { key: 'agent.workspace_path', actionKind: 'move', state: 'pending', fromLabel: '~/.harness/agents/default/workspace', toLabel: '~/.harness/workspaces/default', recommendedValue: '/Users/alex/.harness/workspaces/default' },
+            { key: 'places.folder', actionKind: 'pick_project', state: 'accepted', fromLabel: '未连接', toLabel: '~/code/app', recommendedValue: 'folder-1', hadOwn: true, prevOwn: null },
+            { key: 'agent.proactive', actionKind: 'accept', state: 'pending', fromLabel: '打开', toLabel: '只为学习', recommendedValue: 'learn_only' },
+        ],
+        [
+            { key: 'identity.name', actionKind: 'rename', state: 'accepted', fromLabel: 'default', toLabel: 'Nova', recommendedValue: 'Nova', hadOwn: true, prevOwn: 'default' },
+            { key: 'agent.workspace_path', actionKind: 'move', state: 'pending', fromLabel: '~/.harness/agents/default/workspace', toLabel: '~/.harness/workspaces/Nova', recommendedValue: '/Users/alex/.harness/workspaces/Nova' },
+            { key: 'places.folder', actionKind: 'pick_project', state: 'accepted', fromLabel: '未连接', toLabel: '~/code/app', recommendedValue: 'folder-1', hadOwn: true, prevOwn: null },
+        ],
+    )
+    assert.deepEqual(updatedSession.map((x) => x.key), ['identity.name', 'agent.workspace_path', 'places.folder'])
+    assert.equal(updatedSession[1].toLabel, '~/.harness/workspaces/Nova')
 })

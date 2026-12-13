@@ -192,6 +192,17 @@ function valuesEqual(a, b) {
     return String(a) === String(b)
 }
 
+export function shortenHomePath(fullPath, homeDir = '') {
+    const raw = String(fullPath || '').trim()
+    const home = String(homeDir || '').trim().replace(/[\\/]+$/, '')
+    if (!raw || !home) return raw
+    if (raw === home) return '~'
+    if (raw.startsWith(`${home}/`) || raw.startsWith(`${home}\\`)) {
+        return `~${raw.slice(home.length)}`
+    }
+    return raw
+}
+
 export function normalizeOptimizeRecommendation(rec) {
     if (!rec || !rec.key) return null
     return {
@@ -234,18 +245,21 @@ export function mergeOptimizeModalItems({
         if (!rec) continue
         if (Object.prototype.hasOwnProperty.call(cleanedApplied, rec.key)) {
             const entry = cleanedApplied[rec.key]
-            seen.add(rec.key)
-            items.push({
-                ...rec,
-                title: settingTitle(schema, rec.key, lang, rec.title || entry.title || rec.key),
-                fromLabel: entry.fromLabel || rec.fromLabel,
-                toLabel: entry.toLabel || rec.toLabel,
-                recommendedValue: entry.appliedValue,
-                hadOwn: !!entry.hadOwn,
-                prevOwn: entry.prevOwn ?? null,
-                state: 'accepted',
-            })
-            continue
+            if (rec.actionKind === 'pick_project' || valuesEqual(rec.recommendedValue, entry.appliedValue)) {
+                seen.add(rec.key)
+                items.push({
+                    ...rec,
+                    actionKind: rec.actionKind || entry.actionKind || 'accept',
+                    title: settingTitle(schema, rec.key, lang, rec.title || entry.title || rec.key),
+                    fromLabel: entry.fromLabel || rec.fromLabel,
+                    toLabel: entry.toLabel || rec.toLabel,
+                    recommendedValue: entry.appliedValue,
+                    hadOwn: !!entry.hadOwn,
+                    prevOwn: entry.prevOwn ?? null,
+                    state: 'accepted',
+                })
+                continue
+            }
         }
         if (Object.prototype.hasOwnProperty.call(dismissedMap, rec.key)
             && valuesEqual(dismissedMap[rec.key], rec.recommendedValue)) {

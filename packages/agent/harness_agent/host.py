@@ -1147,6 +1147,36 @@ def setting_name(body) -> tuple:
     return section_text, key
 
 
+def _active_workspace_tasks(found) -> list[str]:
+    """Return every active conversation or background task on `found` that could hold
+    files/handles inside its personal space folder (critical on Windows `shutil.move`)."""
+    active: list[str] = []
+    lock = getattr(found, "_lock", None)
+    if lock is not None:
+        with lock:
+            active.extend(sorted(str(c) for c in getattr(found, "busy", ())))
+            for chat_id, worker in list((getattr(found, "workers", None) or {}).items()):
+                if worker is not None and getattr(worker, "is_alive", lambda: False)():
+                    cid = str(chat_id)
+                    if cid not in active:
+                        active.append(cid)
+    else:
+        active.extend(sorted(str(c) for c in getattr(found, "busy", ())))
+    if hasattr(found, "_background_status"):
+        try:
+            bg = found._background_status() or {}
+            if bg.get("busy"):
+                for task in bg.get("tasks") or ():
+                    label = str(task.get("kind") or task.get("id") or "background")
+                    if label not in active:
+                        active.append(label)
+                if not active:
+                    active.append("background")
+        except Exception:
+            pass
+    return active
+
+
 def settings(server, body):
     """GET: what holds for this identity of every setting an identity may have its own value
     of. POST {key: "section.key", value}: its own value (null: the global one again);
@@ -1212,6 +1242,7 @@ def settings(server, body):
                 ("agent", "model"), ("agent", "reasoning_effort"), ("agent", "model_options"),
             ) else None
             prev_options = identity.model_options() if (section, key) == ("agent", "model_options") else None
+            move_ws = (section, key) == ("agent", "workspace_path") and (body.get("move") is True or _flag(body.get("move")))
             try:
                 if (section, key) == ("agent", "reasoning_effort") and value not in (None, "", "default"):
                     checked_eff = check_setting("agent", "reasoning_effort", value)
@@ -1234,16 +1265,43 @@ def settings(server, body):
                         eff_entry = model_list.resolve_entry(harness_data(), prev_model)
                         if eff_entry is not None:
                             value = model_list.validate_model_options(eff_entry, checked_opts)
-                identity.set_setting(key, value, section)
-                if (section, key) == ("agent", "workspace_path"):
-                    identity.workspace_dir(create=True)
-                    old_main = found.sessions.pop("main", None)
-                    if old_main is not None:
-                        try:
-                            old_main.close()
-                        except Exception:
-                            pass
-                elif (section, key) == ("agent", "model"):
+                if move_ws:
+                    active_tasks = _active_workspace_tasks(found)
+                    if active_tasks:
+                        raise Problem(
+                            f"conversations or background tasks are running ({', '.join(active_tasks)})",
+                            "wait for all active turns and background tasks to finish or stop them before moving the personal space folder",
+                            code="workspace_busy",
+                        )
+                    for chat_id in list(getattr(found, "sessions", {}).keys()):
+                        old_session = found.sessions.pop(chat_id, None)
+                        if old_session is not None:
+                            try:
+                                old_session.close()
+                            except Exception:
+                                pass
+                    try:
+                        identity.move_workspace(value, busy_chats=active_tasks)
+                    except (ValueError, OSError) as error:
+                        raise Problem(
+                            str(error),
+                            "choose an empty or unused target folder",
+                            code="workspace_move_failed",
+                        ) from None
+                else:
+                    identity.set_setting(key, value, section)
+                    if (section, key) == ("agent", "workspace_path"):
+                        identity.workspace_dir(create=True)
+                        for chat_id in list(getattr(found, "sessions", {}).keys()):
+                            if chat_id in getattr(found, "busy", ()):
+                                continue
+                            old_session = found.sessions.pop(chat_id, None)
+                            if old_session is not None:
+                                try:
+                                    old_session.close()
+                                except Exception:
+                                    pass
+                if (section, key) == ("agent", "model"):
                     new_model = identity.model_entry()
                     new_entry = model_list.resolve_entry(harness_data(), new_model)
                     if new_entry is not None:

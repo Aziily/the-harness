@@ -502,13 +502,33 @@ def _optimize_values_equal(a, b) -> bool:
     return str(a) == str(b)
 
 
+def _shorten_home_path(full_path: str, home_dir: str = "") -> str:
+    raw = str(full_path or "").strip()
+    home = str(home_dir or "").strip().rstrip("/\\")
+    if not raw or not home:
+        return raw
+    if raw == home:
+        return "~"
+    if raw.startswith(f"{home}/") or raw.startswith(f"{home}\\"):
+        return f"~{raw[len(home):]}"
+    return raw
+
+
 def format_optimize_row(item: dict, lang: str = "en") -> str:
-    mark = "✓" if item.get("state") == "accepted" else " "
-    title = formats.clip(str(item.get("title") or item.get("key") or ""), 34)
+    accepted = item.get("state") == "accepted"
+    kind = item.get("action_kind") or "accept"
+    mark = "✓" if accepted else " "
+    title = formats.clip(str(item.get("title") or item.get("key") or ""), 32)
     from_label = str(item.get("from_label") or "")
     to_label = str(item.get("to_label") or "")
     diff = f"{from_label} → {to_label}" if to_label else from_label
-    return f"{mark} {title:<36} {diff}".rstrip()
+    tag = ""
+    if not accepted:
+        if kind == "move":
+            tag = t(" [移动]", " [Move]", lang)
+        elif kind == "pick_project":
+            tag = t(" [连接]", " [Connect]", lang)
+    return f"{mark} {title:<34} {diff}{tag}".rstrip()
 
 
 def _reconcile_optimize_session(session_items: list[dict], fresh_recs: list[dict], dismissed: dict) -> list[dict]:
@@ -541,7 +561,7 @@ def _reconcile_optimize_session(session_items: list[dict], fresh_recs: list[dict
 
 async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str]:
     """Interactive Ghost Bot Optimize view consuming the shared Python SSOT
-    (`GET /api/agent/optimize`) with Accept / Undo / Dismiss / Restore parity."""
+    (`GET /api/agent/optimize`) with Accept / Move / Connect / Undo / Dismiss / Restore parity."""
     if host is None or not identity_id:
         return []
     try:
@@ -557,6 +577,7 @@ async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str
         return []
 
     name = str(payload.get("name") or identity_id)
+    home_dir = str(payload.get("home_dir") or os.path.expanduser("~"))
     own_map = dict(payload.get("own") or {})
     dismissed: dict = {}
     session_items = [
@@ -568,7 +589,7 @@ async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str
     at = 0
 
     async def refresh_after_change() -> None:
-        nonlocal name, own_map, session_items
+        nonlocal name, home_dir, own_map, session_items
         try:
             fresh = await asyncio.to_thread(_fetch_optimize, host, identity_id, lang)
         except Exception:  # noqa: BLE001
@@ -576,6 +597,7 @@ async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str
         if not isinstance(fresh, dict):
             return
         name = str(fresh.get("name") or name)
+        home_dir = str(fresh.get("home_dir") or home_dir)
         own_map = dict(fresh.get("own") or {})
         session_items = _reconcile_optimize_session(session_items, fresh.get("recommendations") or [], dismissed)
 
@@ -593,8 +615,8 @@ async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str
             current=min(at, max(len(rows) - 1, 0)),
             top=" · ".join(top_parts),
             hint=t(
-                "↑↓ 移动 · Enter/a 接受 · u 撤销 · d 忽略 · r 恢复 · Esc 返回",
-                "↑↓ move · Enter/a accept · u undo · d dismiss · r restore · Esc back",
+                "↑↓ 移动 · Enter/a 应用 · u 撤销 · d 忽略 · r 恢复 · Esc 返回",
+                "↑↓ move · Enter/a apply · u undo · d dismiss · r restore · Esc back",
                 lang,
             ),
             empty=t("暂无优化建议", "No recommendations", lang),
@@ -616,6 +638,7 @@ async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str
                 continue
             if isinstance(fresh, dict):
                 name = str(fresh.get("name") or name)
+                home_dir = str(fresh.get("home_dir") or home_dir)
                 own_map = dict(fresh.get("own") or {})
                 accepted_by_key = {it["key"]: it for it in session_items if it.get("state") == "accepted"}
                 rebuilt: list[dict] = []
@@ -639,22 +662,76 @@ async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str
         if index is None or index >= len(session_items):
             continue
         item = session_items[index]
+        kind = item.get("action_kind") or "accept"
 
         if key in ("enter", "a"):
             if item.get("state") != "pending":
                 continue
             item_key = item["key"]
+            if kind == "rename":
+                prev_name = name
+                new_name = str(item.get("recommended_value") or "").strip()
+                try:
+                    await asyncio.to_thread(
+                        host.post,
+                        "/api/agent/identity",
+                        {"action": "rename", "id": identity_id, "name": new_name},
+                    )
+                except Exception as error:  # noqa: BLE001
+                    await views.failed(t("重命名失败", "Failed to rename", lang), error)
+                    continue
+                item["state"] = "accepted"
+                item["had_own"] = True
+                item["prev_own"] = prev_name
+                applied_notes.append(f"{item.get('title') or item_key} ({item_key}) = {new_name}")
+                await refresh_after_change()
+                continue
+
+            if kind == "pick_project":
+                folder = await views.ask(
+                    t("项目文件夹路径", "Project folder path", lang),
+                    "",
+                    hint=t("Enter 连接 · Esc 取消", "Enter connect · Esc cancel", lang),
+                )
+                if not folder or not folder.strip():
+                    continue
+                clean_folder = folder.strip()
+                try:
+                    res = await asyncio.to_thread(
+                        host.post,
+                        "/api/agent/places",
+                        {"identity": identity_id, "action": "project", "folder": clean_folder},
+                    )
+                except Exception as error:  # noqa: BLE001
+                    await views.failed(t("连接失败", "Failed to connect", lang), error)
+                    continue
+                place_id = str((res or {}).get("place") or "")
+                display_target = _shorten_home_path(clean_folder, home_dir)
+                item["state"] = "accepted"
+                item["recommended_value"] = place_id
+                item["to_label"] = display_target
+                item["had_own"] = True
+                item["prev_own"] = None
+                applied_notes.append(f"{item.get('title') or item_key} ({item_key}) = {display_target}")
+                await refresh_after_change()
+                continue
+
             had_own = item_key in own_map
             prev_own = own_map.get(item_key) if had_own else None
+            body = {"identity": identity_id, "key": item_key, "value": item.get("recommended_value")}
+            if kind == "move":
+                body["move"] = True
             try:
-                await asyncio.to_thread(
-                    host.post,
-                    "/api/agent/settings",
-                    {"identity": identity_id, "key": item_key, "value": item.get("recommended_value")},
-                )
+                res = await asyncio.to_thread(host.post, "/api/agent/settings", body)
             except Exception as error:  # noqa: BLE001
-                await views.failed(t("应用失败", "Failed to apply", lang), error)
+                await views.failed(
+                    t("移动失败", "Failed to move folder", lang) if kind == "move" else t("应用失败", "Failed to apply", lang),
+                    error,
+                )
                 continue
+            saved_val = ((res or {}).get("values") or {}).get(item_key)
+            if saved_val not in (None, ""):
+                item["recommended_value"] = saved_val
             item["state"] = "accepted"
             item["had_own"] = had_own
             item["prev_own"] = prev_own
@@ -664,15 +741,48 @@ async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str
             if item.get("state") != "accepted":
                 continue
             item_key = item["key"]
+            if kind == "rename":
+                prev_name = str(item.get("prev_own") or identity_id).strip()
+                try:
+                    await asyncio.to_thread(
+                        host.post,
+                        "/api/agent/identity",
+                        {"action": "rename", "id": identity_id, "name": prev_name},
+                    )
+                except Exception as error:  # noqa: BLE001
+                    await views.failed(t("撤销失败", "Failed to undo", lang), error)
+                    continue
+                item["state"] = "pending"
+                await refresh_after_change()
+                continue
+
+            if kind == "pick_project":
+                try:
+                    await asyncio.to_thread(
+                        host.post,
+                        "/api/agent/places",
+                        {"identity": identity_id, "action": "disconnect", "place": item.get("recommended_value")},
+                    )
+                except Exception as error:  # noqa: BLE001
+                    await views.failed(t("撤销失败", "Failed to undo", lang), error)
+                    continue
+                item["state"] = "pending"
+                item["recommended_value"] = "__pick_folder__"
+                item["to_label"] = ""
+                await refresh_after_change()
+                continue
+
             restore_val = item.get("prev_own") if item.get("had_own") else None
+            body = {"identity": identity_id, "key": item_key, "value": restore_val}
+            if kind == "move":
+                body["move"] = True
             try:
-                await asyncio.to_thread(
-                    host.post,
-                    "/api/agent/settings",
-                    {"identity": identity_id, "key": item_key, "value": restore_val},
-                )
+                await asyncio.to_thread(host.post, "/api/agent/settings", body)
             except Exception as error:  # noqa: BLE001
-                await views.failed(t("撤销失败", "Failed to undo", lang), error)
+                await views.failed(
+                    t("撤销移动失败", "Failed to undo move", lang) if kind == "move" else t("撤销失败", "Failed to undo", lang),
+                    error,
+                )
                 continue
             item["state"] = "pending"
             await refresh_after_change()

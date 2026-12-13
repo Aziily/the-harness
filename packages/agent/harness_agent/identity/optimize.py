@@ -40,6 +40,52 @@ _EFFORT_ZH = {
     "ultra": "极高",
 }
 
+AVATAR_DEFAULT_NAMES: dict[str, str] = {
+    "ghost-cyan": "Nova",
+    "ghost-lavender": "Iris",
+    "ghost-peach": "Amber",
+    "ghost-mint": "Sage",
+    "ghost-sky": "Aero",
+    "ghost-coral": "Coral",
+    "ghost-amber": "Sol",
+    "ghost-moon": "Echo",
+}
+_DEFAULT_NAME_PALETTE: tuple[str, ...] = tuple(AVATAR_DEFAULT_NAMES.values())
+
+_SOUL_HEADING_RE = re.compile(r"^\s*#{1,3}\s*(?:Soul|SOUL|Persona)\b[^\n]*\n?", re.IGNORECASE | re.MULTILINE)
+_SOUL_META_NAME_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?(?:\*\*|__)?(?:Name|名字|名称)(?:\*\*|__)?\s*[:：]\s*([^\n#]{1,48})$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Delimiters & punctuation in both Chinese and English that terminate a name token in SOUL.md.
+_NAME_STOP_CHARS = r"\s，。！？、；：（）「」『』“”‘’《》【】—–…～·,.;:!?()\[\]\"'`~*_"
+_SOUL_ZH_NAME_RE = re.compile(
+    rf"(?:^|[\n。！？!?;；，,])\s*(?:[-*•]\s+)?(?:你是|你叫|你的名字(?:是|叫))\s*"
+    rf"(?:\*\*|__|[\"'“‘「『《【`])?"
+    rf"([^{_NAME_STOP_CHARS}]{{1,24}})"
+    rf"(?:\*\*|__|[\"'”’」』》】`])?"
+    rf"(?:[{_NAME_STOP_CHARS}]|$)"
+)
+_SOUL_EN_NAME_RE = re.compile(
+    r"(?:^|[\n.!?。！？])\s*(?:[-*•]\s+)?You are\s+"
+    r"(?:\*\*|__|[\"'“‘「『`])?"
+    r"([A-Z][\w-]{0,23}(?:\s+[A-Z][\w-]{0,23})?)"
+    r"(?:\*\*|__|[\"'”’」』`])?"
+    r"\s*(?:[.,!?;:\n—–…，。！？、；：（）()]|$)"
+)
+_ZH_GENERIC_SELF = re.compile(r"^(?:一个|一名|一位|我的|专属|某位|某种)|^(?:智能助手|助手|机器人|AI|Agent|Ghost)$", re.IGNORECASE)
+_EN_GENERIC_SELF = re.compile(
+    r"^(?:A|An|The|My|Here|Always|Never|Not|Very|Quietly|Proactive|Calm|Direct|Friendly|"
+    r"Professional|Candid|Efficient|Cynical|Reserved|Curious|Thorough|Rigorous|Witty|Gentle|"
+    r"Observant|Passive|Keep|Use|Be|Stay|Speak|Check|Ask|Optimize|Do|Avoid)\b"
+)
+_META_CLAUSE_SPLIT_RE = re.compile(r"[，。！？、；：（）().,!?;:—–…]")
+_NAME_WRAP_STRIP = " \t\"'“”‘’「」『』《》【】*_`"
+_WS_INVALID_CHARS_RE = re.compile(r"[\s/\\:*?\"<>|\x00-\x1f]+")
+_MULTI_DASH_RE = re.compile(r"-+")
+_EDGE_DOT_DASH_RE = re.compile(r"^[.-]+|[.-]+$")
+_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[\\/]?$")
+
 
 def resolve_lang(lang: str | None = None, global_values: dict[str, Any] | None = None) -> str:
     """Resolve UI language ('zh' or 'en') matching Desktop GUI and Terminal TUI."""
@@ -112,6 +158,75 @@ def is_identity_optimizable(identity: dict[str, Any] | None, *, onboarded: bool 
     if identity.get("id") == "default" and onboarded is False:
         return False
     return True
+
+
+def derive_recommended_bot_name(
+    *,
+    soul_text: str = "",
+    avatar_preset: str = "",
+    identity_id: str = "",
+) -> str:
+    """Derive a 0-token recommended display name from SOUL.md self-identification
+    (handling both Chinese and English punctuation, bullets, quotes, and bold markup),
+    falling back deterministically to the avatar preset palette."""
+    cleaned = _SOUL_HEADING_RE.sub("", str(soul_text or "")).strip()
+    if cleaned:
+        meta = _SOUL_META_NAME_RE.search(cleaned)
+        if meta:
+            raw_meta = _META_CLAUSE_SPLIT_RE.split(meta.group(1), maxsplit=1)[0]
+            candidate = raw_meta.strip(_NAME_WRAP_STRIP).strip()
+            if candidate and not _ZH_GENERIC_SELF.search(candidate) and not _EN_GENERIC_SELF.search(candidate):
+                return candidate
+        zh_hit = _SOUL_ZH_NAME_RE.search(cleaned)
+        if zh_hit:
+            candidate = zh_hit.group(1).strip(_NAME_WRAP_STRIP).strip()
+            if candidate and not _ZH_GENERIC_SELF.search(candidate):
+                return candidate
+        en_hit = _SOUL_EN_NAME_RE.search(cleaned)
+        if en_hit:
+            candidate = en_hit.group(1).strip(_NAME_WRAP_STRIP).strip()
+            if candidate and not _EN_GENERIC_SELF.search(candidate):
+                return candidate
+
+    preset = str(avatar_preset or "").strip()
+    if preset and preset in AVATAR_DEFAULT_NAMES:
+        return AVATAR_DEFAULT_NAMES[preset]
+    seed = preset or str(identity_id or "default")
+    h = 0
+    for ch in seed:
+        h = ((h * 31) + ord(ch)) & 0xFFFFFFFF
+    return _DEFAULT_NAME_PALETTE[h % len(_DEFAULT_NAME_PALETTE)]
+
+
+def sanitize_workspace_bot_name(name: str | None, fallback_id: str = "default") -> str:
+    def _clean(raw: str | None) -> str:
+        s = _WS_INVALID_CHARS_RE.sub("-", str(raw or "").strip())
+        s = _MULTI_DASH_RE.sub("-", s)
+        s = _EDGE_DOT_DASH_RE.sub("", s)
+        return s[:64]
+
+    return _clean(name) or _clean(fallback_id) or "default"
+
+
+def shorten_home_path(full_path: str | None, home_dir: str = "") -> str:
+    raw = str(full_path or "").strip()
+    home = str(home_dir or "").strip().rstrip("/\\")
+    if not raw or not home:
+        return raw
+    if raw == home:
+        return "~"
+    if raw.startswith(f"{home}/") or raw.startswith(f"{home}\\"):
+        return f"~{raw[len(home):]}"
+    return raw
+
+
+def _normalize_path(path: str | None) -> str:
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    if raw == "/" or _DRIVE_ROOT_RE.match(raw):
+        return raw
+    return raw.rstrip("/\\")
 
 
 def pick_lightweight_review_model(
@@ -279,14 +394,75 @@ def build_recommendations(
     channels_count: int = 0,
     waiting_skills_count: int = 0,
     has_desktop_place: bool = False,
+    identity_id: str = "",
+    identity_name: str = "",
+    soul_text: str = "",
+    avatar_preset: str = "",
+    workspaces_root: str = "",
+    current_workspace_path: str = "",
+    used_workspace_paths: list[str] | tuple[str, ...] = (),
+    home_dir: str = "",
+    folder_places_count: int | None = None,
     lang: str = "en",
 ) -> list[dict[str, Any]]:
-    """Build deterministic, evidence-backed Ghost Bot recommendations (SSOT)."""
+    """Build deterministic, evidence-backed 0-token Ghost Bot recommendations (SSOT)."""
     vals = values if isinstance(values, dict) else {}
     sch = schema if isinstance(schema, dict) else {}
     use_lang = "zh" if str(lang or "en").lower().startswith("zh") else "en"
     zh = use_lang == "zh"
     out: list[dict[str, Any]] = []
+
+    current_name = str(identity_name or "").strip()
+    if current_name:
+        rec_name = derive_recommended_bot_name(
+            soul_text=soul_text,
+            avatar_preset=avatar_preset,
+            identity_id=identity_id,
+        )
+        if rec_name and current_name != rec_name:
+            out.append({
+                "key": "identity.name",
+                "action_kind": "rename",
+                "icon": "edit",
+                "title": "显示名" if zh else "Display name",
+                "current_value": current_name,
+                "recommended_value": rec_name,
+                "from_label": current_name,
+                "to_label": rec_name,
+            })
+
+    ws_root = _normalize_path(workspaces_root)
+    if ws_root:
+        safe_name = sanitize_workspace_bot_name(current_name or identity_id, identity_id or "default")
+        sep = "\\" if "\\" in ws_root else "/"
+        used_set = {_normalize_path(p) for p in (used_workspace_paths or ()) if _normalize_path(p)}
+        target_path = f"{ws_root}{sep}{safe_name}"
+        if _normalize_path(target_path) in used_set and identity_id and safe_name != identity_id:
+            target_path = f"{ws_root}{sep}{safe_name}-{sanitize_workspace_bot_name(identity_id, 'bot')}"
+        cur_ws = _normalize_path(current_workspace_path or vals.get("agent.workspace_path"))
+        if cur_ws != _normalize_path(target_path):
+            out.append({
+                "key": "agent.workspace_path",
+                "action_kind": "move",
+                "icon": "folder",
+                "title": _setting_title(sch, "agent.workspace_path", use_lang, "个人空间目录" if zh else "Personal space folder"),
+                "current_value": cur_ws,
+                "recommended_value": target_path,
+                "from_label": shorten_home_path(cur_ws, home_dir) if cur_ws else ("默认" if zh else "Default"),
+                "to_label": shorten_home_path(target_path, home_dir),
+            })
+
+    if folder_places_count is not None and int(folder_places_count) == 0:
+        out.append({
+            "key": "places.folder",
+            "action_kind": "pick_project",
+            "icon": "folderPlus",
+            "title": "项目文件夹" if zh else "Project folder",
+            "current_value": "",
+            "recommended_value": "__pick_folder__",
+            "from_label": "未连接" if zh else "Not connected",
+            "to_label": "",
+        })
 
     learning_mode = str(vals.get("learning.mode") or "on")
     review_model = str(vals.get("learning.review_model") or "").strip()
@@ -417,6 +593,31 @@ def _read_models_and_llm(data_dir: Path) -> tuple[list[dict[str, Any]], dict[str
     return rows, global_llm
 
 
+def _read_soul_text(identity) -> str:
+    soul_path = identity.directory / "SOUL.md"
+    try:
+        if soul_path.is_file():
+            return soul_path.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    return ""
+
+
+def _sibling_workspace_paths(identity) -> list[str]:
+    from harness_agent.memory import state
+
+    used: list[str] = []
+    for other_id in state.identities(identity.root):
+        if other_id == identity.id:
+            continue
+        try:
+            other_ws = state.Identity(other_id, root=identity.root, create=False).workspace_dir(create=False)
+            used.append(str(other_ws))
+        except (OSError, ValueError):
+            continue
+    return used
+
+
 def evaluate_retired(identity, *, lang: str | None = None, data_dir: Path | None = None) -> dict[str, Any]:
     from harness.sdk import Settings, data as harness_data
 
@@ -431,6 +632,9 @@ def evaluate_retired(identity, *, lang: str | None = None, data_dir: Path | None
         "name": identity.name,
         "eligible": False,
         "lang": use_lang,
+        "home_dir": str(Path.home()),
+        "workspaces_root": str((identity.root.parent / "workspaces").resolve()),
+        "folder_place_ids": [],
         "values": {},
         "own": {},
         "recommendations": [],
@@ -458,6 +662,9 @@ def evaluate_life(
         global_values = {}
     use_lang = resolve_lang(lang, global_values)
 
+    home_dir = str(Path.home())
+    workspaces_root = str((identity.root.parent / "workspaces").resolve())
+
     if onboarded is None:
         try:
             is_onboarded = not onboarding.needed(resolved_dir)
@@ -473,6 +680,9 @@ def evaluate_life(
             "name": identity.name,
             "eligible": False,
             "lang": use_lang,
+            "home_dir": home_dir,
+            "workspaces_root": workspaces_root,
+            "folder_place_ids": [],
             "values": {},
             "own": {},
             "recommendations": [],
@@ -480,6 +690,10 @@ def evaluate_life(
 
     values = identity.effective()
     values["learning.mode"] = found.learning.mode()
+    current_workspace_path = str(identity.workspace_dir(create=False))
+    current_name = str(identity.name or identity.id).strip()
+    values["identity.name"] = current_name
+    values["agent.workspace_path"] = current_workspace_path
     own = identity.own()
     schema = identity_settings_schema()
 
@@ -494,11 +708,16 @@ def evaluate_life(
     budget_ok = identity.budget_available()
     raw_places = [place.describe() for place in found.places.values()]
     workspaces = [p for p in raw_places if isinstance(p, dict) and p.get("kind") in PLACE_KINDS]
+    folder_places = [p for p in workspaces if p.get("kind") == "folder"]
+    folder_place_ids = [str(p["id"]) for p in folder_places if p.get("id")]
     places_count = len(workspaces)
     has_desktop_place = any(p.get("kind") == "desktop" for p in workspaces)
     channels_count = len(channels_module.accounts(found))
     skills = found.learning.skills()
     waiting_skills_count = sum(1 for s in skills if isinstance(s, dict) and s.get("waiting"))
+
+    soul_text = _read_soul_text(identity)
+    used_ws_paths = _sibling_workspace_paths(identity)
 
     recommendations = build_recommendations(
         values=values,
@@ -510,15 +729,27 @@ def evaluate_life(
         channels_count=channels_count,
         waiting_skills_count=waiting_skills_count,
         has_desktop_place=has_desktop_place,
+        identity_id=identity.id,
+        identity_name=current_name,
+        soul_text=soul_text,
+        avatar_preset=identity.avatar_preset,
+        workspaces_root=workspaces_root,
+        current_workspace_path=current_workspace_path,
+        used_workspace_paths=used_ws_paths,
+        home_dir=home_dir,
+        folder_places_count=len(folder_places),
         lang=use_lang,
     )
 
     return {
         "identity": identity.id,
-        "name": identity.name,
+        "name": current_name,
         "eligible": True,
         "lang": use_lang,
         "budget_available": budget_ok,
+        "home_dir": home_dir,
+        "workspaces_root": workspaces_root,
+        "folder_place_ids": folder_place_ids,
         "values": values,
         "own": own,
         "recommendations": recommendations,

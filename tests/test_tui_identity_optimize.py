@@ -154,6 +154,116 @@ class TuiIdentityOptimizeTests(unittest.TestCase):
 
         self.assertEqual(opt_called, ["default"])
 
+    def test_optimize_view_handles_rename_move_and_pick_project_with_undo_parity(self):
+        posts: list[tuple[str, dict]] = []
+        state = {
+            "name": "default",
+            "ws": "/Users/alex/.harness/agents/default/workspace",
+            "folder_connected": False,
+        }
+
+        class _RichHost:
+            def get(self, path: str):
+                if path.startswith("/api/agent/optimize"):
+                    recs = []
+                    if state["name"] != "Nova":
+                        recs.append({
+                            "key": "identity.name",
+                            "action_kind": "rename",
+                            "icon": "edit",
+                            "title": "Display name",
+                            "current_value": state["name"],
+                            "recommended_value": "Nova",
+                            "from_label": state["name"],
+                            "to_label": "Nova",
+                        })
+                    target_ws = f"/Users/alex/.harness/workspaces/{state['name']}"
+                    if state["ws"] != target_ws:
+                        recs.append({
+                            "key": "agent.workspace_path",
+                            "action_kind": "move",
+                            "icon": "folder",
+                            "title": "Personal space folder",
+                            "current_value": state["ws"],
+                            "recommended_value": target_ws,
+                            "from_label": "~/.harness/agents/default/workspace",
+                            "to_label": f"~/.harness/workspaces/{state['name']}",
+                        })
+                    if not state["folder_connected"]:
+                        recs.append({
+                            "key": "places.folder",
+                            "action_kind": "pick_project",
+                            "icon": "folderPlus",
+                            "title": "Project folder",
+                            "current_value": "",
+                            "recommended_value": "__pick_folder__",
+                            "from_label": "Not connected",
+                            "to_label": "",
+                        })
+                    return {
+                        "identity": "default",
+                        "name": state["name"],
+                        "eligible": True,
+                        "lang": "en",
+                        "home_dir": "/Users/alex",
+                        "values": {"agent.workspace_path": state["ws"]},
+                        "own": {},
+                        "recommendations": recs,
+                    }
+                return {}
+
+            def post(self, path: str, body: dict):
+                posts.append((path, dict(body)))
+                if path == "/api/agent/identity" and body.get("action") == "rename":
+                    state["name"] = body["name"]
+                    return {"ok": True}
+                if path == "/api/agent/settings" and body.get("key") == "agent.workspace_path":
+                    state["ws"] = body["value"] or "/Users/alex/.harness/agents/default/workspace"
+                    return {"values": {"agent.workspace_path": state["ws"]}}
+                if path == "/api/agent/places":
+                    if body.get("action") == "project":
+                        state["folder_connected"] = True
+                        return {"place": "folder-1"}
+                    if body.get("action") == "disconnect":
+                        state["folder_connected"] = False
+                        return {"places": []}
+                return {"ok": True}
+
+        # 1. Accept rename (0) -> pending move row updates target from default -> Nova
+        # 2. Accept move (1) -> posts move=True with /Users/alex/.harness/workspaces/Nova
+        # 3. Accept pick_project (2) -> asks folder path -> posts action=project
+        # 4. Undo pick_project (2) -> posts action=disconnect
+        # 5. Undo move (1) -> posts move=True with value=None
+        # 6. Undo rename (0) -> posts rename back to default
+        actions = iter([("enter", 0), ("enter", 1), ("enter", 2), ("u", 2), ("u", 1), ("u", 0), None])
+        seen_rows: list[list[str]] = []
+
+        async def fake_browse(_title, rows, **_kwargs):
+            seen_rows.append(list(rows))
+            return next(actions)
+
+        async def fake_ask(_title, _default="", **_kwargs):
+            return "/Users/alex/code/app"
+
+        with mock.patch.object(tui_settings.views, "browse", side_effect=fake_browse), \
+             mock.patch.object(tui_settings.views, "ask", side_effect=fake_ask):
+            applied = asyncio.run(tui_settings.optimize_view(_RichHost(), "default", lang="en"))
+
+        self.assertEqual(len(applied), 3)
+        # Before rename, move row displays [Move] tag targeting default; after rename, targets Nova
+        self.assertIn("[Move]", seen_rows[0][1])
+        self.assertIn("~/.harness/workspaces/default", seen_rows[0][1])
+        self.assertIn("~/.harness/workspaces/Nova", seen_rows[1][1])
+        self.assertIn("[Connect]", seen_rows[0][2])
+        self.assertEqual(posts, [
+            ("/api/agent/identity", {"action": "rename", "id": "default", "name": "Nova"}),
+            ("/api/agent/settings", {"identity": "default", "key": "agent.workspace_path", "value": "/Users/alex/.harness/workspaces/Nova", "move": True}),
+            ("/api/agent/places", {"identity": "default", "action": "project", "folder": "/Users/alex/code/app"}),
+            ("/api/agent/places", {"identity": "default", "action": "disconnect", "place": "folder-1"}),
+            ("/api/agent/settings", {"identity": "default", "key": "agent.workspace_path", "value": None, "move": True}),
+            ("/api/agent/identity", {"action": "rename", "id": "default", "name": "default"}),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

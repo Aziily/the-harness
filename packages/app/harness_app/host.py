@@ -296,17 +296,21 @@ def about(server, body):
     downloads = Path.home() / "Downloads"
     fingerprint = None
     workspace = None
+    workspaces_root = None
     try:
         from harness_agent.memory.state import Identity
 
         ident = Identity(row["id"], create=False)
         fingerprint = ident.to_dict(verbose=True).get("fingerprint")
         workspace = ident.workspace_snapshot()
+        workspaces_root = str((ident.root.parent / "workspaces").resolve())
     except Exception:
         fingerprint = None
         workspace = None
+        workspaces_root = None
     return {"version": version, "identity": row["id"], "name": row.get("name"), "fingerprint": fingerprint,
             "folder": f"agents/{row['id']}/", "workspace": workspace,
+            "workspaces_root": workspaces_root, "home_dir": str(Path.home()),
             "save_to": str(downloads if downloads.is_dir() else Path.home()),
             # The `harness` a new terminal runs ({path, mine, version, fix, ...}); null until it was found.
             "command": _command()}

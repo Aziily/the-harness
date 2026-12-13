@@ -99,14 +99,23 @@ function context(app, id) {
             return rows ? `<div class="lg">${esc(title)}</div>${rows}` : ''
         },
         advanced: [],
-        async save(name, v) {
+        invalidateCache(prefix = '') {
+            for (const key of [...seen.keys()]) {
+                if (!prefix || key.startsWith(prefix)) {
+                    seen.delete(key)
+                    fresh.delete(key)
+                }
+            }
+        },
+        async save(name, v, extra = null) {
             const [section, key] = split(name)
             const r = mine(name)
-                ? await post('/api/agent/settings', { identity: who.id, key: name, value: v })
+                ? await post('/api/agent/settings', { identity: who.id, key: name, value: v, ...(extra && typeof extra === 'object' ? extra : {}) })
                 : await post('/api/app/settings', { [section]: { [key]: v } })
             if (!r.ok) return r
             if (mine(name)) {
                 if (r.data && r.data.values) { own = r.data; seen.set('/api/agent/settings' + JSON.stringify({ identity: who.id }), own) }
+                if (name === 'agent.workspace_path') c.invalidateCache('/api/app/about')
                 if ((name === 'agent.model' || name === 'agent.reasoning_effort' || name === 'agent.model_options') && app.reloadIdentities) app.reloadIdentities()
                 if (isIdentityPage(id) && !dialogOpen()) syncOptimizeSlot(c)
             } else {

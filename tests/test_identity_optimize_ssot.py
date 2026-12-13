@@ -160,6 +160,84 @@ class TestOptimizeEngineSSOT(unittest.TestCase):
         )
         self.assertEqual(desktop, [])
 
+    def test_derive_recommended_bot_name_handles_chinese_and_english_punctuation(self):
+        # Chinese punctuation after name (comma, period, colon, parens, semicolon, enumeration comma, dash, ellipsis)
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 Nova，一位冷静的助手。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="# Soul\n你是 小林。\n- 冷静", avatar_preset="ghost-sky"), "小林")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 Nova：负责代码审查。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 Nova（代码助手）。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 Nova；安静且严谨。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 Nova、开发者。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 Nova——专注工程。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 Nova…", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="- 你是 Nova，一个助手。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是 **Nova**，冷静。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是「Nova」，冷静。", avatar_preset="ghost-sky"), "Nova")
+        # English & mixed Chinese punctuation + metadata lines
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="# Soul\nYou are Atlas.\n- Calm", avatar_preset="ghost-sky"), "Atlas")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="You are Nova，一个冷静的助手。", avatar_preset="ghost-sky"), "Nova")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="- **Name**: Jarvis\n- Direct", avatar_preset="ghost-sky"), "Jarvis")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="名字：小林，负责文档", avatar_preset="ghost-sky"), "小林")
+        # Generic self-descriptions fall back deterministically to avatar preset palette
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="你是一个有耐心的助手。", avatar_preset="ghost-lavender"), "Iris")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="You are a helpful assistant.", avatar_preset="ghost-mint"), "Sage")
+        self.assertEqual(opt.derive_recommended_bot_name(soul_text="", avatar_preset="ghost-sky"), "Aero")
+
+    def test_sanitize_shorten_and_zero_token_name_workspace_folder_recommendations(self):
+        self.assertEqual(opt.sanitize_workspace_bot_name("小林 / Code Bot"), "小林-Code-Bot")
+        self.assertEqual(opt.sanitize_workspace_bot_name("  ..Nova..  "), "Nova")
+        self.assertEqual(opt.sanitize_workspace_bot_name("///", "fallback-id"), "fallback-id")
+        self.assertEqual(opt.shorten_home_path("/Users/alex/.harness/workspaces/Nova", "/Users/alex"), "~/.harness/workspaces/Nova")
+        self.assertEqual(opt.shorten_home_path("/tmp/custom/workspaces/Nova", "/Users/alex"), "/tmp/custom/workspaces/Nova")
+
+        schema = opt.identity_settings_schema()
+        recs = opt.build_recommendations(
+            values={"agent.proactive": "on", "agent.daily_budget": 2, "agent.reserve": 0.5, "learning.mode": "off"},
+            schema=schema,
+            budget_available=True,
+            places_count=0,
+            channels_count=0,
+            identity_id="default",
+            identity_name="default",
+            soul_text="# Soul\n你是 Nova，冷静直接。",
+            avatar_preset="ghost-sky",
+            workspaces_root="/Users/alex/.harness/workspaces",
+            current_workspace_path="/Users/alex/.harness/agents/default/workspace",
+            home_dir="/Users/alex",
+            folder_places_count=0,
+            lang="zh",
+        )
+        self.assertEqual([(r["key"], r["action_kind"]) for r in recs], [
+            ("identity.name", "rename"),
+            ("agent.workspace_path", "move"),
+            ("places.folder", "pick_project"),
+            ("agent.proactive", "accept"),
+        ])
+        self.assertEqual(recs[0]["from_label"], "default")
+        self.assertEqual(recs[0]["to_label"], "Nova")
+        self.assertEqual(recs[1]["from_label"], "~/.harness/agents/default/workspace")
+        self.assertEqual(recs[1]["to_label"], "~/.harness/workspaces/default")
+        self.assertEqual(recs[2]["from_label"], "未连接")
+        self.assertEqual(recs[2]["to_label"], "")
+
+        # Collision with another bot's workspace path disambiguates with identity_id suffix
+        disamb = opt.build_recommendations(
+            values={"agent.proactive": "off", "learning.mode": "off"},
+            schema=schema,
+            identity_id="work",
+            identity_name="Nova",
+            soul_text="你是 Nova，工作助手。",
+            workspaces_root="/Users/alex/.harness/workspaces",
+            current_workspace_path="/Users/alex/.harness/agents/work/workspace",
+            used_workspace_paths=["/Users/alex/.harness/workspaces/Nova"],
+            home_dir="/Users/alex",
+            folder_places_count=1,
+            lang="en",
+        )
+        self.assertEqual(len(disamb), 1)
+        self.assertEqual(disamb[0]["key"], "agent.workspace_path")
+        self.assertEqual(disamb[0]["recommended_value"], "/Users/alex/.harness/workspaces/Nova-work")
+
 
 class TestOptimizeHostAndParityContract(unittest.TestCase):
     def setUp(self):
@@ -189,6 +267,7 @@ class TestOptimizeHostAndParityContract(unittest.TestCase):
 
     def test_host_optimize_endpoint_respects_onboarding_and_live_settings(self):
         ident = Identity("default")
+        (ident.directory / "SOUL.md").write_text("# Soul\n你是 Nova，一位冷静可靠的助手。\n", encoding="utf-8")
         # Write two Anthropic models so review_model recommendation triggers
         (self.data_dir / "models.json").write_text(
             json.dumps([
@@ -211,10 +290,16 @@ class TestOptimizeHostAndParityContract(unittest.TestCase):
             res = agent_host.optimize(srv, {"identity": "default", "lang": "en"})
             self.assertTrue(res["eligible"])
             self.assertEqual(res["identity"], "default")
-            keys = [r["key"] for r in res["recommendations"]]
-            self.assertIn("agent.daily_budget", keys)
-            self.assertIn("agent.proactive", keys)
-            self.assertIn("learning.review_model", keys)
+            by_key = {r["key"]: r for r in res["recommendations"]}
+            self.assertIn("identity.name", by_key)
+            self.assertEqual(by_key["identity.name"]["recommended_value"], "Nova")
+            self.assertIn("agent.workspace_path", by_key)
+            self.assertEqual(by_key["agent.workspace_path"]["action_kind"], "move")
+            self.assertIn("places.folder", by_key)
+            self.assertEqual(by_key["places.folder"]["action_kind"], "pick_project")
+            self.assertIn("agent.daily_budget", by_key)
+            self.assertIn("agent.proactive", by_key)
+            self.assertIn("learning.review_model", by_key)
 
             # Apply agent.daily_budget via /api/agent/settings -> daily_budget disappears, reserve appears
             agent_host.settings(srv, {"identity": "default", "key": "agent.daily_budget", "value": 2})
