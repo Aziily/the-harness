@@ -1,0 +1,40 @@
+line = "A Matrix account in explicitly allowed, unencrypted rooms"
+entry = "harness_matrix.space:main"
+
+[channel]
+name = { en = "Matrix", zh = "Matrix" }
+about = { en = "A Matrix account connected to selected unencrypted rooms", zh = "接入指定未加密房间的 Matrix 账号" }
+serve = ["--homeserver", "{homeserver}", "--user-id", "{user_id}", "--rooms", "{rooms}", "--config", "{config}"]
+
+[[channel.fields]]
+id = "homeserver"
+kind = "text"
+required = true
+label = { en = "Homeserver URL", zh = "服务器 URL" }
+
+[[channel.fields]]
+id = "user_id"
+kind = "text"
+required = true
+label = { en = "User ID", zh = "用户 ID" }
+
+[[channel.fields]]
+id = "rooms"
+kind = "text"
+required = true
+label = { en = "Room IDs (comma-separated)", zh = "房间 ID（逗号分隔）" }
+
+[[channel.fields]]
+id = "token"
+kind = "secret"
+env = "MATRIX_ACCESS_TOKEN"
+required = true
+label = { en = "Access token", zh = "访问令牌" }
+
+[channel.login]
+online = "matrix.online"
+
+[channel.messages]
+event = "matrix.message"
+send = "matrix.send"
+reply = "matrix.reply"

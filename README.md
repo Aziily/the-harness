@@ -136,7 +136,7 @@ Capabilities outside the lightweight core ship as packages that install automati
 - **Models, Coding Agents & Eval:** [`external-agents`](https://harness.lmms-lab.com/packages/external-agents/) (Claude Code, Codex, ACP), [`local-models`](https://harness.lmms-lab.com/packages/local-models/), [`perception`](https://harness.lmms-lab.com/packages/perception/), [`eval`](https://harness.lmms-lab.com/packages/eval/)
 
 <details>
-<summary><strong>All 15 official packages</strong> (installed automatically on first use or via <code>the-harness install &lt;name&gt;</code>)</summary>
+<summary><strong>Official packages</strong> (installed automatically on first use or via <code>the-harness install &lt;name&gt;</code>)</summary>
 
 <!-- generated: packages -->
 | Package | What it does |
@@ -152,6 +152,7 @@ Capabilities outside the lightweight core ship as packages that install automati
 | [feishu](https://harness.lmms-lab.com/packages/feishu/) | A Feishu / Lark bot channel with WebSocket events, owner binding, pairing and group policies |
 | [github](https://harness.lmms-lab.com/packages/github/) | GitHub notifications as a space: review requests, mentions and CI as events, read and answered through the gh command line |
 | [local-models](https://harness.lmms-lab.com/packages/local-models/) | Models on your own GPUs: where services run (deploys), their weights and servers, Qwen3-VL |
+| [matrix](https://harness.lmms-lab.com/packages/matrix/) | A Matrix channel for explicitly allowed, unencrypted rooms |
 | [mcp-server](https://harness.lmms-lab.com/packages/mcp-server/) | The Harness as an MCP server (harness mcp), for apps, editors and agents that are MCP clients |
 | [perception](https://harness.lmms-lab.com/packages/perception/) | See: segmentation, pointing, scenes, generic vision and vision-language models |
 | [qq](https://harness.lmms-lab.com/packages/qq/) | A QQ account as a space: its groups and private chats over OneBot 11, through the Agent Space Protocol |
