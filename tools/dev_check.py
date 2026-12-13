@@ -129,6 +129,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_bt_skill_waiting_protocol",
     "test_affinity_reservoir_example",
     "test_identity_model_defaults_ssot",
+    "test_identity_optimize_ssot",
     "test_digest_skill_example",
     "test_chats_sqlite_lock_resilience",
 )

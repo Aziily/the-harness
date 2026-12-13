@@ -59,14 +59,16 @@ EXPECTED_SUBPACKAGES: dict[str, frozenset[str]] = {
     "memory": frozenset({"state", "experience", "learning", "sources", "task_board"}),
     "places": frozenset({"places", "chats", "commons", "channels", "feeds", "calendar", "showcase"}),
     "safety": frozenset({"approvals", "keys", "contribute"}),
-    "identity": frozenset({"presets", "cards", "take", "commands", "titles"}),
+    "identity": frozenset({"presets", "cards", "take", "commands", "titles", "optimize"}),
 }
+
+SUBPKG_ONLY_MODULES: frozenset[str] = frozenset({"optimize"}) | set(LIFE_MIXIN_MODULES)
 
 MOVED_TO_SUBPKG: dict[str, str] = {
     mod: subpkg
     for subpkg, mods in EXPECTED_SUBPACKAGES.items()
     for mod in mods
-    if mod not in LIFE_MIXIN_MODULES
+    if mod not in SUBPKG_ONLY_MODULES
 }
 
 

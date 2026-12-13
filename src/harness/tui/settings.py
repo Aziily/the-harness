@@ -8,8 +8,10 @@ autonomous mode, and selectable clone options)."""
 
 import asyncio
 import locale
+import math
 import os
 from types import SimpleNamespace
+from urllib.parse import quote
 
 from .. import model_list
 from ..core import format as formats
@@ -479,6 +481,209 @@ def _rules_spec(section: str, key: str, description: dict):
     )
 
 
+def _fetch_optimize(host, identity_id: str, lang: str) -> dict | None:
+    if host is None or not identity_id:
+        return None
+    return host.get(f"/api/agent/optimize?identity={quote(str(identity_id), safe='')}&lang={quote(str(lang or 'en'), safe='')}")
+
+
+def _optimize_values_equal(a, b) -> bool:
+    if a == b:
+        return True
+    if a is None or b is None:
+        return False
+    if isinstance(a, (int, float)) or isinstance(b, (int, float)):
+        try:
+            fa, fb = float(a), float(b)
+            if math.isfinite(fa) and math.isfinite(fb):
+                return abs(fa - fb) < 1e-9
+        except (TypeError, ValueError):
+            pass
+    return str(a) == str(b)
+
+
+def format_optimize_row(item: dict, lang: str = "en") -> str:
+    mark = "✓" if item.get("state") == "accepted" else " "
+    title = formats.clip(str(item.get("title") or item.get("key") or ""), 34)
+    from_label = str(item.get("from_label") or "")
+    to_label = str(item.get("to_label") or "")
+    diff = f"{from_label} → {to_label}" if to_label else from_label
+    return f"{mark} {title:<36} {diff}".rstrip()
+
+
+def _reconcile_optimize_session(session_items: list[dict], fresh_recs: list[dict], dismissed: dict) -> list[dict]:
+    fresh_by_key = {
+        rec["key"]: rec
+        for rec in (fresh_recs or ())
+        if isinstance(rec, dict) and rec.get("key")
+        and not (rec["key"] in dismissed and _optimize_values_equal(dismissed[rec["key"]], rec.get("recommended_value")))
+    }
+    out: list[dict] = []
+    for item in session_items:
+        key = item.get("key")
+        if not key:
+            continue
+        if item.get("state") == "accepted":
+            out.append(item)
+            continue
+        fresh = fresh_by_key.get(key)
+        if fresh is not None:
+            out.append({
+                **item,
+                "action_kind": fresh.get("action_kind") or item.get("action_kind") or "accept",
+                "title": fresh.get("title") or item.get("title") or key,
+                "recommended_value": fresh.get("recommended_value"),
+                "from_label": fresh.get("from_label", ""),
+                "to_label": fresh.get("to_label", ""),
+            })
+    return out
+
+
+async def optimize_view(host, identity_id: str, *, lang: str = "en") -> list[str]:
+    """Interactive Ghost Bot Optimize view consuming the shared Python SSOT
+    (`GET /api/agent/optimize`) with Accept / Undo / Dismiss / Restore parity."""
+    if host is None or not identity_id:
+        return []
+    try:
+        payload = await asyncio.to_thread(_fetch_optimize, host, identity_id, lang)
+    except Exception as error:  # noqa: BLE001
+        await views.failed(t("无法加载优化建议", "Could not load recommendations", lang), error)
+        return []
+    if not isinstance(payload, dict) or not payload.get("eligible"):
+        await views.failed(
+            t("无法优化", "Cannot optimize", lang),
+            t("该 Ghost Bot 暂不可优化", "This Ghost Bot is not eligible for optimization", lang),
+        )
+        return []
+
+    name = str(payload.get("name") or identity_id)
+    own_map = dict(payload.get("own") or {})
+    dismissed: dict = {}
+    session_items = [
+        {**rec, "action_kind": rec.get("action_kind") or "accept", "state": "pending"}
+        for rec in (payload.get("recommendations") or ())
+        if isinstance(rec, dict) and rec.get("key")
+    ]
+    applied_notes: list[str] = []
+    at = 0
+
+    async def refresh_after_change() -> None:
+        nonlocal name, own_map, session_items
+        try:
+            fresh = await asyncio.to_thread(_fetch_optimize, host, identity_id, lang)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(fresh, dict):
+            return
+        name = str(fresh.get("name") or name)
+        own_map = dict(fresh.get("own") or {})
+        session_items = _reconcile_optimize_session(session_items, fresh.get("recommendations") or [], dismissed)
+
+    while True:
+        pending_count = sum(1 for it in session_items if it.get("state") == "pending")
+        dismissed_count = len(dismissed)
+        top_parts = [t(f"{pending_count} 项建议", f"{pending_count} pending", lang)]
+        if dismissed_count:
+            top_parts.append(t(f"{dismissed_count} 项已忽略", f"{dismissed_count} dismissed", lang))
+        rows = [format_optimize_row(item, lang) for item in session_items]
+        picked = await views.browse(
+            t(f"智能优化 · {name}", f"Optimize · {name}", lang),
+            rows,
+            keys=["a", "u", "d", "r"],
+            current=min(at, max(len(rows) - 1, 0)),
+            top=" · ".join(top_parts),
+            hint=t(
+                "↑↓ 移动 · Enter/a 接受 · u 撤销 · d 忽略 · r 恢复 · Esc 返回",
+                "↑↓ move · Enter/a accept · u undo · d dismiss · r restore · Esc back",
+                lang,
+            ),
+            empty=t("暂无优化建议", "No recommendations", lang),
+        )
+        if picked is None:
+            return applied_notes
+        key, index = picked
+        if index is not None:
+            at = index
+
+        if key == "r":
+            if not dismissed:
+                continue
+            dismissed.clear()
+            try:
+                fresh = await asyncio.to_thread(_fetch_optimize, host, identity_id, lang)
+            except Exception as error:  # noqa: BLE001
+                await views.failed(t("无法刷新建议", "Could not refresh recommendations", lang), error)
+                continue
+            if isinstance(fresh, dict):
+                name = str(fresh.get("name") or name)
+                own_map = dict(fresh.get("own") or {})
+                accepted_by_key = {it["key"]: it for it in session_items if it.get("state") == "accepted"}
+                rebuilt: list[dict] = []
+                seen_keys: set[str] = set()
+                for rec in (fresh.get("recommendations") or ()):
+                    if not isinstance(rec, dict) or not rec.get("key"):
+                        continue
+                    rk = rec["key"]
+                    seen_keys.add(rk)
+                    if rk in accepted_by_key:
+                        rebuilt.append(accepted_by_key[rk])
+                    else:
+                        rebuilt.append({**rec, "action_kind": rec.get("action_kind") or "accept", "state": "pending"})
+                for rk, it in accepted_by_key.items():
+                    if rk not in seen_keys:
+                        rebuilt.append(it)
+                session_items = rebuilt
+                at = 0
+            continue
+
+        if index is None or index >= len(session_items):
+            continue
+        item = session_items[index]
+
+        if key in ("enter", "a"):
+            if item.get("state") != "pending":
+                continue
+            item_key = item["key"]
+            had_own = item_key in own_map
+            prev_own = own_map.get(item_key) if had_own else None
+            try:
+                await asyncio.to_thread(
+                    host.post,
+                    "/api/agent/settings",
+                    {"identity": identity_id, "key": item_key, "value": item.get("recommended_value")},
+                )
+            except Exception as error:  # noqa: BLE001
+                await views.failed(t("应用失败", "Failed to apply", lang), error)
+                continue
+            item["state"] = "accepted"
+            item["had_own"] = had_own
+            item["prev_own"] = prev_own
+            applied_notes.append(f"{item.get('title') or item_key} ({item_key}) = {item.get('to_label') or item.get('recommended_value')}")
+            await refresh_after_change()
+        elif key == "u":
+            if item.get("state") != "accepted":
+                continue
+            item_key = item["key"]
+            restore_val = item.get("prev_own") if item.get("had_own") else None
+            try:
+                await asyncio.to_thread(
+                    host.post,
+                    "/api/agent/settings",
+                    {"identity": identity_id, "key": item_key, "value": restore_val},
+                )
+            except Exception as error:  # noqa: BLE001
+                await views.failed(t("撤销失败", "Failed to undo", lang), error)
+                continue
+            item["state"] = "pending"
+            await refresh_after_change()
+        elif key == "d":
+            if item.get("state") != "pending":
+                continue
+            dismissed[item["key"]] = item.get("recommended_value")
+            session_items.pop(index)
+            at = min(index, max(len(session_items) - 1, 0))
+
+
 async def config_view(directory, client=None, pages=None, title="Settings", host=None) -> list[str]:
     """Unified TUI /settings: SSOT catalog order, bilingual labels, live search, in-view
     identity switcher, real model picker, and full rules editor."""
@@ -574,6 +779,24 @@ async def config_view(directory, client=None, pages=None, title="Settings", host
                 lang,
             ))
             about.append(t("在 全部 / 仅本机 / 仅身份 之间切换", "Cycle between All / Global only / Identity only", lang))
+        if pages is None and active_identity and resolved_host is not None:
+            try:
+                opt_snap = await asyncio.to_thread(_fetch_optimize, resolved_host, active_identity, lang)
+            except Exception:  # noqa: BLE001
+                opt_snap = None
+            if isinstance(opt_snap, dict) and opt_snap.get("eligible"):
+                rec_cnt = len(opt_snap.get("recommendations") or ())
+                opt_status = (
+                    t(f"{rec_cnt} 项建议", f"{rec_cnt} recommendation{'' if rec_cnt == 1 else 's'}", lang)
+                    if rec_cnt else t("暂无建议", "No recommendations", lang)
+                )
+                entries.append({"_action": "optimize"})
+                lines.append(t(
+                    f"[智能优化] {opt_status}  ▸ Enter 查看",
+                    f"[Optimize] {opt_status}  ▸ Enter to review",
+                    lang,
+                ))
+                about.append(t(f"身份 {active_identity}", f"identity {active_identity}", lang))
 
         cur_id_meta = next((i for i in identities if i.get("id") == active_identity), None)
         budget_ok = cur_id_meta.get("budget_available", True) if isinstance(cur_id_meta, dict) else True
@@ -618,6 +841,10 @@ async def config_view(directory, client=None, pages=None, title="Settings", host
             order = ("all", "global", "identity")
             scope_filter = order[(order.index(scope_filter) + 1) % len(order)]
             at = 0
+            continue
+        if picked.get("_action") == "optimize":
+            applied = await optimize_view(resolved_host, active_identity, lang=lang)
+            changed.extend(applied)
             continue
 
         row = picked
@@ -704,10 +931,10 @@ async def identities_view(host, current: str | None):
             here = t("（当前对话）", "(open here)", lang) if row["id"] == current else ""
             rows.append(f"{mark} {row['id'][:14]:<14} {str(row.get('name') or '')[:16]:<16} {model_text:<18} {summary_text} {here}".rstrip())
         picked = await views.browse(
-            t("Ghost Bot 管理", "Ghost Bots", lang), rows, keys=["n", "r", "x"], current=min(at, max(len(rows) - 1, 0)),
+            t("Ghost Bot 管理", "Ghost Bots", lang), rows, keys=["n", "r", "o", "x"], current=min(at, max(len(rows) - 1, 0)),
             top=t("● 当前 Ghost Bot · 排序：当前 → 最近活跃 → 名称", "● current Ghost Bot · sorted: active → recent → name", lang),
-            hint=t("↑↓ 移动 · Enter 切换 · n 新建 · r 重命名 · x 删除 · Esc 返回",
-                   "↑↓ move · Enter use · n new · r rename · x delete · esc back", lang),
+            hint=t("↑↓ 移动 · Enter 切换 · n 新建 · r 重命名 · o 优化 · x 删除 · Esc 返回",
+                   "↑↓ move · Enter use · n new · r rename · o optimize · x delete · esc back", lang),
             empty=t("暂无 Ghost Bot", "No Ghost Bots.", lang),
         )
         if picked is None:
@@ -823,6 +1050,8 @@ async def identities_view(host, current: str | None):
                                        hint=t("Enter 保存 · Esc 取消", "Enter save · Esc cancel", lang))
                 if name and name.strip():
                     await asyncio.to_thread(change, {"action": "rename", "id": row["id"], "name": name.strip()})
+            elif key == "o":
+                await optimize_view(host, row["id"], lang=lang)
             elif key == "x":
                 if await views.confirm(t(f"删除身份 {row['id']}？", f"Delete the identity {row['id']}?", lang),
                                        await asyncio.to_thread(_goes_with, host, row["id"], lang),

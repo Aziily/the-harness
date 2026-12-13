@@ -968,7 +968,15 @@ button.sb:hover, button.sb[aria-expanded="true"] { color: var(--ar-fg); backgrou
 .pg-settings nav button.on { color: var(--ar-fg); background: var(--ar-raise); font-weight: 500; }
 .pg-settings .pane, .cu-page { flex: 1; min-width: 0; min-height: 0; padding: 24px 36px 40px; overflow-y: auto; overflow-x: hidden; }
 .pg-settings .pane > *, .cu-page > * { max-width: 980px; }
-.pg-settings .lt { display: flex; align-items: baseline; gap: 12px; font: 500 20px var(--ar-display); }
+.pg-settings .lt { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; font: 500 20px var(--ar-display); }
+.pg-settings .lt h2 { margin: 0; font: inherit; }
+.pg-settings .lt-opt { margin-left: auto; display: inline-flex; align-items: center; }
+.pg-settings .lt-opt:empty { display: none; }
+.opt-trig { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 1px solid var(--ar-line); border-radius: var(--r-pill, 999px); background: var(--ar-surface); color: var(--ar-muted); font: 500 12.5px var(--ar-body); cursor: pointer; white-space: nowrap; transition: border-color .12s, color .12s, background .12s; }
+.opt-trig:hover { color: var(--ar-fg); border-color: var(--ar-accent); background: var(--ar-raise); }
+.opt-trig.has-cnt { color: var(--ar-fg); border-color: color-mix(in srgb, var(--ar-accent) 55%, var(--ar-line)); }
+.opt-trig.has-cnt .i { color: var(--ar-accent); }
+.opt-cnt { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border-radius: var(--r-pill, 999px); background: color-mix(in srgb, var(--ar-accent) 18%, transparent); color: var(--ar-accent); font: 600 11px/1 var(--ar-mono); font-variant-numeric: tabular-nums; }
 /* signing in to an agent through the agent itself, under the failure that said it is not signed in */
 .signin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; font-size: 13px; }
 .signin small { flex-basis: 100%; color: var(--ar-dim); }
@@ -2833,4 +2841,43 @@ details.act[open] + .task-live { display: none; }
 /* Center empty states cleanly inside bounded panes */
 .cm-sc-list-body > .empty, .cm-sc-preview > .empty, .cm-feeds-list > .empty, .cm-items-col > .empty, .cm-feed > .empty {
 	margin: auto; text-align: center;
+}
+
+/* Ghost Bot Optimize modal (minimalist, icon-first) */
+.dlg.opt-dlg { width: min(468px, 94vw); padding: 16px 18px 14px; }
+.dlg.opt-dlg .opt-head { display: flex; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--ar-raise); }
+.dlg.opt-dlg .opt-head-ic { display: inline-flex; color: var(--ar-accent); flex: none; }
+.dlg.opt-dlg .opt-head h5 { margin: 0; font: 500 15.5px/1.2 var(--ar-display); color: var(--ar-fg); }
+.dlg.opt-dlg .opt-who { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px 0 3px; border: 1px solid var(--ar-line); border-radius: var(--r-pill, 999px); background: var(--ar-surface); font: 500 11.5px var(--ar-body); color: var(--ar-muted); min-width: 0; max-width: 150px; }
+.dlg.opt-dlg .opt-who > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dlg.opt-dlg .opt-who .id-av { width: 16px; height: 16px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; overflow: hidden; flex: none; }
+.dlg.opt-dlg .opt-who .id-av .gh-svg, .dlg.opt-dlg .opt-who .id-av .gh-img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.dlg.opt-dlg .opt-head-acts { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.dlg.opt-dlg .opt-restore { display: inline-flex; align-items: center; justify-content: center; width: auto; height: 28px; padding: 0 7px; gap: 4px; }
+.dlg.opt-dlg .opt-mini-cnt { font: 600 11px/1 var(--ar-mono); color: var(--ar-dim); font-variant-numeric: tabular-nums; }
+.dlg.opt-dlg .opt-list { display: flex; flex-direction: column; margin-top: 2px; }
+.dlg.opt-dlg .opt-row { display: flex; align-items: center; gap: 10px; padding: 9px 8px; border-bottom: 1px solid var(--ar-raise); min-width: 0; border-radius: var(--r-sm, 6px); transition: background .12s; }
+.dlg.opt-dlg .opt-row:last-child { border-bottom: 0; }
+.dlg.opt-dlg .opt-row.is-applied { background: color-mix(in srgb, var(--ar-outcome-done) 6%, transparent); }
+.dlg.opt-dlg .opt-glyph { width: 28px; height: 28px; border-radius: var(--r-sm, 6px); display: inline-grid; place-items: center; flex: none; background: var(--ar-surface); border: 1px solid var(--ar-raise); color: var(--ar-muted); }
+.dlg.opt-dlg .opt-row.is-applied .opt-glyph { color: var(--ar-outcome-done); border-color: color-mix(in srgb, var(--ar-outcome-done) 35%, var(--ar-raise)); }
+.dlg.opt-dlg .opt-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.dlg.opt-dlg .opt-main b { font: 500 13px/1.3 var(--ar-body); color: var(--ar-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dlg.opt-dlg .opt-diff { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font: 400 11.5px var(--ar-mono); }
+.dlg.opt-dlg .opt-from { color: var(--ar-dim); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ar-dim) 55%, transparent); }
+.dlg.opt-dlg .opt-arrow { display: inline-flex; color: var(--ar-dim); }
+.dlg.opt-dlg .opt-to { color: var(--ar-fg); padding: 1px 6px; border-radius: var(--r-xs, 4px); background: color-mix(in srgb, var(--ar-accent) 14%, transparent); }
+.dlg.opt-dlg .opt-row.is-applied .opt-to { background: color-mix(in srgb, var(--ar-outcome-done) 14%, transparent); color: var(--ar-outcome-done); }
+.dlg.opt-dlg .opt-acts { display: flex; align-items: center; gap: 4px; flex: none; }
+.dlg.opt-dlg .opt-yes { color: var(--ar-accent); background: color-mix(in srgb, var(--ar-accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--ar-accent) 36%, transparent); }
+.dlg.opt-dlg .opt-yes:hover:not(:disabled) { color: var(--ar-fg); background: color-mix(in srgb, var(--ar-accent) 24%, transparent); border-color: var(--ar-accent); }
+.dlg.opt-dlg .opt-no:hover:not(:disabled) { color: var(--ar-outcome-failed); background: color-mix(in srgb, var(--ar-outcome-failed) 12%, transparent); }
+.dlg.opt-dlg .opt-applied { width: 24px; height: 24px; display: inline-grid; place-items: center; color: var(--ar-outcome-done); }
+.dlg.opt-dlg .opt-undo { color: var(--ar-muted); }
+.dlg.opt-dlg .opt-undo:hover:not(:disabled) { color: var(--ar-fg); background: var(--ar-raise); }
+.dlg.opt-dlg .opt-empty { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 26px 8px 18px; color: var(--ar-dim); font: 400 13px var(--ar-body); }
+.dlg.opt-dlg .opt-empty .i { color: var(--ar-outcome-done); }
+@media (max-width: 560px) {
+	.opt-trig { padding: 0 8px; gap: 4px; }
+	.opt-trig .opt-trig-lbl { display: none; }
 }

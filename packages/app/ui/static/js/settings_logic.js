@@ -171,3 +171,142 @@ export function filterUsageRows(rows, { query = '', sortBy = 'calls', hideDelete
     const shown = limit > 0 ? filtered.slice(0, limit) : filtered
     return { rows: shown, total, more: Math.max(0, total - shown.length) }
 }
+
+// ── Ghost Bot Optimize Modal State Helpers (pure, zero DOM) ──
+// Recommendation rules live in Python SSOT: packages/agent/harness_agent/identity/optimize.py
+// served via GET /api/agent/optimize.
+
+function settingTitle(schema, key, lang, fallback) {
+    const spec = (schema && schema[key]) || {}
+    const t = spec.title || {}
+    return (lang === 'zh' ? t.zh || t.en : t.en || t.zh) || fallback || key
+}
+
+function valuesEqual(a, b) {
+    if (a === b) return true
+    if (a == null || b == null) return false
+    if (typeof a === 'number' || typeof b === 'number') {
+        const na = Number(a), nb = Number(b)
+        if (Number.isFinite(na) && Number.isFinite(nb)) return Math.abs(na - nb) < 1e-9
+    }
+    return String(a) === String(b)
+}
+
+export function normalizeOptimizeRecommendation(rec) {
+    if (!rec || !rec.key) return null
+    return {
+        key: rec.key,
+        actionKind: rec.action_kind ?? rec.actionKind ?? 'accept',
+        icon: rec.icon || 'sliders',
+        title: rec.title || rec.key,
+        currentValue: rec.current_value !== undefined ? rec.current_value : rec.currentValue,
+        recommendedValue: rec.recommended_value !== undefined ? rec.recommended_value : rec.recommendedValue,
+        fromLabel: rec.from_label !== undefined ? rec.from_label : (rec.fromLabel || ''),
+        toLabel: rec.to_label !== undefined ? rec.to_label : (rec.toLabel || ''),
+    }
+}
+
+export function mergeOptimizeModalItems({
+    recommendations = [],
+    dismissed = {},
+    applied = {},
+    values = {},
+    schema = {},
+    lang = 'en',
+} = {}) {
+    const dismissedMap = dismissed && typeof dismissed === 'object' ? dismissed : {}
+    const appliedMap = applied && typeof applied === 'object' ? applied : {}
+    const cleanedApplied = {}
+    for (const [key, entry] of Object.entries(appliedMap)) {
+        if (!entry || typeof entry !== 'object') continue
+        if (valuesEqual(values[key], entry.appliedValue)) {
+            cleanedApplied[key] = entry
+        }
+    }
+
+    const items = []
+    const seen = new Set()
+    let pendingCount = 0
+    let dismissedCount = 0
+
+    for (const rawRec of (Array.isArray(recommendations) ? recommendations : [])) {
+        const rec = normalizeOptimizeRecommendation(rawRec)
+        if (!rec) continue
+        if (Object.prototype.hasOwnProperty.call(cleanedApplied, rec.key)) {
+            const entry = cleanedApplied[rec.key]
+            seen.add(rec.key)
+            items.push({
+                ...rec,
+                title: settingTitle(schema, rec.key, lang, rec.title || entry.title || rec.key),
+                fromLabel: entry.fromLabel || rec.fromLabel,
+                toLabel: entry.toLabel || rec.toLabel,
+                recommendedValue: entry.appliedValue,
+                hadOwn: !!entry.hadOwn,
+                prevOwn: entry.prevOwn ?? null,
+                state: 'accepted',
+            })
+            continue
+        }
+        if (Object.prototype.hasOwnProperty.call(dismissedMap, rec.key)
+            && valuesEqual(dismissedMap[rec.key], rec.recommendedValue)) {
+            dismissedCount += 1
+            seen.add(rec.key)
+            continue
+        }
+        seen.add(rec.key)
+        pendingCount += 1
+        items.push({ ...rec, state: 'pending' })
+    }
+
+    for (const [key, entry] of Object.entries(cleanedApplied)) {
+        if (seen.has(key)) continue
+        seen.add(key)
+        items.push({
+            key,
+            actionKind: entry.actionKind || 'accept',
+            icon: entry.icon || 'sliders',
+            title: settingTitle(schema, key, lang, entry.title || key),
+            currentValue: entry.prevOwn ?? null,
+            recommendedValue: entry.appliedValue,
+            fromLabel: entry.fromLabel || '',
+            toLabel: entry.toLabel || String(entry.appliedValue ?? ''),
+            hadOwn: !!entry.hadOwn,
+            prevOwn: entry.prevOwn ?? null,
+            state: 'accepted',
+        })
+    }
+
+    return { items, pendingCount, dismissedCount, cleanedApplied }
+}
+
+export function reconcileOptimizeSessionItems(sessionItems, freshItems) {
+    const freshByKey = new Map((Array.isArray(freshItems) ? freshItems : []).filter((it) => it && it.key).map((it) => [it.key, it]))
+    const out = []
+    for (const item of (Array.isArray(sessionItems) ? sessionItems : [])) {
+        if (!item || !item.key) continue
+        const fresh = freshByKey.get(item.key)
+        if (item.state === 'accepted') {
+            out.push(fresh && fresh.state === 'accepted'
+                ? {
+                    ...item,
+                    actionKind: fresh.actionKind || item.actionKind || 'accept',
+                    hadOwn: !!fresh.hadOwn,
+                    prevOwn: fresh.prevOwn ?? null,
+                    fromLabel: fresh.fromLabel || item.fromLabel,
+                    toLabel: fresh.toLabel || item.toLabel,
+                }
+                : item)
+            continue
+        }
+        if (fresh && fresh.state === 'pending') {
+            out.push({
+                ...item,
+                actionKind: fresh.actionKind || item.actionKind || 'accept',
+                recommendedValue: fresh.recommendedValue,
+                fromLabel: fresh.fromLabel,
+                toLabel: fresh.toLabel,
+            })
+        }
+    }
+    return out
+}

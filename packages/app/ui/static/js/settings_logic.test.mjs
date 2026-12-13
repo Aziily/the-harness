@@ -17,6 +17,9 @@ import {
     modelVariantTags,
     searchSettings,
     filterUsageRows,
+    normalizeOptimizeRecommendation,
+    mergeOptimizeModalItems,
+    reconcileOptimizeSessionItems,
 } from './settings_logic.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -171,4 +174,90 @@ test('SSOT: both app.js and settings.js Ghost Bot menus use identitySubtitle', (
     assert.ok(settingsJs.includes('identitySubtitle('), 'settings.js must use identitySubtitle')
     assert.ok(!appJs.includes('[i.id, i.model'), 'app.js must not render raw i.model in Ghost Bot menu')
     assert.ok(!settingsJs.includes('[i.id, i.model'), 'settings.js must not render raw i.model in Settings Ghost Bot picker')
+})
+
+test('SSOT: Ghost Bot Optimize recommendations come from Python backend /api/agent/optimize, not desktop JS rules', () => {
+    const logicJs = readFileSync(resolve(here, 'settings_logic.js'), 'utf8')
+    const optJs = readFileSync(resolve(here, 'optimize.js'), 'utf8')
+    assert.ok(optJs.includes('/api/agent/optimize'), 'optimize.js must consume /api/agent/optimize SSOT endpoint')
+    assert.ok(!logicJs.includes('buildOptimizeRecommendations'), 'settings_logic.js must not duplicate Python recommendation rules')
+    assert.ok(!logicJs.includes('pickLightweightReviewModel'), 'settings_logic.js must not duplicate lightweight model selection rules')
+    assert.ok(!logicJs.includes('LIGHT_MODEL_RE'), 'settings_logic.js must not duplicate model tier regexes')
+    assert.ok(!optJs.includes('/api/agent/learned'), 'optimize.js must not re-aggregate raw endpoints client-side')
+})
+
+test('normalizeOptimizeRecommendation normalizes snake_case SSOT payloads from /api/agent/optimize', () => {
+    const row = normalizeOptimizeRecommendation({
+        key: 'agent.daily_budget',
+        action_kind: 'accept',
+        icon: 'shield',
+        title: 'Daily limit (US$)',
+        current_value: 0,
+        recommended_value: 2,
+        from_label: 'Unlimited',
+        to_label: '$2.00',
+    })
+    assert.deepEqual(row, {
+        key: 'agent.daily_budget',
+        actionKind: 'accept',
+        icon: 'shield',
+        title: 'Daily limit (US$)',
+        currentValue: 0,
+        recommendedValue: 2,
+        fromLabel: 'Unlimited',
+        toLabel: '$2.00',
+    })
+})
+
+test('mergeOptimizeModalItems handles SSOT snake_case items, dismiss fingerprints, undo retention, and manual-edit pruning', () => {
+    const schema = {
+        'agent.daily_budget': { title: { en: 'Daily limit (US$)', zh: '每日额度（美元）' } },
+        'agent.proactive': { title: { en: 'Autonomous mode', zh: '自主运行模式' } },
+    }
+    const recommendations = [
+        { key: 'agent.daily_budget', action_kind: 'accept', icon: 'shield', title: 'Daily limit (US$)', current_value: 0, recommended_value: 2, from_label: 'Unlimited', to_label: '$2.00' },
+        { key: 'agent.proactive', action_kind: 'accept', icon: 'bolt', title: 'Autonomous mode', current_value: 'on', recommended_value: 'learn_only', from_label: 'On', to_label: 'Only to learn' },
+    ]
+    const dismissed = { 'agent.daily_budget': 2 }
+    const applied = {
+        'agent.stale_hours': { hadOwn: false, prevOwn: null, appliedValue: 6, fromLabel: '0h', toLabel: '6h', icon: 'clock', title: 'Stale hours' },
+        'agent.reserve': { hadOwn: true, prevOwn: 0, appliedValue: 0.5, fromLabel: '$0.00', toLabel: '$0.50', icon: 'sliders', title: 'Reserve' },
+    }
+    // User manually changed agent.reserve from 0.5 -> 1.5 outside the modal, while agent.stale_hours stayed at 6
+    const values = {
+        'agent.daily_budget': 0,
+        'agent.proactive': 'on',
+        'agent.stale_hours': 6,
+        'agent.reserve': 1.5,
+    }
+    const merged = mergeOptimizeModalItems({ recommendations, dismissed, applied, values, schema, lang: 'en' })
+    assert.equal(merged.pendingCount, 1)
+    assert.equal(merged.dismissedCount, 1)
+    assert.deepEqual(merged.items.map((x) => [x.key, x.state]), [
+        ['agent.proactive', 'pending'],
+        ['agent.stale_hours', 'accepted'],
+    ])
+    assert.equal(merged.items[0].recommendedValue, 'learn_only')
+    assert.equal(merged.items[0].fromLabel, 'On')
+    assert.equal(merged.items[0].toLabel, 'Only to learn')
+    assert.equal(merged.items[1].hadOwn, false)
+    assert.equal(merged.items[1].prevOwn, null)
+    assert.ok('agent.stale_hours' in merged.cleanedApplied)
+    assert.ok(!('agent.reserve' in merged.cleanedApplied), 'stale applied entry after manual edit must be pruned')
+})
+
+test('reconcileOptimizeSessionItems prunes invalidated dependent pending rows without inserting mid-click surprises', () => {
+    const session = [
+        { key: 'learning.review_model', state: 'pending', recommendedValue: 'm-haiku', fromLabel: 'Opus', toLabel: 'Haiku' },
+        { key: 'agent.reserve', state: 'pending', recommendedValue: 0.5, fromLabel: '$0.00', toLabel: '$0.50' },
+        { key: 'agent.daily_budget', state: 'pending', recommendedValue: 2, fromLabel: 'Unlimited', toLabel: '$2.00' },
+    ]
+    // After undoing daily_budget back to 0, agent.reserve is no longer in fresh items; a new key shouldn't jump in either.
+    const fresh = [
+        { key: 'learning.review_model', state: 'pending', recommendedValue: 'm-haiku', fromLabel: 'Opus', toLabel: 'Haiku' },
+        { key: 'agent.daily_budget', state: 'pending', recommendedValue: 2, fromLabel: 'Unlimited', toLabel: '$2.00' },
+        { key: 'agent.stale_hours', state: 'pending', recommendedValue: 6, fromLabel: '0h', toLabel: '6h' },
+    ]
+    const next = reconcileOptimizeSessionItems(session, fresh)
+    assert.deepEqual(next.map((x) => x.key), ['learning.review_model', 'agent.daily_budget'])
 })

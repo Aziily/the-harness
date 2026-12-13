@@ -14,6 +14,7 @@ import { settingRow, wireSettings } from './fields.js'
 import { rulesDialog } from './rules.js'
 import { prefs } from './prefs.js'
 import { resolveSection, isIdentityPage, sortIdentities, searchSettings, identitySubtitle } from './settings_logic.js'
+import { openOptimizeModal, syncOptimizeSlot } from './optimize.js'
 import * as general from './pages/general.js'
 import * as model from './pages/model.js'
 import * as safety from './pages/safety.js'
@@ -107,11 +108,42 @@ function context(app, id) {
             if (mine(name)) {
                 if (r.data && r.data.values) { own = r.data; seen.set('/api/agent/settings' + JSON.stringify({ identity: who.id }), own) }
                 if ((name === 'agent.model' || name === 'agent.reasoning_effort' || name === 'agent.model_options') && app.reloadIdentities) app.reloadIdentities()
+                if (isIdentityPage(id) && !dialogOpen()) syncOptimizeSlot(c)
             } else {
                 if (r.data && r.data.values) { core = { ...core, values: r.data.values }; seen.set('/api/app/settings{}', core) }
                 if (app.applied) app.applied(section, key, v)
             }
             return r
+        },
+        async refreshBackgroundPane() {
+            const pane = $('.pg-settings .pane')
+            const page = PAGES[id]
+            if (!pane || !page || app.section !== id) return
+            const nextCtx = context(app, id)
+            ctx = nextCtx
+            let html
+            try {
+                html = await page.draw(nextCtx)
+                if (nextCtx.advanced.length) {
+                    html += `<details class="adv"${prefs.get(`settings.advanced.${id}`, false) ? ' open' : ''}><summary>${tt('高级', 'Advanced')}<small>${tt(`${nextCtx.advanced.length} 项`, `${nextCtx.advanced.length} setting${nextCtx.advanced.length === 1 ? '' : 's'}`)}</small></summary>${nextCtx.advanced.join('')}</details>`
+                }
+            } catch {
+                return
+            }
+            if (app.section !== id || nextCtx.id !== activeIdentity(app).id) return
+            const top = pane.scrollTop
+            const headEl = pane.querySelector(':scope > .lt')
+            if (headEl) {
+                while (headEl.nextSibling) headEl.nextSibling.remove()
+                headEl.insertAdjacentHTML('afterend', html)
+            } else {
+                pane.innerHTML = html
+            }
+            pane.scrollTop = top
+            wireSettings(pane, (name, v) => nextCtx.save(name, v), (name, told) => rulesDialog(nextCtx, name, told))
+            const more = pane.querySelector('details.adv')
+            if (more) more.ontoggle = () => prefs.set(`settings.advanced.${id}`, more.open)
+            if (page.wire && !pane.querySelector(':scope > .st-problem')) page.wire(nextCtx, pane)
         },
         reload() { seen.clear(); return open(app, id) },
     }
@@ -245,7 +277,8 @@ export async function open(app, rawId, again = false) {
     const scopePill = page.identity
         ? `<button type="button" class="id-pill" data-act="settings-picker"><span class="id-av">${renderAvatarHtml(who, { size: 18 })}</span><span class="id-pill-name">${esc(who.name || who.id)}</span>${icon('down', 11)}</button>`
         : ''
-    const head = () => `<div class="lt"><h2>${esc(sectionName(id))}</h2>${scopePill}</div>`
+    const optSlot = page.identity ? `<span class="lt-opt" data-opt-slot></span>` : ''
+    const head = () => `<div class="lt"><h2>${esc(sectionName(id))}</h2>${scopePill}${optSlot}</div>`
     const markKey = `${id}/${who.id}`
     if (!s.classList.contains('open') || pane.dataset.page !== markKey) {
         if (!navSearch.trim()) { pane.innerHTML = head() + loading(); pane.scrollTop = 0 }
@@ -298,6 +331,7 @@ export async function open(app, rawId, again = false) {
     const more = pane.querySelector('details.adv')
     if (more) more.ontoggle = () => prefs.set(`settings.advanced.${id}`, more.open)
     if (page.wire && !pane.querySelector(':scope > .st-problem')) page.wire(ctx, pane)
+    if (page.identity && !pane.querySelector(':scope > .st-problem')) syncOptimizeSlot(ctx)
     if (sign) {
         const back = $$('[data-act], .sr[data-name] .ctl > *, [id]', pane).find((n) => (sign[0] && n.dataset.act === sign[0] && n.dataset.arg === sign[1])
             || (sign[2] && n.closest('[data-name]') && n.closest('[data-name]').dataset.name === sign[2]) || (sign[3] && n.id === sign[3]))
@@ -357,6 +391,9 @@ export function actions(app) {
     })
     on('settings-new-identity', () => {
         if (app.newIdentity) app.newIdentity()
+    })
+    on('settings-optimize', () => {
+        if (ctx) return openOptimizeModal(ctx)
     })
     for (const page of Object.values(PAGES)) if (page.actions) page.actions(app)
 }

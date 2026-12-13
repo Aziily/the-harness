@@ -1311,6 +1311,20 @@ def settings(server, body):
             "spaces": spaces_map}
 
 
+def optimize(server, body):
+    """GET {identity?, lang?}: deterministic Ghost Bot optimization recommendations (SSOT
+    shared by Desktop GUI and Terminal TUI)."""
+    from harness_agent.identity import optimize as optimize_mod
+
+    lang = _one(body.get("lang"))
+    data_dir = getattr(getattr(server, "app", None), "directory", None)
+    peek = _identity(body, allow_retired=True)
+    if (peek.directory / state.RETIRED).exists():
+        return optimize_mod.evaluate_retired(peek, lang=lang, data_dir=data_dir)
+    found = _life(server, body)
+    return optimize_mod.evaluate_life(found, lang=lang, data_dir=data_dir)
+
+
 def learned(server, body):
     """GET: its skills (evidence, uses, where each came from), its memory and the shared
     libraries; POST {action: undo | approve | restore | install | review, name | path}."""
@@ -1770,7 +1784,7 @@ def feeds(server, body):
 
 
 api = {"dialogue": dialogue, "tree": tree, "own": own, "learned": learned, "take": take, "calendar": calendar, "summary": summary,
-       "settings": settings, "approvals": approvals, "notifications": notifications, "life": life, "chats": chats, "chat": chat, "stream": stream, "say": say, "steer": steer, "react": react, "commons": commons, "showcase": showcase, "feeds": feeds, "opened": opened,
+       "settings": settings, "optimize": optimize, "approvals": approvals, "notifications": notifications, "life": life, "chats": chats, "chat": chat, "stream": stream, "say": say, "steer": steer, "react": react, "commons": commons, "showcase": showcase, "feeds": feeds, "opened": opened,
        "queue": queue, "stop": stop, "background/stop": background_stop, "attach": attach, "compact": compact, "context": context, "commands": commands, "worktree": worktree,
        "new_chat": new_chat, "pause": pause, "resume": resume, "places": places, "memory": memory, "identities": identities, "identity": identity_change, "presets": presets, "avatar": avatar, "usage": usage,
        "recover": recover}
