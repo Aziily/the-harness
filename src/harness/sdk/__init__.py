@@ -33,6 +33,8 @@ version. Its names, by what they are for:
                    session over another transport), load_services, SERVICES_ROOT, ServiceSpec
     Paths          ROOT, CHECKOUT_ROOT, home, active_packages, import_roots, python_path, third_party, find,
                    atomic_write, atomic_read_bytes, atomic_read_text (atomic file I/O)
+    Packages       load_package_manifest, library_places, scrub_library_value, library_package_name,
+                   send_library
     Spaces         served_spaces (what the enabled packages serve as spaces, with their declarations),
                    SpaceEnvironment (a space reached as an environment: connect, local, for_worker),
                    outcome_message (an outcome as the space gave it)
@@ -200,6 +202,11 @@ _NAMES = {
     "bench_environment": "harness.packages.provision:bench_environment",
     "environments": "harness.packages.environments",
     "package_sources": "harness.packages.sources",
+    "load_package_manifest": "harness.packages.manifest:load",
+    "library_places": "harness.packages.libraries:_places",
+    "scrub_library_value": "harness.packages.libraries:_scrub",
+    "library_package_name": "harness.packages.libraries:package_name",
+    "send_library": "harness.packages.libraries:send",
     # Services.
     "ensure": "harness.services.broker:ensure",
     "ensure_package": "harness.packages:ensure",

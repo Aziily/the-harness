@@ -99,9 +99,9 @@ def _free_id(wanted: str, root=None) -> str:
 
 
 def _places():
-    from harness.packages.libraries import _places as places
+    from harness.sdk import library_places
 
-    return places()
+    return library_places()
 
 
 def _secrets(identity) -> list:
@@ -190,7 +190,7 @@ def _placeholders(value, names: dict, known: list, key=None):
 def _scrubbed(value, places, key=None):
     """`value` without this computer's places: a folder field becomes its last name, the
     home folder inside any text ~ (as harness share does)."""
-    from harness.packages.libraries import _scrub
+    from harness.sdk import scrub_library_value
 
     if isinstance(value, dict):
         return {name: _scrubbed(item, places, name) for name, item in value.items()}
@@ -198,7 +198,7 @@ def _scrubbed(value, places, key=None):
         return [_scrubbed(item, places, key) for item in value]
     if isinstance(value, str) and key in FOLDER_FIELDS and (os.path.isabs(value) or re.match(r"^[A-Za-z]:[\\/]", value)):
         return re.split(r"[\\/]", value.rstrip("\\/"))[-1]
-    return _scrub(value, places, key)
+    return scrub_library_value(value, places, key)
 
 
 def skills_of(identity) -> dict:
@@ -304,7 +304,7 @@ def preview_of(name, found) -> dict:
 def write_package(identity, folder, *, name, version, found, source) -> dict:
     """The package of `found` (collect()) in `folder`: package.toml, identity/<name>/ and a README."""
     from harness.config import dumps
-    from harness.packages.manifest import load
+    from harness.sdk import load_package_manifest
 
     folder = Path(folder)
     target = folder / "identity" / name
@@ -330,7 +330,7 @@ def write_package(identity, folder, *, name, version, found, source) -> dict:
             "with its own key: its skills start as proposed and run only after their own tests pass on your "
             "computer, and its reactions start disabled.", "", "```sh", adopt, "```", ""]), encoding="utf-8",
             newline="\n")
-    load(folder)
+    load_package_manifest(folder)
     return {"summary": summary, "install": adopt}
 
 
@@ -339,16 +339,16 @@ def share(identity, where, *, name=None, version=None, with_memory=False, public
     """Send `identity` as a package to `where` (as harness share sends a library), after
     `confirm(preview)` said yes; a GitHub repository it creates is private unless `public`.
     Without confirm, or when it says no, nothing is sent ({"needs_consent": True, ...})."""
-    from harness.packages.libraries import package_name, send
+    from harness.sdk import library_package_name, send_library
 
-    name = package_name(name or identity.id)
+    name = library_package_name(name or identity.id)
     found = collect(identity, with_memory=with_memory)
 
     def write(folder, version, source):
         written = write_package(identity, folder, name=name, version=version, found=found, source=source)
         return {"identity": identity.id, **preview_of(name, found), **written}
 
-    return send(where, name, write, version=version, private=not public, url=url, confirm=confirm, log=log)
+    return send_library(where, name, write, version=version, private=not public, url=url, confirm=confirm, log=log)
 
 
 def share_card(identity, path, *, confirm=None) -> dict:
@@ -404,7 +404,7 @@ def adopt(source, *, id=None, root=None, log=print) -> dict:
     folder or archive) or a character card. It gets a new id, a new key pair and
     adopted.json (where it came from); its skills are proposed with their programs waiting
     for their own tests, its reactions disabled, the other owner's USER.md left behind."""
-    from harness.packages import sources
+    from harness.sdk import load_package_manifest, package_sources
     from harness_agent.tree.reactions import Tree
 
     text = str(source).strip()
@@ -421,15 +421,13 @@ def adopt(source, *, id=None, root=None, log=print) -> dict:
     spec = f"git:github.com/{github.group(1)}/{github.group(2)}" + (f"#{github.group(3)}" if github.group(3) else "") \
         if github else text
     with tempfile.TemporaryDirectory(prefix="harness-adopt-") as temporary:
-        found, origin = sources.fetch(sources.parse(spec), Path(temporary), log=log)
+        found, origin = package_sources.fetch(package_sources.parse(spec), Path(temporary), log=log)
         folder = _identity_folder(found)
         package = {}
         for candidate in (folder.parent.parent, found):
             if (candidate / "package.toml").is_file():
                 try:
-                    from harness.packages.manifest import load
-
-                    loaded = load(candidate)
+                    loaded = load_package_manifest(candidate)
                     package = {"package": loaded.name, "version": loaded.version}
                 except ValueError:
                     pass
