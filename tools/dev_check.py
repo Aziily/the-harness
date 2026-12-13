@@ -31,6 +31,7 @@ CLEAN_PACKAGES: tuple[str, ...] = (
     "browser",
     "computer",
     "discord",
+    "email",
     "eval",
     "external-agents",
     "feishu",

@@ -1,0 +1,36 @@
+line = "Email from selected IMAP folders, with drafts and explicit SMTP sends"
+entry = "harness_email.space:main"
+
+[channel]
+name = { en = "Email", zh = "电子邮件" }
+about = { en = "IMAP and SMTP over TLS", zh = "通过 TLS 连接 IMAP 和 SMTP" }
+serve = ["--config", "{config}", "--folders", "{folders}", "--drafts", "{drafts}", "--wake", "{wake}"]
+
+[[channel.fields]]
+id = "folders"
+kind = "text"
+label = { en = "IMAP folders (comma-separated)", zh = "IMAP 文件夹（逗号分隔）" }
+default = "INBOX"
+
+[[channel.fields]]
+id = "drafts"
+kind = "text"
+label = { en = "Drafts folder", zh = "草稿箱" }
+default = "Drafts"
+
+[[channel.fields]]
+id = "wake"
+kind = "choice"
+label = { en = "New mail", zh = "新邮件" }
+default = "off"
+choices = [
+    { value = "off", en = "Record only", zh = "仅记录" },
+    { value = "all", en = "Wake on every message", zh = "每封邮件都唤醒" },
+]
+
+[channel.login]
+online = "email.online"
+
+# Replies stay in the local chat. Only email.send_email can contact a recipient.
+[channel.messages]
+event = "email.message"
