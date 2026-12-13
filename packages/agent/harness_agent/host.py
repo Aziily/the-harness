@@ -1000,13 +1000,11 @@ def tree(server, body):
             limit = max(1, min(100, int(raw_limit)))
         except (TypeError, ValueError) as exc:
             raise Problem("limit must be an integer", "send a positive integer up to 100", code="bad_request") from exc
-        st = found.tree.git_status()
-        return {
-            "branch": st.get("branch") or "",
-            "head": (st.get("head") or "")[:10],
-            "total_commits": found.tree.git_commit_count(),
-            "log": found.tree.git_log(limit=limit, include_nodes=True),
-        }
+        raw_offset = body.get("offset", 0)
+        if (isinstance(raw_offset, bool) or not isinstance(raw_offset, int)
+                or not 0 <= raw_offset <= 2_147_483_647):
+            raise Problem("offset must be a non-negative integer", code="bad_request")
+        return found.tree.git_history_page(limit=limit, offset=raw_offset)
     elif action == "git_diff":
         ref = _one(body.get("ref"))
         ref_a = _one(body.get("ref_a"))

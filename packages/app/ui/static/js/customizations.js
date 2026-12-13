@@ -15,6 +15,8 @@ import { keysOf } from './keys.js'
 import { settingRow, wireSettings } from './fields.js'
 import { rulesDialog } from './rules.js'
 import { sashHtml } from './sash.js'
+import { downloadBlob } from './export.js'
+import { historyCommits, skillTreeSnapshot, skillTreePng } from './skill_tree_history.js'
 import {
     TREE_LAYOUTS,
     computeTreeLayout,
@@ -1157,10 +1159,26 @@ async function renderTree(app, body) {
             <input class="field bt-search" type="search" data-bt-q value="${esc(treeQuery)}" placeholder="${tt('搜索行为树节点…', 'Search tree…')}">
             ${gitControls}
             <div class="bt-tb-acts">
+                ${isCanvas && git?.available ? `<button type="button" class="b" data-bt-history-toggle aria-controls="bt-history" aria-expanded="false">${tt('历史', 'History')}</button>` : ''}
+                ${isCanvas && treeNodes.length ? `<div class="bt-export" role="group" aria-label="${tt('导出技能树', 'Export Skill Tree')}">
+                    <button type="button" class="b quiet" data-bt-export="svg" aria-label="${tt('导出 SVG', 'Export SVG')}">SVG</button>
+                    <button type="button" class="b quiet" data-bt-export="png" aria-label="${tt('导出 PNG', 'Export PNG')}">PNG</button>
+                </div>` : ''}
                 <button type="button" class="b" data-bt-new>${icon('plus', 13)}${tt('新建', 'New')}</button>
                 <button type="button" class="b" data-bt-sim-toggle aria-pressed="${simOpen}">${tt('仿真', 'Simulate')}</button>
             </div>
         </div>
+        ${isCanvas && git?.available ? `<section class="bt-history" id="bt-history" aria-label="${tt('Git 历史', 'Git history')}" hidden>
+            <div class="bt-history-log">
+                <div class="bt-history-status" role="status" data-bt-history-status></div>
+                <ol class="bt-history-list" data-bt-history-list></ol>
+                <button type="button" class="b" data-bt-history-more hidden>${tt('加载更早提交', 'Load older commits')}</button>
+            </div>
+            <div class="bt-history-detail">
+                <div class="bt-history-status" role="status" data-bt-history-detail></div>
+                <pre class="bt-history-diff" data-bt-history-diff tabindex="0" aria-label="${tt('提交差异', 'Commit diff')}" hidden></pre>
+            </div>
+        </section>` : ''}
         <div class="cu-split">
             <div class="cu-left bt-list-pane"${isCanvas ? ' hidden' : ''}>
                 <div class="bt-explorer" data-bt-root></div>
@@ -1207,6 +1225,7 @@ async function renderTree(app, body) {
     let curFocus = effectiveFocus
     let layout = null
     let viewport = null
+    let changedNodes = new Set()
 
     const syncDrawer = () => {
         if (!drawerEl) return
@@ -1220,7 +1239,7 @@ async function renderTree(app, body) {
         foldAllBtn.textContent = hasFolded ? tt('展开', 'Expand') : tt('收拢', 'Fold')
     }
 
-    const drawCanvas = ({ refit = false, anchorName = null } = {}) => {
+    const drawCanvas = ({ refit = false, anchorName = null, preserveViewport = false } = {}) => {
         if (!canvasHost) return
         if (!treeNodes.length) {
             canvasHost.innerHTML = empty(tt('行为树为空', 'No nodes'))
@@ -1230,7 +1249,7 @@ async function renderTree(app, body) {
         const pathSet = new Set(simResult?.lit_paths.flat())
         const hitName = simResult?.primary?.name || null
         const ctxSet = new Set(simResult?.contexts.map((node) => node.name))
-        const forceVisible = new Set([...pathSet, ...ctxSet])
+        const forceVisible = new Set([...pathSet, ...ctxSet, ...changedNodes])
         if (hitName) forceVisible.add(hitName)
         const sourceNodes = addingNode ? withNewNodePreview(treeNodes, newNodeDraft) : treeNodes
         let activeCollapsed = canvasCollapsed
@@ -1258,7 +1277,8 @@ async function renderTree(app, body) {
                 : { width: 960, height: 560 }
             if (anchorName) {
                 initialState = computeAnchoredViewport(prevLayout, layout, prevState, anchorName, rect)
-            } else if (prevLayout.layoutMode === layout.layoutMode && Math.abs(layout.width - prevLayout.width) < 40 && Math.abs(layout.height - prevLayout.height) < 40) {
+            } else if (prevLayout.layoutMode === layout.layoutMode && (preserveViewport
+                    || (Math.abs(layout.width - prevLayout.width) < 40 && Math.abs(layout.height - prevLayout.height) < 40))) {
                 initialState = prevState
             }
         }
@@ -1271,6 +1291,7 @@ async function renderTree(app, body) {
             simHitName: hitName,
             simCtxSet: ctxSet,
             simHalted: Boolean(simResult?.halted),
+            changedNodes,
         })
         viewport = wireSkillTreeViewport(stageEl || canvasHost, layout, {
             initialState,
@@ -1483,6 +1504,138 @@ async function renderTree(app, body) {
         const dyn = simOpts.find((o) => o.value === preset.value && o.probe)
         const action_desc = !event && dyn?.probe?.action_desc ? dyn.probe.action_desc : null
         await runSimulatePayload({ event, action_desc, facts })
+    }
+
+    const history = body.querySelector('#bt-history')
+    const historyToggle = body.querySelector('[data-bt-history-toggle]')
+    if (history && historyToggle) {
+        const list = history.querySelector('[data-bt-history-list]')
+        const more = history.querySelector('[data-bt-history-more]')
+        const status = history.querySelector('[data-bt-history-status]')
+        const detailStatus = history.querySelector('[data-bt-history-detail]')
+        const diff = history.querySelector('[data-bt-history-diff]')
+        let commits = []
+        let request = 0
+        let selection = 0
+        let active = null
+        const isCurrent = (id) => request === id && body.contains(history) && !history.hidden
+
+        let historyHead = ''
+        let historyBranch = ''
+        let nextOffset = 0
+        let loadingPage = false
+        const loadHistoryPage = async (id, first = false) => {
+            if (loadingPage || !isCurrent(id)) return
+            loadingPage = true
+            more.disabled = true
+            status.textContent = tt('加载中…', 'Loading…')
+            const result = await post('/api/agent/tree', {
+                identity: app.identity.id, action: 'git_log', limit: 50, offset: nextOffset,
+            })
+            if (!isCurrent(id)) return
+            loadingPage = false
+            more.disabled = false
+            if (!result.ok) {
+                status.textContent = tt('历史加载失败', 'Could not load history')
+                return
+            }
+            const { log, history_head: head, branch, total_commits: total } = result.data || {}
+            if (!first && (head !== historyHead || branch !== historyBranch)) {
+                status.textContent = tt('历史已变化，重新打开以刷新', 'History changed. Reopen to refresh.')
+                more.hidden = true
+                return
+            }
+            historyHead = head
+            historyBranch = branch
+            const page = historyCommits(log)
+            const known = new Set(commits.map((commit) => commit.sha))
+            const added = page.filter((commit) => !known.has(commit.sha))
+            const start = commits.length
+            commits.push(...added)
+            nextOffset += Array.isArray(log) ? log.length : 0
+            status.textContent = !commits.length ? tt('无提交', 'No commits')
+                : tt(`${commits.length} / ${total || commits.length} 次提交`, `${commits.length} / ${total || commits.length} commits`)
+            more.hidden = !added.length || nextOffset >= Number(total || 0)
+            list.insertAdjacentHTML('beforeend', added.map((commit, index) => `<li><button type="button" data-bt-commit="${start + index}" aria-pressed="false">
+                <span class="bt-history-message">${esc(commit.message || commit.sha.slice(0, 10))}</span>
+                <span class="bt-history-meta mono">${esc(commit.sha.slice(0, 10))} · ${esc(commit.date)} · ${tt(`${commit.nodes.length} 个节点`, `${commit.nodes.length} ${commit.nodes.length === 1 ? 'node' : 'nodes'}`)}</span>
+            </button></li>`).join(''))
+        }
+        more.onclick = () => loadHistoryPage(request)
+
+        historyToggle.onclick = () => {
+            const open = history.hidden
+            const id = ++request
+            history.hidden = !open
+            historyToggle.setAttribute('aria-expanded', String(open))
+            active = null
+            if (changedNodes.size) {
+                changedNodes = new Set()
+                drawCanvas({ preserveViewport: true })
+            }
+            if (!open) return
+
+            commits = []
+            nextOffset = 0
+            loadingPage = false
+            more.hidden = true
+            list.replaceChildren()
+            diff.hidden = true
+            diff.textContent = ''
+            detailStatus.textContent = tt('选择提交', 'Select a commit')
+            return loadHistoryPage(id, true)
+        }
+
+        list.onclick = async (event) => {
+            const button = event.target.closest('[data-bt-commit]')
+            const commit = button && commits[Number(button.dataset.btCommit)]
+            if (!commit || active === button) return
+            active?.setAttribute('aria-pressed', 'false')
+            button.setAttribute('aria-pressed', 'true')
+            active = button
+            const id = request
+            const selected = ++selection
+            changedNodes = new Set(commit.nodes)
+            drawCanvas({ refit: true })
+            diff.hidden = true
+            diff.textContent = ''
+            detailStatus.textContent = tt('加载差异…', 'Loading diff…')
+            const result = await post('/api/agent/tree', { identity: app.identity.id, action: 'git_diff', ref: commit.sha })
+            if (!isCurrent(id) || selection !== selected) return
+            if (!result.ok) {
+                detailStatus.textContent = tt('差异加载失败，重新选择提交重试', 'Could not load diff. Select the commit to retry.')
+                active?.setAttribute('aria-pressed', 'false')
+                active = null
+                changedNodes = new Set()
+                drawCanvas({ preserveViewport: true })
+                return
+            }
+            // Keep historic or deleted node names visible even if no live node remains to highlight.
+            const names = commit.nodes.join(', ')
+            detailStatus.textContent = names || tt('无节点变更', 'No node changes')
+            diff.textContent = result.data?.diff || tt('无差异', 'No diff')
+            diff.hidden = false
+            diff.scrollTop = 0
+            diff.scrollLeft = 0
+        }
+    }
+
+    for (const button of body.querySelectorAll('[data-bt-export]')) {
+        button.onclick = async () => {
+            const svg = canvasHost.querySelector('.st-svg')
+            if (button.disabled || !svg) return
+            button.disabled = true
+            try {
+                const extension = button.dataset.btExport
+                const snapshot = skillTreeSnapshot(svg, getComputedStyle(stageEl).backgroundColor)
+                const blob = extension === 'png' ? await skillTreePng(snapshot) : snapshot.blob
+                downloadBlob(blob, `skill-tree.${extension}`)
+            } catch {
+                toast(tt('导出技能树失败，请重试', 'Could not export Skill Tree. Try again.'), { error: true })
+            } finally {
+                button.disabled = false
+            }
+        }
     }
 
     const qIn = body.querySelector('[data-bt-q]')

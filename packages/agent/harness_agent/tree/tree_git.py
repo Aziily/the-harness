@@ -1350,7 +1350,7 @@ class TreeGitRepo:
 
     def __init__(self, repo_dir: Path):
         self.dir = repo_dir
-        self._log_cache: dict[tuple[str, int, bool], list[dict[str, Any]]] = {}
+        self._log_cache: dict[tuple[str, int, bool, int], list[dict[str, Any]]] = {}
         self._count_cache: dict[str, int] = {}
         self._status_cache: tuple[tuple[Any, ...], list[str]] | None = None
 
@@ -1488,12 +1488,14 @@ class TreeGitRepo:
             self._count_cache[head] = count
         return count
 
-    def log(self, limit: int = 20, *, include_nodes: bool = False) -> list[dict[str, Any]]:
+    def log(self, limit: int = 20, *, include_nodes: bool = False, offset: int = 0) -> list[dict[str, Any]]:
         if not self.is_repo():
             return []
         eff_limit = max(1, min(100, int(limit)))
         head = self.head_sha()
-        cache_key = (head, eff_limit, bool(include_nodes))
+        offset = max(0, int(offset))
+        cache_key = (head, eff_limit, bool(include_nodes), offset)
+        page_args = (f"-n{eff_limit}", f"--skip={offset}")
         if head and cache_key in self._log_cache:
             return [
                 {**r, **({"nodes": list(r["nodes"])} if "nodes" in r else {})}
@@ -1503,7 +1505,11 @@ class TreeGitRepo:
         if include_nodes:
             marker = "@@HARNESS_COMMIT@@"
             fmt = f"{marker}%H%x1f%h%x1f%an%x1f%ai%x1f%s"
-            res = _run_git(self.dir, "log", f"-n{eff_limit}", "--name-only", f"--format={fmt}", check=False)
+            # Match commit_diff: a merge changes the paths relative to its first parent.
+            res = _run_git(
+                self.dir, "log", *page_args, "--name-only", "--diff-merges=first-parent",
+                f"--format={fmt}", head or "HEAD", "--", check=False,
+            )
             cur: dict[str, Any] | None = None
             for raw in res.stdout.split("\n"):
                 line = raw.rstrip("\r")
@@ -1531,7 +1537,7 @@ class TreeGitRepo:
                             cur["nodes"].append(stem)
         else:
             fmt = "%H%x1f%h%x1f%an%x1f%ai%x1f%s"
-            res = _run_git(self.dir, "log", f"-n{eff_limit}", f"--format={fmt}", check=False)
+            res = _run_git(self.dir, "log", *page_args, f"--format={fmt}", head or "HEAD", "--", check=False)
             for line in res.stdout.splitlines():
                 parts = line.split("\x1f")
                 if len(parts) == 5:

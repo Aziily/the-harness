@@ -18,8 +18,11 @@ export function exportFilename(title, fallback = 'chat') {
     return `${base || 'chat'}.md`
 }
 
-export function downloadMarkdown(md, filename, { doc = document, url = URL, scheduleRevoke = setTimeout } = {}) {
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+export function downloadMarkdown(md, filename, options) {
+    downloadBlob(new Blob([md], { type: 'text/markdown;charset=utf-8' }), filename, options)
+}
+
+export function downloadBlob(blob, filename, { doc = document, url = URL, scheduleRevoke = setTimeout } = {}) {
     const href = url.createObjectURL(blob)
     let a = null
     try {

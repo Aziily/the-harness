@@ -2895,3 +2895,43 @@ details.act[open] + .task-live { display: none; }
 	.opt-trig { padding: 0 8px; gap: 4px; }
 	.opt-trig .opt-trig-lbl { display: none; }
 }
+
+/* Skill Tree Git history, intentionally separate from the node inspector. */
+.bt-export { display: inline-flex; gap: 2px; }
+.bt-history[hidden], .bt-history-diff[hidden] { display: none; }
+.bt-history {
+	display: grid;
+	grid-template-columns: minmax(135px, 29%) minmax(0, 1fr);
+	flex: 0 1 238px;
+	max-height: 36vh;
+	min-height: 0;
+	background: var(--ar-surface);
+	border-bottom: 1px solid var(--ar-line);
+}
+.bt-history-log, .bt-history-detail { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.bt-history-log { border-inline-end: 1px solid var(--ar-line); }
+.bt-history-status {
+	flex: none;
+	color: var(--ar-muted);
+	padding: 6px 10px;
+	font-size: 12px;
+	overflow-wrap: anywhere;
+	max-height: 42%;
+	overflow: auto;
+}
+.bt-history-list { padding: 0 4px 4px; margin: 0; list-style: none; overflow: auto; }
+.bt-history-list button { display: block; text-align: start; width: 100%; padding: 5px 6px; border-radius: 4px; }
+.bt-history-list button:hover { background: var(--ar-bg); }
+.bt-history-list button[aria-pressed="true"] { background: var(--ar-raise); box-shadow: inset 2px 0 var(--ar-accent); }
+.bt-history-message, .bt-history-meta { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.bt-history-meta { font-size: 11px; color: var(--ar-muted); }
+.bt-history-diff {
+	overflow: auto;
+	margin: 0;
+	padding: 6px 10px;
+	flex: 1;
+	background: var(--ar-bg);
+	font: 12px/1.5 var(--ar-mono);
+	user-select: text;
+}
+.st-history-ring { fill: none; stroke: var(--ar-accent); stroke-width: 2.5; pointer-events: none; }

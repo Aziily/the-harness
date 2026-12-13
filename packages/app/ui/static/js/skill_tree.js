@@ -928,6 +928,7 @@ export function renderSkillTreeSvg(layout, state = {}) {
     const simPathSet = state.simPathSet instanceof Set ? state.simPathSet : new Set()
     const simHitName = state.simHitName || null
     const simCtxSet = state.simCtxSet instanceof Set ? state.simCtxSet : new Set()
+    const changedNodes = state.changedNodes || new Set()
     const simHalted = !!state.simHalted
     const simActive = simPathSet.size > 0 || !!simHitName || simCtxSet.size > 0
 
@@ -999,7 +1000,7 @@ export function renderSkillTreeSvg(layout, state = {}) {
             isSimStop ? 'sim-stop' : '',
             isSimDim ? 'sim-dim' : '',
             isQueryMatch ? 'q-hit' : '',
-            isMuted ? 'muted' : '',
+            isMuted && !changedNodes.has(item.name) ? 'muted' : '',
             isNewPreview ? 'st-new-preview' : '',
         ].filter(Boolean).join(' ')
 
@@ -1089,6 +1090,7 @@ export function renderSkillTreeSvg(layout, state = {}) {
 
         return `<g class="${cls}" transform="translate(${item.x}, ${item.y})"${selAttrs}>
             <title>${esc(titleParts)}</title>
+            ${changedNodes.has(item.name) ? `<circle class="st-history-ring" r="${item.r + 5}" aria-hidden="true" />` : ''}
             ${atomShapeSvg(item)}
             ${ATOM_ICONS[item.atom] || ATOM_ICONS.nothing}
             ${gateSvg}

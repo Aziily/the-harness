@@ -5535,6 +5535,18 @@ class Tree:
         with self._lock:
             return self.git.log(limit=limit, include_nodes=include_nodes)
 
+    def git_history_page(self, *, limit: int, offset: int) -> dict[str, Any]:
+        with self._lock:
+            st = self.git.status()
+            head = st.get("head") or ""
+            return {
+                "branch": st.get("branch") or "",
+                "head": head[:10],
+                "history_head": head,
+                "total_commits": self.git.commit_count(),
+                "log": self.git.log(limit=limit, include_nodes=True, offset=offset),
+            }
+
     def git_commit_count(self) -> int:
         with self._lock:
             return self.git.commit_count()

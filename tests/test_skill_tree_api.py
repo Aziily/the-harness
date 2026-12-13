@@ -1,5 +1,7 @@
 """Contract and regression tests for Skill Tree read/history API (Slice 1 of #627)."""
 import os
+from pathlib import Path
+import subprocess
 import tempfile
 from unittest import TestCase, mock
 
@@ -74,6 +76,43 @@ class SkillTreeApiTests(TestCase):
         with self.assertRaises(ValueError):
             tree.git_commit_diff("--no-index")
 
+    def test_merge_log_lists_nodes_changed_relative_to_first_parent(self):
+        from harness_agent.tree.tree_git import TreeGitRepo
+
+        repo_dir = Path(self.folder.name) / "merge-fixture"
+        repo_dir.mkdir()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", *args],
+                cwd=repo_dir, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init", "-b", "main")
+        git("commit", "--allow-empty", "-m", "base")
+        git("checkout", "-b", "side")
+        (repo_dir / "nodes").mkdir()
+        (repo_dir / "nodes" / "leaf.json").write_text("{}", encoding="utf-8")
+        git("add", "nodes/leaf.json")
+        git("commit", "-m", "add leaf")
+        git("checkout", "main")
+        (repo_dir / "nodes").mkdir(exist_ok=True)
+        (repo_dir / "nodes" / "main_only.json").write_text("{}", encoding="utf-8")
+        git("add", "nodes/main_only.json")
+        git("commit", "-m", "add main-only node")
+        git("merge", "--no-ff", "-m", "merge side", "side")
+
+        repo = TreeGitRepo(repo_dir)
+        rows = repo.log(include_nodes=True)
+        latest = rows[0]
+        self.assertEqual(latest["sha"], git("rev-parse", "HEAD"))
+        self.assertEqual(latest["nodes"], ["leaf"])
+        self.assertEqual(next(row["nodes"] for row in rows if row["message"] == "add leaf"), ["leaf"])
+        diff = repo.commit_diff(latest["sha"])
+        self.assertIn("nodes/leaf.json", diff)
+        self.assertNotIn("nodes/main_only.json", diff)
+
     def test_host_tree_git_log_and_git_diff_actions(self):
         from harness.host.http import Problem
         from harness_agent import host as agent_host
@@ -99,6 +138,19 @@ class SkillTreeApiTests(TestCase):
             self.assertGreaterEqual(len(log_res["log"]), 2)
             top = log_res["log"][0]
             self.assertIn("host_git_leaf", top["nodes"])
+
+            first = agent_host.tree(None, {"action": "git_log", "limit": 1})
+            second = agent_host.tree(None, {"action": "git_log", "limit": 1, "offset": 1})
+            self.assertEqual(first["log"], log_res["log"][:1])
+            self.assertEqual(second["log"], log_res["log"][1:2])
+            self.assertEqual(second["history_head"], top["sha"])
+            self.assertEqual(first["head"], top["sha"][:10])
+            empty = agent_host.tree(None, {"action": "git_log", "limit": 1, "offset": first["total_commits"]})
+            self.assertEqual(empty["log"], [])
+            for offset in (-1, True, 1.5, "1", 2 ** 31):
+                with self.subTest(offset=offset), self.assertRaises(Problem) as ctx:
+                    agent_host.tree(None, {"action": "git_log", "offset": offset})
+                self.assertEqual(ctx.exception.code, "bad_request")
 
             diff_res = agent_host.tree(None, {"action": "git_diff", "ref": top["sha"]})
             self.assertEqual(diff_res["ref"], top["sha"])

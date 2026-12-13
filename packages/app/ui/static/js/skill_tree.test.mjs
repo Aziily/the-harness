@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { historyCommits, snapshotDimensions } from './skill_tree_history.js'
 
 globalThis.document ??= { documentElement: { lang: 'en' } }
 globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} }
@@ -511,4 +512,42 @@ test('radial layout enforces uniform depth-normalized radial steps across unbala
     const maxStep = Math.max(...steps)
     assert.ok(maxStep / minStep <= 1.05, `radial ring steps must be uniform (got steps=[${steps.map((s) => s.toFixed(1)).join(', ')}], ratio=${(maxStep / minStep).toFixed(2)})`)
     assert.ok(avgR[2] < 900, `depth-2 radius must not bloat from depth-blind leaf weights (got R2=${avgR[2].toFixed(1)})`)
+})
+
+test('Git history keeps validated commit IDs and deduplicates changed nodes', () => {
+    const sha = 'a'.repeat(40)
+    const message = '<b>subject is text</b>'
+    assert.deepEqual(historyCommits([
+        null,
+        { sha: '--no-index' },
+        { sha, message, date: '2026-12-12 09:20:00 +0000', nodes: ['root', 'root', null, '', 'removed'] },
+        { sha },
+    ]), [{ sha, message, date: '2026-12-12', nodes: ['root', 'removed'] }])
+    assert.deepEqual(historyCommits(null), [])
+})
+
+test('Git selection reveals folded nodes and draws a ring only on extant changed nodes', () => {
+    const changedNodes = new Set(['ctx_develop_ui', 'removed'])
+    const { nodes } = projectSkillTree(sampleTree, {
+        collapsed: new Set(['root', 'context_assembly']),
+        focusMode: 'learned',
+        forceVisible: changedNodes,
+    })
+    const layout = computeTreeLayout(nodes)
+    assert.ok(layout.byName.has('ctx_develop_ui'))
+    assert.ok(!layout.byName.has('removed'))
+    const svg = renderSkillTreeSvg(layout, { changedNodes })
+    assert.equal((svg.match(/class="st-history-ring"/g) || []).length, 1)
+    assert.match(svg, /data-bt-node="ctx_develop_ui"[^>]+>\s*<title>[^<]*<\/title>\s*<circle class="st-history-ring"/)
+    assert.doesNotMatch(renderSkillTreeSvg(layout), /st-history-ring/)
+})
+
+test('snapshot dimensions pad the whole projection and bound raster allocation', () => {
+    assert.deepEqual(snapshotDimensions({ x: -10, y: 6, width: 200, height: 100 }), {
+        viewBox: '-34 -18 248 148', width: 248, height: 148, pngWidth: 496, pngHeight: 296,
+    })
+    const large = snapshotDimensions({ x: 0, y: 0, width: 5000, height: 4500 })
+    assert.ok(large.pngWidth <= 4096)
+    assert.ok(large.pngWidth * large.pngHeight <= 8_000_000)
+    assert.throws(() => snapshotDimensions({ x: 0, y: 0, width: 0, height: 50 }), /Empty snapshot/)
 })
