@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0
+
+- Extend the shared Python SSOT Ghost Bot Optimize engine (`GET /api/agent/optimize`), Desktop GUI modal, and Terminal TUI with 0-token display name recommendations (including Chinese-punctuation SOUL.md extraction), explicit physical personal-space folder migration to `~/.harness/workspaces/<BotName>` (guarded against any active chat or background task with reversible move-back Undo), and zero-probing project folder connection.
+- Add a shared Python SSOT Ghost Bot optimization engine (`GET /api/agent/optimize`) consumed by both the Desktop GUI Settings Optimize modal and Terminal TUI (`/settings` and `/agent`), surfacing deterministic setting recommendations with in-place Accept, Dismiss, and Undo actions.
+- Behavior Tree program skills can now opt into waiting-queue context (`waiting`, `now`, `chat_busy`), defer re-evaluation via `defer` / `recheck_in`, and consume or scope an ordered subset of pending events via `consume_seqs`.
+- Harden `Chats` SQLite WAL writes against transient Windows `database is locked` errors with 30s `busy_timeout`, `BEGIN IMMEDIATE` transactions with rollback and jittered retry, safe `Life.start()`/`Life.close()` cleanup, guarded `Learning._quietly()` fallback logging, and zero leaked `Chats` handles.
+- Persist bounded Python tracebacks on failed TaskRun turns and chat error records (included when copying an error) while keeping one-line error messages, and guard `content: None` and null streaming fields in compaction, message pruning, and SSE parsers.
+- Add watched-repository reply policies (`local`, `approve`, `auto`), optional dedicated bot token support (`HARNESS_GITHUB_TOKEN`), `author_type` bot metadata, PR review/inline-comment reading, and remote read-only repository inspection (`github.tree`, `github.file`, `github.search`) to the `github` channel, along with channel-agnostic L4 reply approval (`reply_approval` in `evaluate_policy`) and out-of-the-box read-only Behavior Tree skill execution on unmuted channels.
+- Add per-identity and global default reasoning effort and model options (`agent.reasoning_effort`, `agent.model_options`, `model.model_options`) with a unified 3-tier resolution SSOT across backend, CLI, Desktop GUI, and TUI.
+- Fixed behavior tree snapshots that labeled agent-created nodes as built-in and undercounted learned nodes.
+- Added the opt-in `openai_responses` backend for the OpenAI Responses API / Open Responses (`/v1/responses`) protocol, including a shared URL resolver with L4 network isolation, stateless `store: false` request/tool/reasoning mapping with prefix-mutation invalidation, full indexed SSE streaming with non-streaming parity, and strict `incomplete` and 404/405 error handling.
+- Space approvals show the declared action and the destination of an outgoing message. Session approvals stay limited to the requested verb.
+- Add generic package UI/TUI extension hooks (`ui_plugin`, `chat_commands`, and `tui_start` on package host modules, dynamic `options`/`page`/`surfaces` in package `settings.toml`, automatic package settings rendering in desktop Settings, and static image/audio MIME types).
+
 ## 0.5.1
 
 - Fix an `UnboundLocalError` in `Service.start()` when an identity fails to boot and deterministic self-healing finds nothing to repair, restoring per-identity fault isolation and surfacing the real startup error instead of aborting the entire agent background service.

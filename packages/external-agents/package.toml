@@ -1,8 +1,8 @@
 [package]
 name = "external-agents"
-version = "0.5.2"
+version = "0.6.0"
 summary = "ACP, terminal and cloud coding sessions, and bounded Claude Code and Codex delegates"
-harness = ">=0.91.0,<2"
+harness = ">=0.92.0,<2"
 
 [provides]
 host = "harness_external_agents.host"

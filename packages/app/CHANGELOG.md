@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0
+
+- - Prefer a newer locally installed `codex` CLI via `CODEX_PATH` when launching `codex-acp` so newly released Codex models appear without waiting on `codex-acp`'s bundled `@openai/codex` dependency (while keeping explicit `CODEX_PATH`, standalone installs, and newer bundled copies untouched). - Add ACP Registry adapter updates across CLI (`the-harness agents update <id>`), API (`POST /api/app/acp` `action="update"`), Desktop Connectors UI, and TUI, exposing `installed_version` and `update_available`. - Auto-invalidate cached ACP model catalogs and warm probe sessions when an adapter or local Codex binary changes, and add a `Refresh` button in the model catalog dialog.
+- Extend the shared Python SSOT Ghost Bot Optimize engine (`GET /api/agent/optimize`), Desktop GUI modal, and Terminal TUI with 0-token display name recommendations (including Chinese-punctuation SOUL.md extraction), explicit physical personal-space folder migration to `~/.harness/workspaces/<BotName>` (guarded against any active chat or background task with reversible move-back Undo), and zero-probing project folder connection.
+- Add a shared Python SSOT Ghost Bot optimization engine (`GET /api/agent/optimize`) consumed by both the Desktop GUI Settings Optimize modal and Terminal TUI (`/settings` and `/agent`), surfacing deterministic setting recommendations with in-place Accept, Dismiss, and Undo actions.
+- Reveal local files and chat artifacts in the system file manager from their menus and preview controls.
+- Persist bounded Python tracebacks on failed TaskRun turns and chat error records (included when copying an error) while keeping one-line error messages, and guard `content: None` and null streaming fields in compaction, message pruning, and SSE parsers.
+- Consolidate user environment and `PATH` resolution into `harness.core.user_env` (exported via `harness.sdk`): hydrate `PATH` and an allowlist of toolchain/proxy/certificate variables from a bounded interactive login-shell probe at session-host startup (preserving native precedence ahead of `/usr/bin` with static fallback), and refresh `PATH` on executable lookup misses and built-in terminal launches so newly installed CLIs resolve without restarting the host.
+- Add per-identity and global default reasoning effort and model options (`agent.reasoning_effort`, `agent.model_options`, `model.model_options`) with a unified 3-tier resolution SSOT across backend, CLI, Desktop GUI, and TUI.
+- Upgrade the Skill Tree canvas with the Style A Constellation palette (Dark and Light themes, preserving Simulate signal priority), add an integrated horizontal mind-map to the Outline (`List`) view for a synchronized three-pane desktop workflow, and show a live pulsing ghost-node preview when creating a new Behavior Tree node.
+- Inspect Git history and changes directly in the Skill Tree, and save the current tree as a themed SVG or PNG.
+- Add generic package UI/TUI extension hooks (`ui_plugin`, `chat_commands`, and `tui_start` on package host modules, dynamic `options`/`page`/`surfaces` in package `settings.toml`, automatic package settings rendering in desktop Settings, and static image/audio MIME types).
+
 ## 0.5.1
 
 - Keep focus inside the active modal dialog and pulse its cancel or close button when clicking the backdrop instead of discarding in-progress setup or form drafts, and keep a cancel action available on every step of the Ghost Bot wizard.

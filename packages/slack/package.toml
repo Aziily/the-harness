@@ -1,5 +1,5 @@
 [package]
 name = "slack"
-version = "0.1.0"
+version = "0.2.0"
 summary = "Slack DMs, mentions and thread replies over Socket Mode in selected conversations"
-harness = ">=0.91.2,<2"
+harness = ">=0.92.0,<2"

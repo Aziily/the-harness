@@ -1,5 +1,5 @@
 [package]
 name = "email"
-version = "0.1.0"
+version = "0.2.0"
 summary = "An email space for IMAP notifications, mailbox actions, drafts and explicit SMTP sends"
-harness = ">=0.91.2,<2"
+harness = ">=0.92.0,<2"

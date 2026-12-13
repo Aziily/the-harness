@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.3
+
+- Computer Use reports actionable diagnostics when a desktop backend cannot initialize, distinguishing missing macOS dependencies, Harness SDK mismatches, permission problems, and other backend failures.
+- Consolidate user environment and `PATH` resolution into `harness.core.user_env` (exported via `harness.sdk`): hydrate `PATH` and an allowlist of toolchain/proxy/certificate variables from a bounded interactive login-shell probe at session-host startup (preserving native precedence ahead of `/usr/bin` with static fallback), and refresh `PATH` on executable lookup misses and built-in terminal launches so newly installed CLIs resolve without restarting the host.
+
 ## 0.10.2
 
 - On macOS, opening the desktop app replaces an idle session host started under another app so the desktop app’s Accessibility and Screen Recording permissions apply. Open sessions continue on their existing host.

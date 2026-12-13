@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- Add watched-repository reply policies (`local`, `approve`, `auto`), optional dedicated bot token support (`HARNESS_GITHUB_TOKEN`), `author_type` bot metadata, PR review/inline-comment reading, and remote read-only repository inspection (`github.tree`, `github.file`, `github.search`) to the `github` channel, along with channel-agnostic L4 reply approval (`reply_approval` in `evaluate_policy`) and out-of-the-box read-only Behavior Tree skill execution on unmuted channels.
+- Watched-repository `github.notification` events now include a bounded `body` preview and enrich matching `/notifications` updates in the same poll with `author`, `state`, `draft`, `labels`, and `body` without extra GitHub API calls.
+
 ## 0.3.0
 
 - `github` can now watch specific repositories (`repos` channel field or `--repos owner/repo,...`) directly for new and updated issues and pull requests without GitHub Watch, adds `pulls_and_issues`, `pulls` and `issues` wake policies, and includes pull request file diffs and recent issue/PR comments in `github.read`.

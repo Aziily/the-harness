@@ -1,8 +1,8 @@
 [package]
 name = "computer"
-version = "0.10.2"
+version = "0.10.3"
 summary = "Control a computer: its desktop, its applications in the background, displays of its own"
-harness = ">=0.91.2,<2"
+harness = ">=0.92.0,<2"
 
 [provides]
 host = "harness_computer.host"

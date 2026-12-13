@@ -4,6 +4,21 @@ title: 变更记录
 
 以下记录各个公开版本的变更。
 
+## 0.92.0
+
+- - 启动 `codex-acp` 时，优先通过 `CODEX_PATH` 使用本机安装的较新 `codex` CLI，新发布的 Codex 模型不必等 `codex-acp` 自带的 `@openai/codex` 依赖更新就能出现（显式设置的 `CODEX_PATH`、独立安装和更新的自带版本不受影响）。 - 命令行（`the-harness agents update <id>`）、API（`POST /api/app/acp`，`action="update"`）、桌面端连接器页面和终端都可以更新 ACP Registry 适配器，并提供 `installed_version` 和 `update_available`。 - 适配器或本机 Codex 程序变化时，缓存的 ACP 模型目录和预热的探测会话自动失效；模型目录对话框新增“刷新”按钮。
+- 为共享的 Python SSOT Ghost Bot 智能优化引擎（`GET /api/agent/optimize`）、桌面端弹窗与终端 TUI 新增三项 0 Token 建议：兼容中文标点 `SOUL.md` 提取的显示名对齐建议、拦截全部活跃对话与后台任务且支持可逆物理目录迁移的个人空间目录对齐（`~/.harness/workspaces/<Bot名字>`），以及零目录探测的项目文件夹快捷接入。
+- 新增共享的 Python SSOT Ghost Bot 智能优化引擎（`GET /api/agent/optimize`），同时供桌面端设置页「智能优化」弹窗与终端 TUI（`/settings` 与 `/agent`）消费，给出确定性配置建议并支持原地接受、忽略与撤销。
+- 直连 DeepSeek（`api.deepseek.com`）时，不再把 `reasoning_effort="max"` 悄悄降为 `"high"`；DeepSeek 的 `effort_levels()` 也提供 `"max"`。
+- 在 TaskRun 失败摘要、trace 与对话错误记录中持久化有界 Python 堆栈（复制错误时一并附上），同时保持简洁的单行错误提示，并在上下文压缩、消息裁剪与 SSE 流解析路径中安全处理 `content: None` 及空字段。
+- Python 内核被终止、关闭或从崩溃中恢复时，一并清理它的后代进程和孤儿子进程。
+- 桌面前端与 Harness 版本不兼容时，备用页面会显示版本要求、当前版本和恢复方法。
+- 为 `github` 渠道新增关注仓库回复策略（`local`、`approve`、`auto`）、可选独立机器人 Token（`HARNESS_GITHUB_TOKEN`）、`author_type` 机器人标识、PR 评审与行内评论读取，以及远端只读仓库检查能力（`github.tree`、`github.file`、`github.search`）；同时在核心安全层与 Agent 运行时补齐渠道无关的回复审批策略（`evaluate_policy` 的 `reply_approval`）及未静音渠道的只读行为树技能默认运行支持。
+- 将用户环境与 `PATH` 解析统一收敛至 `harness.core.user_env`（通过 `harness.sdk` 导出）：在会话宿主启动时通过带超时与进程组清理的交互式登录 Shell 探测注入 `PATH` 及白名单工具链/代理/证书变量（保留 `/usr/bin` 之前的原生优先级并提供静态回退），并在可执行文件查找未命中及打开内置终端时按需刷新 `PATH`，无需重启宿主即可识别新安装的 CLI。
+- 新增按身份和全局设置的默认思考强度与模型选项（`agent.reasoning_effort`、`agent.model_options`、`model.model_options`），后端、命令行、桌面端和终端统一按三层优先级取值。
+- 新增可选启用的 `openai_responses` 后端以支持 OpenAI Responses API / Open Responses（`/v1/responses`）协议，包括与 L4 网络隔离共享的统一 URL 解析器、无状态 `store: false` 请求/工具/推理项映射与前缀变更自动失效、完整的索引式 SSE 流式状态机与非流式输出一致性，以及严格的 `incomplete` 与 404/405 诊断错误处理。
+- 新增通用扩展包 UI/TUI 钩子（`host` 模块支持 `ui_plugin`、`chat_commands` 与 `tui_start`，`settings.toml` 支持动态 `options`、`page` 页面挂载与 `surfaces` 前端过滤，桌面端设置页自动渲染扩展包配置项，并补齐静态图片/音频 MIME 类型）。
+
 ## 0.91.2
 
 - 在原生工具与 XML `<python>` 两条执行路径中自动从意外 Python `KernelDied` 崩溃（如容器 OOM SIGKILL `-9`、原生崩溃或单次执行超时）中恢复，而不再直接中止整局 `TaskRun` 会话。崩溃的内核会被安全关闭，并同步清理残留的运行中程序/单元状态、重新排队已激活的技能库条目，使下一次 `python` 调用自动拉起全新内核；连续崩溃上限为 `MAX_CONSECUTIVE_KERNEL_CRASHES = 3`，同时保留手动中断、超时墙钟与 SIGTERM 回合终止处理。
