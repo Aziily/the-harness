@@ -44,6 +44,7 @@ version. Its names, by what they are for:
                    agent_add, agent_remove, agent_test, registry_refresh: what harness mcp and
                    harness agents do), onboarding (found, tryout, choose: the model's sources)
     Session host   Host, HttpServer, sessions (LIVE, ENDED, live, word, ended_status), serve_files;
+                   read_host_address, reachable_host, call_host;
                    hosts, chat_commands (installed package host extensions);
                    TaskHost, TaskServer (the server a package's API handlers are given, and its tests')
     Settings       data, Settings, check_setting (a value of section.key as kept, or ValueError),
@@ -267,6 +268,9 @@ _NAMES = {
     "FRAMES": "harness.core.media:FRAMES",
     # The session host: its client and its HTTP server.
     "Host": "harness.host:Host",
+    "read_host_address": "harness.host:read_address",
+    "reachable_host": "harness.host:_reachable",
+    "call_host": "harness.host.client:_call",
     "index_file": "harness.host:index_file",
     "HttpServer": "harness.host.http:Server",
     "TaskHost": "harness.host.tasks:TaskHost",
