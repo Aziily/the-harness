@@ -5247,34 +5247,26 @@ class Life(
                 if assembled.get("texts"):
                     out = {**out, "situated_context": assembled["texts"]}
                 return out
-        verdict, reason = self.check(chat, verb, place=place, obj=obj)
+        # Use the same declaration for policy and presentation, even if the place reconnects.
+        effect = self._place_effect(place, verb)
+        verdict, reason = self.check(chat, verb, place=place, obj=obj, effect=effect)
         if verdict == "refuse":
             return refused("forbidden", reason)
         if verdict == "approve":
             from harness.sdk import approval as approval_ssot
 
-            vocab_effect = None
-            try:
-                verbs = place.vocabulary().get("verbs") or {} if hasattr(place, "vocabulary") else {}
-                vocab_effect = (verbs.get(verb) or {}).get("effect")
-            except Exception:
-                vocab_effect = None
             place_label = (getattr(place, "row", {}) or {}).get("name") or place.id
             args_dict = args if isinstance(args, dict) else {}
-            target_hint = str(args_dict.get("text") or args_dict.get("command") or args_dict.get("path") or obj or "").strip()
+            destination = (obj or args_dict.get("to")) if effect == "send" else None
+            target_hint = destination or args_dict.get("text") or args_dict.get("command") or args_dict.get("path") or obj
             presented = approval_ssot.present(
-                {
-                    "verb": verb,
-                    "target": target_hint,
-                    "input": args_dict,
-                    **({"effect": vocab_effect} if vocab_effect else {}),
-                },
+                {"verb": verb, "effect": effect, "target": target_hint, "input": args_dict},
                 place_name=place_label,
             )
             state, why = self.approvals.ask(
                 chat,
                 presented["what"],
-                verb=presented["verb"],
+                verb=verb,  # a session grant is for this verb, not all verbs of the same effect
                 place=place.id,
                 effect=presented["effect"],
                 title=presented["title"],
@@ -5300,17 +5292,22 @@ class Life(
             outcome = {**outcome, "situated_context": assembled["texts"]}
         return outcome
 
+    @staticmethod
+    def _place_effect(place, verb) -> str:
+        try:
+            verbs = (place.vocabulary().get("verbs") or {}) if hasattr(place, "vocabulary") else {}
+            effect = (verbs.get(verb) or {}).get("effect")
+        except Exception:
+            return ""
+        return (effect or "").lower()
+
     def check(self, chat, verb, *, place=None, obj=None, effect=None, place_kind=None) -> tuple:
         """The safety layer's verdict on one action of the turn running in `chat`, honoring
         both the fixed safety rules and the chat's execution mode (plan | ask | auto | full)."""
         meta = self.chats.meta(chat)
         place = place or self.places.get(meta.get("place"))
         if effect is None:
-            try:
-                verbs = place.vocabulary().get("verbs") or {} if hasattr(place, "vocabulary") else {}
-                effect = (verbs.get(verb) or {}).get("effect")
-            except Exception:
-                effect = None
+            effect = self._place_effect(place, verb)
         desktop_seen = self.facts.get("desktop_input_seen")
         recent_desktop = (
             desktop_seen is not None

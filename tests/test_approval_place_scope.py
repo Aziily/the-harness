@@ -209,6 +209,52 @@ class PlaceScopeAuthorityPolicyTests(unittest.TestCase):
 
 
 class PlaceScopeApprovalsEndToEndTests(unittest.TestCase):
+    def test_space_approval_uses_declared_effect_destination_and_original_session_verb(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.enterContext(mock.patch.dict(os.environ, {"HARNESS_DATA": tmp, "HARNESS_HOME": tmp}))
+        life = Life(Identity("default"))
+        self.addCleanup(life.close)
+        place = mock.Mock(spec=["act", "vocabulary", "close"], id="messages", kind="space",
+                          row={"id": "messages", "kind": "space"})
+        place.vocabulary.return_value = {"verbs": {
+            "example.post": {"effect": "send"}, "example.deliver": {"effect": "send"},
+            "example.remove": {"effect": "delete"},
+        }}
+        place.act.return_value = {"end": "done"}
+        life.places[place.id] = place
+        chat = "place-messages"
+        life.chats.ensure(chat, kind="place", title="Messages", place=place.id)
+        life.levels[chat] = "owner"
+        life.chat_change(chat, "mode", mode="auto")
+        cards = []
+
+        def decide(*args, **kwargs):
+            row, = life.approvals.pending()
+            cards.append(dict(row))
+            life.approvals.answer(row["id"], len(cards) == 1, scope="session")
+
+        with mock.patch.object(life.approvals, "notify", side_effect=decide):
+            result = life.act(chat, "example.post", "group:123", {"text": "message body"})
+            self.assertEqual(result["end"], "done", result)
+            self.assertEqual(cards[0]["effect"], "send")
+            self.assertEqual(cards[0]["verb"], "example.post")
+            self.assertEqual(cards[0]["target"], "group:123")
+            self.assertIn("message body", cards[0]["detail"]["args"])
+            self.assertNotIn("message body", cards[0]["what"])
+            # The approval for this chat covers the same verb, not every send.
+            life.act(chat, "example.post", "group:123", {"text": "second"})
+            self.assertEqual(len(cards), 1)
+            declined = life.act(chat, "example.deliver", None, {"body": "x" * 500, "to": "team@example.org"})
+            self.assertEqual(declined["end"], "refused")
+            self.assertEqual(cards[-1]["target"], "team@example.org")
+            self.assertEqual(cards[-1]["effect_label"], cards[0]["effect_label"])
+            place.vocabulary.reset_mock()
+            life.act(chat, "example.remove", "item:5", {"effect": "read"})
+            self.assertEqual(cards[-1]["effect"], "delete")
+            self.assertEqual(cards[-1]["target"], "item:5")
+            place.vocabulary.assert_called_once_with()
+            self.assertEqual(place.act.call_count, 2)
+
     def test_place_scope_persists_unblocks_siblings_survives_restart_and_revokes(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             data_dir = Path(tmp) / "data"
