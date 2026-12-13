@@ -157,3 +157,20 @@ the archives are cached as immutable.
 
 Until 2026-11-08 the site was the Cloudflare Worker `harness-docs`; it still exists on
 the account without a domain.
+
+## Add a community language
+
+Add a key such as `ja: { label: "日本語", lang: "ja" }` to `locales` in
+`src/locales.ts`, which supplies the Starlight configuration. Use a lowercase
+URL prefix that is not an English section or a version name. Copy
+`src/content/docs/getting-started/quickstart.md` to
+`src/content/docs/ja/getting-started/quickstart.md` and translate the title
+and body. Keep the filename and directory structure. The Desktop App guide
+(`getting-started/desktop-app.md`) is another useful starting point.
+
+Starlight supplies English for missing community pages. Do not copy English
+placeholders. English and Simplified Chinese must still match after reference
+generation. Run `deno task reference`, `deno test tools/locales.test.ts` and
+`deno task check`. Build and preview both a translated and an untranslated
+page in light and dark themes. The standalone homepage and package catalog
+retain their own English and Chinese content.

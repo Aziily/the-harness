@@ -1,3 +1,4 @@
+import { splitLocale } from "../locales.ts";
 // The English pages for llms.txt and llms-full.txt, in the order and groups of the sidebar
 // (src/sidebar.json). A directory the sidebar fills by itself (the skills, services and
 // Python API references) lists its pages by path.
@@ -23,7 +24,7 @@ function slugs(items: Item[], all: string[]): string[] {
 }
 
 export async function entries(collection: Entry[]): Promise<Page[]> {
-  const english = collection.filter((entry) => entry.id !== "zh-cn" && !entry.id.startsWith("zh-cn/"));
+  const english = collection.filter((entry) => splitLocale(entry.id).locale === "root");
   const byId = new Map(english.map((entry) => [entry.id === "index" ? "" : entry.id, entry]));
   const pages: Page[] = [];
   for (const group of sidebar as { label: string; items: Item[] }[]) {

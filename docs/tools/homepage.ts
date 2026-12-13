@@ -1,3 +1,4 @@
+import { chinese as prefix, locales } from "../src/locales.ts";
 /** Assemble the approved homepage, in English at / and Chinese at /zh-cn/, alongside the generated Starlight docs. */
 const source = new URL('../../design/site-preview/web/', import.meta.url);
 const output = new URL('../dist/', import.meta.url);
@@ -23,10 +24,10 @@ for (const file of files) {
 // The same page serves Chinese: app.js picks its strings from the path and <html lang>.
 const english = await Deno.readTextFile(new URL('index.html', source));
 const chinese = english
-  .replace('<html lang="en">', '<html lang="zh-CN">')
+  .replace('<html lang="en">', `<html lang="${locales[prefix].lang}">`)
   .replace(/<meta name="description" content="[^"]*">/, '<meta name="description" content="The Harness：自主控制，让智能付诸行动。">')
   .replace(/<title>[^<]*<\/title>/, '<title>The Harness — LMMS Lab</title>');
 if (chinese === english || !chinese.includes('lang="zh-CN"')) throw new Error('index.html changed shape; update the Chinese homepage rewrite');
-await Deno.mkdir(new URL('zh-cn/', output), { recursive: true });
-await Deno.writeTextFile(new URL('zh-cn/index.html', output), chinese);
-console.log(`Homepage: copied ${files.length} assets to dist/, Chinese page at dist/zh-cn/`);
+await Deno.mkdir(new URL(prefix + '/', output), { recursive: true });
+await Deno.writeTextFile(new URL(prefix + '/index.html', output), chinese);
+console.log(`Homepage: copied ${files.length} assets to dist/, Chinese page at dist/${prefix}/`);

@@ -10,7 +10,7 @@ const words = chinese
 async function mount() {
   const response = await fetch("/docs/versions.json").catch(() => null);
   if (!response?.ok) return;
-  const { versions } = await response.json();
+  const { versions, prefixes = [] } = await response.json();
   // Vercel serves a version's start page without its trailing slash (/docs/0.81.0 looks
   // like a file name), so the path is compared with one.
   const here = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
@@ -33,9 +33,19 @@ async function mount() {
   // The same page in the chosen version, or that version's start page (in this language)
   // when the page is not there.
   select.addEventListener("change", async () => {
-    const target = select.value + rest;
+    const version = versions.find((entry) => entry.path === select.value);
+    if (!version) return;
+    const target = version.path + rest;
     const found = await fetch(target, { method: "HEAD" }).then((reply) => reply.ok, () => false);
-    location.href = found ? target : select.value + (rest.startsWith("zh-cn/") ? "zh-cn/" : "");
+    if (found) {
+      location.href = target;
+      return;
+    }
+    const prefix = rest.split("/")[0];
+    const home = version.path + prefix + "/";
+    const localized = prefixes.includes(prefix) &&
+      await fetch(home, { method: "HEAD" }).then((reply) => reply.ok, () => false);
+    location.href = localized ? home : version.path;
   });
   label.append(name, select);
 

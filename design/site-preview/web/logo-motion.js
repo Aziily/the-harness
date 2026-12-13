@@ -62,6 +62,7 @@
 	function run() {
 		document.querySelectorAll('.ar-masthead .ar-logo').forEach(attach);
 	}
-	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
+	if (window.ghostReady) window.ghostReady.then(run);
+	else if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
 	else run();
 })();

@@ -4,6 +4,7 @@
 // rendered here, at build time, so every page arrives with its header: each docs link is a
 // full page load, and a banner inserted by script would flash an empty bar on every one.
 // Search is the one control the banner does not have; it goes first in the right-hand group.
+import { chinese, locales, splitLocale } from "../locales.ts";
 import config from "virtual:starlight/user-config";
 import Search from "virtual:starlight/components/Search";
 import * as bannerModule from "../../../design/site-preview/web/archive-banner.js";
@@ -17,15 +18,16 @@ const banner =
   (bannerModule as { default?: Banner }).default ?? (globalThis as { ArchiveBanner?: Banner }).ArchiveBanner;
 if (!banner) throw new Error("archive-banner.js did not export ArchiveBanner");
 
-const { lang } = Astro.locals.starlightRoute;
-const zh = lang.startsWith("zh");
-
-// The language link goes to this page's translation: /docs/x/ <-> /docs/zh-cn/x/. The 404 page
-// has none, so its link goes to the other language's home.
+// A fallback page can have English content under a community locale URL.
 const base = import.meta.env.BASE_URL.replace(/\/$/, "");
-const page = (Astro.url.pathname.slice(base.length) || "/").replace(/^\/zh-cn(?=\/|$)/, "") || "/";
-const target = page === "/404/" ? "/" : page;
-const langHref = zh ? base + target : `${base}/zh-cn${target}`;
+const { locale, page } = splitLocale(Astro.url.pathname.slice(base.length).replace(/^\//, ""));
+const zh = locale === chinese;
+const target = page === "404/" ? "" : page;
+const langHref = zh ? base + "/" + target : base + "/" + chinese + "/" + target;
+const languages = Object.entries(locales).map(([key, { label, lang }]) => ({
+  label, lang, selected: key === locale,
+  href: base + "/" + (key === "root" ? "" : key + "/") + target,
+}));
 
 const html = banner.html({
   origin: "https://www.lmms-lab.com",
@@ -43,7 +45,7 @@ const tail = html.slice(cut + marker.length);
 const showSearch = config.pagefind || config.components.Search !== "@astrojs/starlight/components/Search.astro";
 ---
 
-<div class="ar-masthead">
+<div class="ar-masthead" data-languages={languages.length > 2 ? JSON.stringify(languages) : undefined}>
   <Fragment set:html={head} />
   {showSearch && <Search />}
   <Fragment set:html={tail} />
@@ -60,6 +62,21 @@ const showSearch = config.pagefind || config.components.Search !== "@astrojs/sta
   const accountBanner =
     (accountModule as { default?: Account }).default ?? (globalThis as { ArchiveBanner?: Account }).ArchiveBanner;
   for (const masthead of document.querySelectorAll(".header .ar-masthead")) {
+    const languages = masthead.getAttribute("data-languages");
+    if (languages) {
+      for (const link of masthead.querySelectorAll("[data-ar-lang]")) {
+        const select = document.createElement("select");
+        select.className = link.className;
+        select.setAttribute("aria-label", "Language");
+        for (const item of JSON.parse(languages)) {
+          const option = new Option(item.label, item.href, false, item.selected);
+          option.lang = item.lang;
+          select.add(option);
+        }
+        select.onchange = () => location.assign(select.value + location.search + location.hash);
+        link.replaceWith(select);
+      }
+    }
     accountBanner?.account(masthead, {
       origin: "https://www.lmms-lab.com",
       locale: document.documentElement.lang.startsWith("zh") ? "zh" : "en",

@@ -8,13 +8,13 @@
 // `deno task build`. With --require (the deploy tasks pass it) a missing registry is an
 // error, not an empty listing. The registry format is documented in
 // src/harness/packages/registry.py.
+import { chinese as ZH, locales } from "../src/locales.ts";
 import { createHash } from "node:crypto";
 import { markdownToHast } from "satteri";
 
 const DIST = "dist";
 const OUT_REGISTRY = `${DIST}/registry`;
 const OUT_PAGES = `${DIST}/packages`;
-const ZH = "zh-cn";
 
 const NAME = /^[a-z0-9][a-z0-9_-]*$/;
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
@@ -320,7 +320,7 @@ function markdown(source: string): string {
 
 const STRINGS = {
   en: {
-    lang: "en",
+    lang: locales.root.lang,
     colon: ": ",
     other: ZH,
     otherLabel: "简体中文",
@@ -362,11 +362,11 @@ const STRINGS = {
     },
   },
   zh: {
-    lang: "zh-CN",
+    lang: locales[ZH].lang,
     colon: "：",
     other: "",
     otherLabel: "English",
-    docs: "/docs/zh-cn/",
+    docs: `/docs/${ZH}/`,
     docsLabel: "文档",
     packages: "包",
     intro: "The Harness 的可安装包。每个包为已有的安装添加 skill、服务、benchmark 或本体。",
@@ -417,7 +417,7 @@ function page(t: Strings, title: string, sub: string, body: string, alternate = 
   const there = otherBase(t) + sub;
   const alternates = alternate
     ? `<link rel="alternate" hreflang="en" href="/packages/${sub}">\n` +
-      `<link rel="alternate" hreflang="zh-CN" href="/packages/${ZH}/${sub}">\n`
+      `<link rel="alternate" hreflang="${locales[ZH].lang}" href="/packages/${ZH}/${sub}">\n`
     : "";
   return `<!doctype html>
 <html lang="${t.lang}">
@@ -438,7 +438,7 @@ ${alternates}</head>
 <nav>
 <a href="${t.docs}">${t.docsLabel}</a>
 <a href="${base(t)}"${sub ? "" : ' aria-current="page"'}>${t.packages}</a>
-<a href="${alternate ? there : otherBase(t)}" hreflang="${t === STRINGS.en ? "zh-CN" : "en"}">${t.otherLabel}</a>
+<a href="${alternate ? there : otherBase(t)}" hreflang="${t === STRINGS.en ? locales[ZH].lang : locales.root.lang}">${t.otherLabel}</a>
 </nav>
 </header>
 <main>

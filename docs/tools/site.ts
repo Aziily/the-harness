@@ -1,3 +1,4 @@
+import { prefixes } from "../src/locales.ts";
 /**
  * Build the whole site into dist/: the homepage, the documentation of every release and of
  * main, and the version menu that moves between them.
@@ -124,7 +125,7 @@ function rebase(html: string, base: string): string {
 /** The version menu's files and data, and its tags in every page's head. */
 async function versionMenu(entries: { id: string; path: string; latest?: boolean }[]) {
   const target = new URL("docs/", site);
-  await Deno.writeTextFile(new URL("versions.json", target), JSON.stringify({ versions: entries }, null, 2) + "\n");
+  await Deno.writeTextFile(new URL("versions.json", target), JSON.stringify({ versions: entries, prefixes }, null, 2) + "\n");
   for (const name of ["versions.js", "versions.css"]) {
     await Deno.copyFile(new URL(`site/${name}`, docs), new URL(name, target));
   }

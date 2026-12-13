@@ -8,11 +8,11 @@
     "satteri": "npm:satteri@0.10.5"
   },
   "tasks": {
-    "reference": "python ../scripts/gen_docs_reference.py --write",
+    "reference": "python ../scripts/gen_docs_reference.py --write && deno run --allow-read tools/coverage.ts",
     "dev": "deno task reference && astro dev",
     "build": "rm -rf dist/registry dist/packages && deno task reference && astro build && cp vercel.json dist/ && cp dist/docs/404.html dist/404.html && deno run --allow-read --allow-write=dist tools/homepage.ts",
     "site": "deno run --allow-read --allow-write --allow-run --allow-env tools/site.ts",
-    "check": "deno check astro.config.mts src/content.config.ts src/integrations/inline-csp-hashes.ts src/integrations/snippets.ts src/scripts/figures.ts src/components/search/controller.ts src/scripts/llms.ts tools/bundle.ts tools/registry.ts tools/homepage.ts tools/site.ts",
+    "check": "deno check tools/coverage.ts tools/locales.test.ts astro.config.mts src/content.config.ts src/integrations/inline-csp-hashes.ts src/integrations/snippets.ts src/scripts/figures.ts src/components/search/controller.ts src/scripts/llms.ts tools/bundle.ts tools/registry.ts tools/homepage.ts tools/site.ts",
     "check:bundle": "deno run --allow-read tools/bundle.ts dist/docs",
     "test:bundle": "deno test --allow-read --allow-write tools/bundle.test.ts",
     "registry": "deno run --allow-read --allow-write=dist --allow-env --allow-ffi tools/registry.ts",

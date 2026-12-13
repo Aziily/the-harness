@@ -1,3 +1,4 @@
+import { locales } from "./src/locales.ts";
 import { readFileSync } from "node:fs";
 import process from "node:process";
 import starlight from "@astrojs/starlight";
@@ -84,13 +85,8 @@ export default defineConfig({
         { icon: "github", label: "GitHub", href: "https://github.com/EvolvingLMMs-Lab/the-harness" },
         { icon: "x.com", label: "X", href: "https://x.com/lmmslab" },
       ],
-      // English at the root, Chinese under /zh-cn/; tests require full translation
-      // coverage so Starlight's English fallback cannot hide a missing Chinese page.
       defaultLocale: "root",
-      locales: {
-        root: { label: "English", lang: "en" },
-        "zh-cn": { label: "简体中文", lang: "zh-CN" },
-      },
+      locales,
       // The archive standard (fonts, tokens, CRT layer) is needed before the first paint.
       head: [{ tag: "link", attrs: { rel: "stylesheet", href: "/archive.css" } }],
       customCss: [

@@ -20,3 +20,5 @@ sidebar:
 | [mcp](/docs/zh-cn/reference/skills/mcp/) | base | `mcp_tools`, `mcp_call` | mcp |
 | [environments](/docs/zh-cn/reference/skills/environments/) | base | `use_environment`, `release_environment`, `request_agents` | – |
 | [conversation](/docs/zh-cn/reference/skills/conversation/) | base | `finish`, `get_state`, `get_observation`, `show` | – |
+| [web](/docs/zh-cn/reference/skills/web/) | base | `fetch` | – |
+| [web_search](/docs/zh-cn/reference/skills/web_search/) | base | `search` | search |
