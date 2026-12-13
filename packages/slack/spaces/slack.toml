@@ -1,0 +1,22 @@
+line = "A Slack bot in selected conversations over Socket Mode"
+entry = "harness_slack.space:main"
+
+[channel]
+name = { en = "Slack", zh = "Slack" }
+about = { en = "Slack Socket Mode", zh = "Slack Socket Mode" }
+serve = ["--allow", "{allow}", "--config", "{config}"]
+
+[[channel.fields]]
+id = "allow"
+kind = "text"
+required = true
+label = { en = "Channel and DM user IDs (comma-separated)", zh = "频道和私信用户 ID（逗号分隔）" }
+
+[channel.login]
+online = "slack.online"
+text = { en = "SLACK_APP_TOKEN and SLACK_BOT_TOKEN", zh = "SLACK_APP_TOKEN 和 SLACK_BOT_TOKEN" }
+
+[channel.messages]
+event = "slack.message"
+send = "slack.send"
+reply = "slack.reply"
