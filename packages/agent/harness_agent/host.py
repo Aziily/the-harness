@@ -409,19 +409,19 @@ def usage(server, body):
                           fix, code="budget_not_raised") from None
     start, end = _one(body.get("from")), _one(body.get("to"))
     span = account.span(_one(body.get("range")) or "today", start=start, end=end)
-    chats = Chats(identity)
-    known = set(chats.ids())
-    by_chat, by_task = [], []
-    for source in span.pop("by_source"):
-        if source["kind"] == "chat":
-            by_chat.append({"chat": source["id"], "there": source["id"] in known,
-                            "title": chats.meta(source["id"]).get("title") if source["id"] in known else source["id"],
-                            **{key: source[key] for key in ("cost_usd", "plan_usd", "calls", "seconds", "last")}})
-        else:
-            if not source.get("title") and source["id"] in known:
-                source["title"] = chats.meta(source["id"]).get("title")  # learning from that chat
-            by_task.append({key: source[key] for key in ("kind", "id", "title", "whose", "cost_usd", "plan_usd", "calls",
-                                                         "seconds", "last")})
+    with Chats(identity) as chats:
+        known = set(chats.ids())
+        by_chat, by_task = [], []
+        for source in span.pop("by_source"):
+            if source["kind"] == "chat":
+                by_chat.append({"chat": source["id"], "there": source["id"] in known,
+                                "title": chats.meta(source["id"]).get("title") if source["id"] in known else source["id"],
+                                **{key: source[key] for key in ("cost_usd", "plan_usd", "calls", "seconds", "last")}})
+            else:
+                if not source.get("title") and source["id"] in known:
+                    source["title"] = chats.meta(source["id"]).get("title")  # learning from that chat
+                by_task.append({key: source[key] for key in ("kind", "id", "title", "whose", "cost_usd", "plan_usd", "calls",
+                                                             "seconds", "last")})
     today = {**account.day(), "budget_available": budget_ok}
     return {"identity": identity.id, "budget_available": budget_ok, **span, "by_chat": by_chat, "by_task": by_task,
             "today": today, **({"week": account.week()} if _one(body.get("week")) else {})}

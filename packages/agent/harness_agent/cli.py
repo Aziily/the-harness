@@ -897,8 +897,8 @@ def usage(arguments=None):
     if span["range"] != "today":
         from harness_agent.places.chats import Chats
 
-        chats = Chats(identity)
-        titles = {chat: chats.meta(chat).get("title") for chat in chats.ids()}
+        with Chats(identity) as chats:
+            titles = {chat: chats.meta(chat).get("title") for chat in chats.ids()}
         print("\n".join(spending.span_lines(span, titles)))
     return 0
 

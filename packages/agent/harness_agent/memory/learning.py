@@ -1514,9 +1514,15 @@ class Learning:
         except _BackgroundStopped:
             return
         except SpendingLimit as error:
-            self.life.chats.record(MAIN, "deferred", reason=f"learning waits: {error}")
+            try:
+                self.life.chats.record(MAIN, "deferred", reason=f"learning waits: {error}")
+            except Exception:
+                pass
         except Exception as error:
-            self.life.chats.record(MAIN, "error", quiet=True, error=f"learning: {type(error).__name__}: {error}")
+            try:
+                self.life.chats.record(MAIN, "error", quiet=True, error=f"learning: {type(error).__name__}: {error}")
+            except Exception:
+                pass
 
     def _model(self):
         from harness_agent.cli import model as chat_model

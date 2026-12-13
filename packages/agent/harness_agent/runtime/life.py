@@ -50,6 +50,7 @@ import inspect
 import json
 from pathlib import Path
 import queue
+import sqlite3
 import threading
 import time
 import traceback
@@ -64,7 +65,7 @@ from harness_agent.memory.learning import (
     _WRITE_MODULES,
     check_read_only_python_source,
 )
-from harness_agent.memory.state import Identity, IdentityError, agents_root, first, identities, read, release, save
+from harness_agent.memory.state import Identity, IdentityError, agents_root, first, identities, identifier, read, release, save
 from harness_agent.memory.task_board import TaskBoard
 from harness_agent.places import channels as channels_module
 from harness_agent.places import places as places_module
@@ -436,7 +437,10 @@ class Life(
     def start(self) -> None:
         self.identity.live()
         self.alive = True
-        self.chats.record(MAIN, "life", state="started", paused=self.paused)
+        try:
+            self.chats.record(MAIN, "life", state="started", paused=self.paused)
+        except sqlite3.OperationalError as error:
+            print(json.dumps({"agent": self.identity.id, "warn": f"life start record failed: {error}"}), flush=True)
         for row in places_module.load(self.identity):
             self._open_place(row)
         self._loop_thread = threading.Thread(target=self._loop, name=f"life-{self.identity.id}", daemon=True)
@@ -984,29 +988,52 @@ class Life(
                 row["calendar_occurrences"] = job.data["calendar_occurrences"]
             shutdown_interrupted.append(row)
         self._shutdown_interrupted = shutdown_interrupted
-        for chat in list(self.busy):
-            if chat == MAINTENANCE:
-                continue
-            state = read(self.chats.folder(chat) / "state.json", {})
-            it = state.get("interrupted_task") if isinstance(state, dict) else None
-            extra = {"resumable_run": it["run"], **({"goal": it["goal"]} if it.get("goal") else {})} if isinstance(it, dict) and it.get("run") else {}
-            self.chats.record(chat, "interrupted", reason="the host quit", reason_code="host_quit", **extra)
-        for place in self.places.values():
-            place.close()
-        if self.commons_space is not None:
+        try:
+            for chat in list(self.busy):
+                if chat == MAINTENANCE:
+                    continue
+                state = read(self.chats.folder(chat) / "state.json", {})
+                it = state.get("interrupted_task") if isinstance(state, dict) else None
+                extra = {"resumable_run": it["run"], **({"goal": it["goal"]} if it.get("goal") else {})} if isinstance(it, dict) and it.get("run") else {}
+                try:
+                    self.chats.record(chat, "interrupted", reason="the host quit", reason_code="host_quit", **extra)
+                except Exception:
+                    pass
+            for place in self.places.values():
+                try:
+                    place.close()
+                except Exception:
+                    pass
+            if self.commons_space is not None:
+                try:
+                    self.commons_space.unregister_feed_listener(self.identity.id)
+                except Exception:
+                    pass
             try:
-                self.commons_space.unregister_feed_listener(self.identity.id)
+                self.chats.record(MAIN, "life", state="stopped")
             except Exception:
                 pass
-        self.chats.record(MAIN, "life", state="stopped")
-        self.alive = False
-        self._cooldown_recheck_at.clear()
-        self._bt_cooldown_at.clear()
-        self._route_waiting_locks.clear()
-        self.chats.notify()
-        self._persist()
-        self.chats.close()
-        release(self.identity)
+        finally:
+            self.alive = False
+            self._cooldown_recheck_at.clear()
+            self._bt_cooldown_at.clear()
+            self._route_waiting_locks.clear()
+            try:
+                self.chats.notify()
+            except Exception:
+                pass
+            try:
+                self._persist()
+            except Exception:
+                pass
+            try:
+                self.chats.close()
+            except Exception:
+                pass
+            try:
+                release(self.identity)
+            except Exception:
+                pass
 
     def pause(self) -> None:
         if not self.paused:
@@ -5516,14 +5543,14 @@ class Service:
                 authority=authority, mode=mode,
             )
 
-        chats_view = Chats(identity)
-
         def chat_model_ready(chat_id: str = MAIN) -> bool:
             try:
-                chat_model = chats_view.meta(chat_id).get("model")
+                folder_name = MAIN if chat_id == MAIN else (str(chat_id) if chat_id == MAINTENANCE else identifier(chat_id))
+                meta = read(identity.directory / "sessions" / folder_name / "meta.json", {})
+                chat_model_entry = meta.get("model") if isinstance(meta, dict) else None
             except Exception:
                 return False
-            return bool(model_ready(chat_model or identity.model_entry()))
+            return bool(model_ready(chat_model_entry or identity.model_entry()))
 
         has_model = False
         try:
@@ -5592,6 +5619,11 @@ class Service:
                     if life.alive:
                         try:
                             life.close()
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            life.chats.close()
                         except Exception:
                             pass
                     raise

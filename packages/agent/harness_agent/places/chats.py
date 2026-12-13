@@ -26,6 +26,7 @@ dumps from model_request rows) without mutating the original files."""
 import atexit
 import json
 import mimetypes
+import random
 import re
 import shutil
 import sqlite3
@@ -59,6 +60,19 @@ _TURN_EVENTS = frozenset({"user", "reply", "done", "turn_started"})
 # The records a search of the chats reads: what was said.
 SAID = ("user", "reply")
 DB_FILENAME = "chats.db"
+
+_SQLITE_TIMEOUT_SEC = 30.0
+_SQLITE_BUSY_TIMEOUT_MS = 30000
+_LOCK_RETRY_ATTEMPTS = 6
+_LOCK_RETRY_BASE_SEC = 0.05
+_LOCK_RETRY_MAX_SEC = 1.0
+
+
+def _is_locked_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 _OPEN_LOCK = threading.Lock()
 _OPEN_CHATS: "weakref.WeakSet[Chats]" = weakref.WeakSet()
@@ -563,42 +577,119 @@ class Chats:
         self._legacy_preview: dict[str, tuple[tuple[int, int], str]] = {}
         self._kind_cache: dict[str, str] = {}
         self._conn: sqlite3.Connection | None = None
+        self._sqlite_timeout_sec: float = _SQLITE_TIMEOUT_SEC
+        self._sqlite_busy_timeout_ms: int = _SQLITE_BUSY_TIMEOUT_MS
+        self._lock_retry_attempts: int = _LOCK_RETRY_ATTEMPTS
+        self._lock_retry_base_sec: float = _LOCK_RETRY_BASE_SEC
+        self._lock_retry_max_sec: float = _LOCK_RETRY_MAX_SEC
         with _OPEN_LOCK:
             _OPEN_CHATS.add(self)
         self.ensure(MAIN, kind="main", title="Main conversation")
+
+    def _retry_sleep(self, attempt: int) -> None:
+        base = max(0.0, float(self._lock_retry_base_sec))
+        cap = max(base, float(self._lock_retry_max_sec))
+        delay = min(cap, base * (2 ** attempt)) * random.uniform(0.75, 1.25)
+        if delay > 0:
+            time.sleep(delay)
 
     def _db(self) -> sqlite3.Connection:
         with self._lock:
             if self._conn is None:
                 self.root.mkdir(parents=True, exist_ok=True)
-                conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-                conn.execute("PRAGMA busy_timeout=5000")
-                conn.execute(
-                    """CREATE TABLE IF NOT EXISTS records (
-                        chat    TEXT NOT NULL,
-                        seq     INTEGER NOT NULL,
-                        event   TEXT NOT NULL,
-                        time    REAL,
-                        payload TEXT NOT NULL,
-                        PRIMARY KEY (chat, seq)
-                    )"""
-                )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_records_chat_event_seq "
-                    "ON records (chat, event, seq)"
-                )
-                conn.execute(
-                    """CREATE TABLE IF NOT EXISTS migrated_legacy (
-                        chat     TEXT PRIMARY KEY,
-                        size     INTEGER NOT NULL,
-                        mtime_ns INTEGER NOT NULL
-                    )"""
-                )
-                conn.commit()
-                self._conn = conn
+                attempts = max(1, int(self._lock_retry_attempts))
+                for attempt in range(attempts):
+                    conn = sqlite3.connect(
+                        str(self.db_path),
+                        timeout=float(self._sqlite_timeout_sec),
+                        check_same_thread=False,
+                    )
+                    try:
+                        conn.execute(f"PRAGMA busy_timeout={max(0, int(self._sqlite_busy_timeout_ms))}")
+                        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+                        current_mode = str(mode_row[0]).lower() if (mode_row and mode_row[0] is not None) else ""
+                        if current_mode != "wal":
+                            conn.execute("PRAGMA journal_mode=WAL")
+                        conn.execute("PRAGMA synchronous=NORMAL")
+                        existing = {
+                            (str(row[0]), str(row[1]))
+                            for row in conn.execute(
+                                "SELECT type, name FROM sqlite_master WHERE name IN "
+                                "('records', 'idx_records_chat_event_seq', 'migrated_legacy')"
+                            ).fetchall()
+                        }
+                        if (
+                            ("table", "records") not in existing
+                            or ("index", "idx_records_chat_event_seq") not in existing
+                            or ("table", "migrated_legacy") not in existing
+                        ):
+                            conn.execute(
+                                """CREATE TABLE IF NOT EXISTS records (
+                                    chat    TEXT NOT NULL,
+                                    seq     INTEGER NOT NULL,
+                                    event   TEXT NOT NULL,
+                                    time    REAL,
+                                    payload TEXT NOT NULL,
+                                    PRIMARY KEY (chat, seq)
+                                )"""
+                            )
+                            conn.execute(
+                                "CREATE INDEX IF NOT EXISTS idx_records_chat_event_seq "
+                                "ON records (chat, event, seq)"
+                            )
+                            conn.execute(
+                                """CREATE TABLE IF NOT EXISTS migrated_legacy (
+                                    chat     TEXT PRIMARY KEY,
+                                    size     INTEGER NOT NULL,
+                                    mtime_ns INTEGER NOT NULL
+                                )"""
+                            )
+                            conn.commit()
+                        self._conn = conn
+                        break
+                    except BaseException as exc:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        if _is_locked_error(exc) and attempt + 1 < attempts:
+                            self._retry_sleep(attempt)
+                            continue
+                        raise
             return self._conn
+
+    def _run_write(self, fn):
+        """Run a SQLite write callback inside BEGIN IMMEDIATE with rollback and lock retries.
+        Caller must hold `self._lock`."""
+        attempts = max(1, int(self._lock_retry_attempts))
+        for attempt in range(attempts):
+            conn = self._db()
+            if conn.in_transaction:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = fn(conn)
+                conn.commit()
+                return result
+            except BaseException as exc:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
+                if _is_locked_error(exc) and attempt + 1 < attempts:
+                    self._retry_sleep(attempt)
+                    continue
+                raise
+
+    def __enter__(self) -> "Chats":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def close(self) -> None:
         """Close the SQLite WAL connection cleanly (required before deleting identity on Windows)."""
@@ -652,7 +743,7 @@ class Chats:
             if row is not None and (int(row[0]), int(row[1])) == sig:
                 self._migrated_cache[chat] = sig
                 return
-            batch: list[tuple[str, int, str, float | None, str]] = []
+            parsed_rows: list[tuple[str, int, str, float | None, str]] = []
             try:
                 with events_path.open("rb") as fh:
                     for number, raw in enumerate(fh, 1):
@@ -674,26 +765,29 @@ class Chats:
                         ev = str(rec.get("event") or "")
                         ts = rec.get("time")
                         ts_val = float(ts) if isinstance(ts, (int, float)) else None
-                        batch.append((chat, seq_num, ev, ts_val, json.dumps(rec, ensure_ascii=False)))
-                        if len(batch) >= 500:
-                            conn.executemany(
-                                "INSERT OR IGNORE INTO records (chat, seq, event, time, payload) VALUES (?, ?, ?, ?, ?)",
-                                batch,
-                            )
-                            batch.clear()
-                if batch:
-                    conn.executemany(
+                        parsed_rows.append((chat, seq_num, ev, ts_val, json.dumps(rec, ensure_ascii=False)))
+            except OSError:
+                return
+
+            def _write_migrated(wconn: sqlite3.Connection) -> None:
+                existing_row = wconn.execute(
+                    "SELECT size, mtime_ns FROM migrated_legacy WHERE chat = ?",
+                    (chat,),
+                ).fetchone()
+                if existing_row is not None and (int(existing_row[0]), int(existing_row[1])) == sig:
+                    return
+                for start in range(0, len(parsed_rows), 500):
+                    wconn.executemany(
                         "INSERT OR IGNORE INTO records (chat, seq, event, time, payload) VALUES (?, ?, ?, ?, ?)",
-                        batch,
+                        parsed_rows[start:start + 500],
                     )
-                conn.execute(
+                wconn.execute(
                     "INSERT INTO migrated_legacy (chat, size, mtime_ns) VALUES (?, ?, ?) "
                     "ON CONFLICT(chat) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns",
                     (chat, sig[0], sig[1]),
                 )
-                conn.commit()
-            except OSError:
-                return
+
+            self._run_write(_write_migrated)
             self._migrated_cache[chat] = sig
             self._seq.pop(chat, None)
             self._legacy_updated.pop(chat, None)
@@ -708,7 +802,6 @@ class Chats:
         if not records:
             return 0
         with self._lock:
-            conn = self._db()
             rows = []
             max_seq = 0
             for idx, raw in enumerate(records, 1):
@@ -724,11 +817,12 @@ class Chats:
                 ts_val = float(ts) if isinstance(ts, (int, float)) else None
                 rows.append((chat, seq_num, ev, ts_val, json.dumps(rec, ensure_ascii=False)))
             if rows:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO records (chat, seq, event, time, payload) VALUES (?, ?, ?, ?, ?)",
-                    rows,
+                self._run_write(
+                    lambda wconn: wconn.executemany(
+                        "INSERT OR IGNORE INTO records (chat, seq, event, time, payload) VALUES (?, ?, ?, ?, ?)",
+                        rows,
+                    )
                 )
-                conn.commit()
                 self._seq[chat] = max(self._seq.get(chat, 0), max_seq)
             return len(rows)
 
@@ -1600,10 +1694,11 @@ class Chats:
                 if other_meta.get("parent_chat") == target:
                     other_meta["parent_chat"] = None
                     save(self.folder(other) / "meta.json", other_meta)
-            conn = self._db()
-            conn.execute("DELETE FROM records WHERE chat = ?", (target,))
-            conn.execute("DELETE FROM migrated_legacy WHERE chat = ?", (target,))
-            conn.commit()
+            def _delete_rows(conn: sqlite3.Connection) -> None:
+                conn.execute("DELETE FROM records WHERE chat = ?", (target,))
+                conn.execute("DELETE FROM migrated_legacy WHERE chat = ?", (target,))
+
+            self._run_write(_delete_rows)
             shutil.rmtree(self.folder(target))
             self._seq.pop(target, None)
             self._migrated_cache.pop(target, None)
@@ -1740,16 +1835,37 @@ class Chats:
         with self._lock:
             self._ensure_migrated(chat)
             now = time.time()
-            seq = self._next(chat)
-            row = _compact_record_for_store({"seq": seq, "event": event, "time": now, **data})
             folder = self.folder(chat)
             folder.mkdir(parents=True, exist_ok=True)
-            conn = self._db()
-            conn.execute(
-                "INSERT INTO records (chat, seq, event, time, payload) VALUES (?, ?, ?, ?, ?)",
-                (chat, seq, str(event), now, json.dumps(row, ensure_ascii=False)),
-            )
-            conn.commit()
+            meta_seq = int(self.meta(chat).get("seq") or 0) if chat not in self._seq else 0
+
+            def _insert_record(conn: sqlite3.Connection) -> tuple[int, dict]:
+                max_row = conn.execute(
+                    "SELECT MAX(seq) FROM records WHERE chat = ?",
+                    (chat,),
+                ).fetchone()
+                db_max = int(max_row[0]) if (max_row is not None and max_row[0] is not None) else 0
+                seq = max(db_max, self._seq.get(chat, 0), meta_seq) + 1
+                while True:
+                    candidate = _compact_record_for_store({"seq": seq, "event": event, "time": now, **data})
+                    try:
+                        conn.execute(
+                            "INSERT INTO records (chat, seq, event, time, payload) VALUES (?, ?, ?, ?, ?)",
+                            (chat, seq, str(event), now, json.dumps(candidate, ensure_ascii=False)),
+                        )
+                        return seq, candidate
+                    except sqlite3.IntegrityError:
+                        refreshed = conn.execute(
+                            "SELECT MAX(seq) FROM records WHERE chat = ?",
+                            (chat,),
+                        ).fetchone()
+                        refreshed_max = (
+                            int(refreshed[0]) if (refreshed is not None and refreshed[0] is not None) else seq
+                        )
+                        seq = max(refreshed_max, seq) + 1
+
+            seq, row = self._run_write(_insert_record)
+            self._seq[chat] = seq
             is_internal = chat in INTERNAL_CHATS or self._kind_cache.get(chat) in INTERNAL_KINDS
             inc_unread = False if is_internal else _counts_as_unread(event, data, quiet=quiet)
             bump_updated = _counts_as_activity(event, data, quiet=quiet)
@@ -2083,16 +2199,20 @@ class Chats:
         numbers are not given again, and the chat remembers up to when it was pruned."""
         with self._lock:
             self._ensure_migrated(chat)
-            conn = self._db()
             last = self._last(chat)
-            cur = conn.execute(
-                "DELETE FROM records WHERE chat = ? AND COALESCE(time, 0) < ?",
-                (chat, float(before)),
-            )
-            dropped = int(cur.rowcount or 0)
+
+            def _prune_rows(conn: sqlite3.Connection) -> int:
+                cur = conn.execute(
+                    "DELETE FROM records WHERE chat = ? AND COALESCE(time, 0) < ?",
+                    (chat, float(before)),
+                )
+                count = int(cur.rowcount or 0)
+                if count:
+                    conn.execute("DELETE FROM migrated_legacy WHERE chat = ?", (chat,))
+                return count
+
+            dropped = self._run_write(_prune_rows)
             if dropped:
-                conn.execute("DELETE FROM migrated_legacy WHERE chat = ?", (chat,))
-                conn.commit()
                 self._migrated_cache.pop(chat, None)
                 try:
                     (self.folder(chat) / "events.jsonl").unlink(missing_ok=True)
@@ -2213,9 +2333,11 @@ class Chats:
                 "SELECT 1 FROM records WHERE chat = ? AND event = 'compacted' AND seq >= ? LIMIT 1",
                 (target_chat, target_seq),
             ).fetchone() is not None
-            conn.execute("DELETE FROM records WHERE chat = ? AND seq >= ?", (target_chat, target_seq))
-            conn.execute("DELETE FROM migrated_legacy WHERE chat = ?", (target_chat,))
-            conn.commit()
+            def _rewind_rows(wconn: sqlite3.Connection) -> None:
+                wconn.execute("DELETE FROM records WHERE chat = ? AND seq >= ?", (target_chat, target_seq))
+                wconn.execute("DELETE FROM migrated_legacy WHERE chat = ?", (target_chat,))
+
+            self._run_write(_rewind_rows)
             self._migrated_cache.pop(target_chat, None)
             try:
                 (folder / "events.jsonl").unlink(missing_ok=True)
