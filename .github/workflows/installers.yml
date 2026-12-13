@@ -159,3 +159,18 @@ jobs:
           find dist -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' \
             -o -name '*.deb' -o -name '*.app.tar.gz' -o -name '*.sig' -o -name 'latest.json' \) -print0 \
             | xargs -0 gh release upload "$TAG" --clobber
+      - name: Trigger Homebrew tap sync
+        if: github.repository_owner == 'EvolvingLMMs-Lab' || vars.HOMEBREW_TAP_REPO != ''
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.RELEASE_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'EvolvingLMMs-Lab/homebrew-tap' }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping immediate dispatch of ${TAP_REPO} (sync-harness.yml will fall back to schedule)."
+            exit 0
+          fi
+          if GH_TOKEN="$TAP_TOKEN" gh workflow run sync-harness.yml -R "$TAP_REPO" --ref main -f dry_run=false; then
+            echo "Dispatched sync-harness.yml on ${TAP_REPO}."
+          else
+            echo "::warning::Failed to dispatch sync-harness.yml on ${TAP_REPO}; ensure HOMEBREW_TAP_TOKEN has Actions write permission on ${TAP_REPO}."
+          fi

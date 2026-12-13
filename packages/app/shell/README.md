@@ -83,5 +83,11 @@ For GitHub Actions (`installers.yml` and `dev-builds.yml`), set repository secre
 `APPLE_API_PRIVATE_KEY` (raw `.p8` PEM or base64). Without these secrets macOS installers build
 unsigned.
 
+To dispatch `EvolvingLMMs-Lab/homebrew-tap` immediately after installers are uploaded (instead of
+waiting for its scheduled cron), set the repository secret `HOMEBREW_TAP_TOKEN` to a fine-grained
+PAT scoped to `EvolvingLMMs-Lab/homebrew-tap` with `Actions: Read and write` permission (or override
+the target repository with the `HOMEBREW_TAP_REPO` repository variable). `installers.yml` dispatches
+`sync-harness.yml` and `dev-builds.yml` dispatches `sync-harness-dev.yml` with `dry_run=false`.
+
 What users see on install and first open on each platform is in the documentation:
 `docs/src/content/docs/getting-started/desktop-app.md`.

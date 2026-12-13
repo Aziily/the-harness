@@ -2,8 +2,10 @@
 each call their app, data, login item and port; what the installers' build puts into a dev
 build (tools/installers/build.py), and the dev channel's update file (latest.py)."""
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 import importlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -399,6 +401,213 @@ class LatestTests(unittest.TestCase):
         self.assertEqual(windows["url"],
                          "https://example.test/releases/download/dev/The.Harness.Dev_0.87.0-dev.412_x64-setup.exe")
         self.assertEqual(windows["signature"], "signature of The Harness Dev_0.87.0-dev.412_x64-setup.exe")
+
+
+class DevReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.dev_release = tool("dev_release")
+
+    @staticmethod
+    def _build_local_files(version: str) -> list[str]:
+        return [
+            "latest.json",
+            "The Harness Dev_aarch64.app.tar.gz",
+            "The Harness Dev_aarch64.app.tar.gz.sig",
+            f"The Harness Dev_{version}_aarch64.dmg",
+            f"The Harness Dev_{version}_x64-setup.exe",
+            f"The Harness Dev_{version}_x64-setup.exe.sig",
+            f"The Harness Dev_{version}_amd64.AppImage",
+            f"The Harness Dev_{version}_amd64.AppImage.sig",
+            f"The Harness Dev_{version}_amd64.deb",
+        ]
+
+    def test_parse_and_extract_dev_version_handles_platform_assets_and_rejects_invalid(self):
+        self.assertEqual(self.dev_release.parse_dev_version("0.91.2-dev.509"), (0, 91, 2, 509))
+        for bad in ("0.01.0-dev.1", "0.91.2-dev.01", "0.91.2", "../evil", "", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.dev_release.parse_dev_version(bad)
+
+        for asset in (
+            "The.Harness.Dev_0.91.2-dev.509_aarch64.dmg",
+            "The Harness Dev_0.91.2-dev.509_aarch64.dmg",
+            "The.Harness.Dev_0.91.2-dev.509_x64-setup.exe",
+            "The.Harness.Dev_0.91.2-dev.509_x64-setup.exe.sig",
+            "The.Harness.Dev_0.91.2-dev.509_amd64.AppImage",
+            "The.Harness.Dev_0.91.2-dev.509_amd64.AppImage.sig",
+            "The.Harness.Dev_0.91.2-dev.509_amd64.deb",
+        ):
+            with self.subTest(asset=asset):
+                self.assertEqual(self.dev_release.extract_asset_dev_version(asset), "0.91.2-dev.509")
+
+        for unversioned in (
+            "latest.json",
+            "The.Harness.Dev_aarch64.app.tar.gz",
+            "The.Harness.Dev_aarch64.app.tar.gz.sig",
+        ):
+            with self.subTest(unversioned=unversioned):
+                self.assertIsNone(self.dev_release.extract_asset_dev_version(unversioned))
+
+    def test_check_monotonic_allows_newer_skips_out_of_order_and_refuses_core_downgrade(self):
+        self.assertEqual(self.dev_release.check_monotonic("0.91.2-dev.509"), ("publish", ""))
+        self.assertEqual(
+            self.dev_release.check_monotonic("0.91.2-dev.510", manifest={"version": "0.91.2-dev.509"}),
+            ("publish", ""),
+        )
+        self.assertEqual(
+            self.dev_release.check_monotonic("0.92.0-dev.511", manifest={"version": "0.91.2-dev.510"}),
+            ("publish", ""),
+        )
+        status, reason = self.dev_release.check_monotonic("0.91.2-dev.510", manifest={"version": "0.91.2-dev.511"})
+        self.assertEqual(status, "skip")
+        self.assertIn("0.91.2-dev.511", reason)
+
+        status, reason = self.dev_release.check_monotonic(
+            "0.91.2-dev.511",
+            existing_assets=["The.Harness.Dev_0.91.2-dev.511_aarch64.dmg"],
+        )
+        self.assertEqual(status, "skip")
+        self.assertIn("0.91.2-dev.511", reason)
+
+        status, reason = self.dev_release.check_monotonic("0.91.1-dev.520", manifest={"version": "0.91.2-dev.515"})
+        self.assertEqual(status, "downgrade")
+        self.assertIn("0.91.2-dev.515", reason)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = root / "latest.json"
+            assets = root / "assets.txt"
+            gh_out = root / "github_output.txt"
+
+            # First publish (empty manifest/assets)
+            rc = self.dev_release.main([
+                "check-monotonic", "0.91.2-dev.509",
+                "--manifest", str(manifest),
+                "--assets-file", str(assets),
+                "--github-output", str(gh_out),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(gh_out.read_text(encoding="utf-8"), "should_publish=true\n")
+
+            # Out-of-order slower CI run skips cleanly (rc=0, should_publish=false)
+            manifest.write_text(json.dumps({"version": "0.91.2-dev.511"}), encoding="utf-8")
+            assets.write_text("The.Harness.Dev_0.91.2-dev.511_aarch64.dmg\n", encoding="utf-8")
+            gh_out.unlink()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = self.dev_release.main([
+                    "check-monotonic", "0.91.2-dev.510",
+                    "--manifest", str(manifest),
+                    "--assets-file", str(assets),
+                    "--github-output", str(gh_out),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(gh_out.read_text(encoding="utf-8"), "should_publish=false\n")
+            self.assertIn("::notice::", stderr.getvalue())
+
+            # Core SemVer downgrade fails hard (rc=1)
+            gh_out.unlink()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = self.dev_release.main([
+                    "check-monotonic", "0.91.1-dev.520",
+                    "--manifest", str(manifest),
+                    "--assets-file", str(assets),
+                    "--github-output", str(gh_out),
+                ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(gh_out.read_text(encoding="utf-8"), "should_publish=false\n")
+            self.assertIn("::error::", stderr.getvalue())
+
+    def test_assets_to_delete_retains_recent_builds_prunes_old_sigs_and_stays_under_30_assets(self):
+        remote_assets: set[str] = {"legacy-unversioned.zip"}
+        for build_num in range(508, 516):
+            version = f"0.91.2-dev.{build_num}"
+            local_files = self._build_local_files(version)
+            uploaded = {name.replace(" ", ".") for name in local_files}
+            remote_assets |= uploaded
+            to_delete = self.dev_release.assets_to_delete(remote_assets, local_files)
+            remote_assets -= set(to_delete)
+            self.assertLess(len(remote_assets), 30, f"exceeded single-page API asset budget at {version}")
+
+        # After 515: all 9 files of 515 + 4 installers each of 510..514 = 29 assets (< 30)
+        self.assertEqual(len(remote_assets), 29)
+        self.assertNotIn("legacy-unversioned.zip", remote_assets)
+        for name in self._build_local_files("0.91.2-dev.515"):
+            self.assertIn(name.replace(" ", "."), remote_assets)
+        for kept_num in range(510, 515):
+            ver = f"0.91.2-dev.{kept_num}"
+            for suffix in ("_aarch64.dmg", "_x64-setup.exe", "_amd64.AppImage", "_amd64.deb"):
+                self.assertIn(f"The.Harness.Dev_{ver}{suffix}", remote_assets)
+            for sig_suffix in ("_x64-setup.exe.sig", "_amd64.AppImage.sig"):
+                self.assertNotIn(f"The.Harness.Dev_{ver}{sig_suffix}", remote_assets)
+        for pruned_num in (508, 509):
+            ver = f"0.91.2-dev.{pruned_num}"
+            self.assertFalse(any(ver in name for name in remote_assets))
+
+        # Tighter max_assets cap drops oldest previous builds so remaining never exceeds cap
+        tight_existing = set(remote_assets)
+        tight_delete = self.dev_release.assets_to_delete(
+            tight_existing,
+            self._build_local_files("0.91.2-dev.515"),
+            keep_builds=6,
+            max_assets=15,
+        )
+        tight_remaining = tight_existing - set(tight_delete)
+        self.assertLessEqual(len(tight_remaining), 15)
+        self.assertIn("The.Harness.Dev_0.91.2-dev.515_aarch64.dmg", tight_remaining)
+        self.assertIn("The.Harness.Dev_0.91.2-dev.514_aarch64.dmg", tight_remaining)
+        self.assertNotIn("The.Harness.Dev_0.91.2-dev.513_aarch64.dmg", tight_remaining)
+
+        # CLI prune-list normalizes spaces in --current-dir against dot-named assets in --assets-file
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            current_local = self._build_local_files("0.91.2-dev.515")
+            for name in current_local:
+                (out_dir / name).write_bytes(b"data")
+            assets_file = root / "there.txt"
+            all_there = sorted(
+                remote_assets
+                | {
+                    "The.Harness.Dev_0.91.2-dev.514_x64-setup.exe.sig",
+                    "The.Harness.Dev_0.91.2-dev.509_aarch64.dmg",
+                    "stray.bin",
+                }
+            )
+            assets_file.write_text("\n".join(all_there) + "\n", encoding="utf-8")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = self.dev_release.main([
+                    "prune-list",
+                    "--current-dir", str(out_dir),
+                    "--assets-file", str(assets_file),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                stdout.getvalue().splitlines(),
+                [
+                    "The.Harness.Dev_0.91.2-dev.509_aarch64.dmg",
+                    "The.Harness.Dev_0.91.2-dev.514_x64-setup.exe.sig",
+                    "stray.bin",
+                ],
+            )
+
+    def test_workflow_contracts_for_dev_builds_and_installers(self):
+        dev_yml = (helpers.ROOT / ".github" / "workflows" / "dev-builds.yml").read_text(encoding="utf-8")
+        self.assertIn("group: dev-builds-build-${{ github.ref }}-${{ matrix.os }}", dev_yml)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'push' }}", dev_yml)
+        self.assertIn("group: dev-builds-publish", dev_yml)
+        self.assertIn("cancel-in-progress: false", dev_yml)
+        self.assertIn("tools/installers/dev_release.py check-monotonic", dev_yml)
+        self.assertIn("tools/installers/dev_release.py prune-list", dev_yml)
+        self.assertNotIn("comm -23 there.txt new.txt", dev_yml)
+        self.assertIn("gh workflow run sync-harness-dev.yml", dev_yml)
+        self.assertIn("-f dry_run=false", dev_yml)
+
+        inst_yml = (helpers.ROOT / ".github" / "workflows" / "installers.yml").read_text(encoding="utf-8")
+        self.assertIn("gh workflow run sync-harness.yml", inst_yml)
+        self.assertIn("-f dry_run=false", inst_yml)
 
 
 class PathLinkTests(unittest.TestCase):

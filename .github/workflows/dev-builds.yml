@@ -7,10 +7,20 @@ name: dev-builds
 # being this run's number, so builds follow each other whatever branch they come from. The
 # installed app sees the new latest.json and offers "Restart to update".
 #
+# Superseded push builds on main cancel per OS so rapid commits do not queue stale builds,
+# while publishing runs serialized and monotonic (tools/installers/dev_release.py). Recent
+# builds' versioned installers are retained on the `dev` prerelease (strictly under GitHub's
+# 30-asset default single-page API response) so Homebrew Cask (`the-harness@dev`) and in-flight
+# downloads do not 404 between syncs.
+#
 # The update bundles are signed with the same updater key as a release's:
 #   secret   TAURI_SIGNING_PRIVATE_KEY (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
 #   variable TAURI_UPDATER_PUBKEY (else tools/installers/updater.pub)
 # Without the key the build fails: an unsigned dev build could never update.
+#
+# Optional Homebrew tap immediate sync (otherwise the tap falls back to its cron schedule):
+#   secret   HOMEBREW_TAP_TOKEN (fine-grained PAT with Actions write on homebrew-tap; falls back to RELEASE_TOKEN)
+#   variable HOMEBREW_TAP_REPO  (default EvolvingLMMs-Lab/homebrew-tap)
 #
 # The prerelease is never the repository's latest release, so the release's own updater
 # (releases/latest/download/latest.json) does not see it; release.yml and installers.yml do
@@ -39,13 +49,12 @@ on:
 permissions:
   contents: read
 
-# One at a time, in order: a newer run waits for the one that is publishing.
-concurrency:
-  group: dev-builds
-  cancel-in-progress: false
-
 jobs:
   build:
+    # Cancel superseded push builds per OS so rapid commits on main do not queue stale builds.
+    concurrency:
+      group: dev-builds-build-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: ${{ github.event_name == 'push' }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,6 +113,10 @@ jobs:
 
   publish:
     needs: build
+    # Serialize publishing and never interrupt an active upload mid-flight.
+    concurrency:
+      group: dev-builds-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -136,8 +149,22 @@ jobs:
           EOF
           echo "version=$version" >> "$GITHUB_OUTPUT"
           ls -l out
+      - name: Check monotonic build order
+        id: check
+        run: |
+          mkdir -p current_dev
+          : > current_dev/assets.txt
+          if gh release view dev >/dev/null 2>&1; then
+            gh release view dev --json assets --jq '.assets[].name' > current_dev/assets.txt
+            gh release download dev -p latest.json -D current_dev --clobber || true
+          fi
+          python3 tools/installers/dev_release.py check-monotonic "${{ steps.files.outputs.version }}" \
+            --manifest current_dev/latest.json \
+            --assets-file current_dev/assets.txt \
+            --github-output "$GITHUB_OUTPUT"
       # The tag `dev` moves to this build's commit; the prerelease is made the first time.
       - name: Publish to the prerelease dev
+        if: steps.check.outputs.should_publish == 'true'
         run: |
           version="${{ steps.files.outputs.version }}"
           notes="The Harness Dev ${version}: the dev channel, built automatically from ${GITHUB_REF_NAME} at ${GITHUB_SHA}. Unstable. It installs beside The Harness with its own data (~/.harness-dev) and updates itself from this page."
@@ -148,12 +175,29 @@ jobs:
           else
             gh release create dev --prerelease --latest=false --verify-tag --title "The Harness Dev ${version}" --notes "$notes"
           fi
-          # GitHub names an uploaded file with dots for its spaces: the names this build has there.
-          (cd out && for file in *; do echo "${file// /.}"; done) | sort > new.txt
           # latest.json last: an app that checks meanwhile finds every file the old one names, then every file of the new one.
           find out -type f ! -name latest.json -print0 | xargs -0 gh release upload dev --clobber
           gh release upload dev --clobber out/latest.json
-          # the files of earlier builds go
+          # Retain recent dev builds' installers (under 30 total assets) so Homebrew Cask pins do not 404 between syncs.
           gh release view dev --json assets --jq '.assets[].name' | sort > there.txt
-          comm -23 there.txt new.txt | while read -r old; do gh release delete-asset dev "$old" --yes; done
+          python3 tools/installers/dev_release.py prune-list --current-dir out --assets-file there.txt > delete.txt
+          while IFS= read -r old; do
+            [ -n "$old" ] || continue
+            gh release delete-asset dev "$old" --yes
+          done < delete.txt
           gh release view dev --json isPrerelease,tagName,assets --jq '{tag: .tagName, prerelease: .isPrerelease, files: [.assets[].name]}'
+      - name: Trigger Homebrew tap sync
+        if: steps.check.outputs.should_publish == 'true' && (github.repository_owner == 'EvolvingLMMs-Lab' || vars.HOMEBREW_TAP_REPO != '')
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.RELEASE_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'EvolvingLMMs-Lab/homebrew-tap' }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping immediate dispatch of ${TAP_REPO} (sync-harness-dev.yml will fall back to schedule)."
+            exit 0
+          fi
+          if GH_TOKEN="$TAP_TOKEN" gh workflow run sync-harness-dev.yml -R "$TAP_REPO" --ref main -f dry_run=false; then
+            echo "Dispatched sync-harness-dev.yml on ${TAP_REPO}."
+          else
+            echo "::warning::Failed to dispatch sync-harness-dev.yml on ${TAP_REPO}; ensure HOMEBREW_TAP_TOKEN has Actions write permission on ${TAP_REPO}."
+          fi
