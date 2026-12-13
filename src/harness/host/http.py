@@ -61,6 +61,7 @@ it runs, each a tree of agents (host/sessions.py):
 
 from contextlib import suppress
 from functools import partial
+from html import escape
 import hmac
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -146,6 +147,33 @@ def package_api(path: str):
 
 MISSING = (b"<!doctype html><meta charset=utf-8><title>The Harness</title><p>No web frontend is installed. Use the terminal CLI or install a frontend package. "
            b"")
+
+
+def missing_frontend() -> bytes:
+    from ..packages import Packages, load
+    from ..packages.registry import harness_fits
+    from ..update import bundled
+
+    try:
+        installed = Packages().records().get("app")
+        if installed is None or not installed[0].enabled:
+            return MISSING
+        app = load(installed[0].path)
+        if app.name != "app" or harness_fits({"harness": app.harness}, __version__):
+            return MISSING
+    except (OSError, ValueError):
+        return MISSING
+    recovery = ('<a href="https://github.com/EvolvingLMMs-Lab/the-harness/releases/latest">'
+                'Download a compatible desktop release</a> and reopen The Harness.'
+                if bundled() else
+                'Run <code>the-harness update</code> and restart the session host. '
+                '<a href="https://github.com/EvolvingLMMs-Lab/the-harness/releases/latest">Desktop releases</a>')
+    return ('<!doctype html><meta charset="utf-8"><title>Frontend version mismatch</title>'
+            '<h1>Frontend version mismatch</h1>'
+            f'<p>app {escape(app.version)} requires The Harness {escape(app.harness)}. '
+            f'The session host is running {escape(__version__)}.</p><p>{recovery}</p>').encode()
+
+
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".mjs": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
@@ -467,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path in found:
                 folder, page = found[url.path]
-                return self._page(query, page or self.server.page, folder)
+                return self._page(query, page or self.server.page, folder, diagnose=url.path == "/")
             route = getattr(self, "get_" + url.path.removeprefix("/api/").replace("/", "_"), None)
             if not url.path.startswith("/api/") or route is None:
                 handler = package_api(url.path)
@@ -632,9 +660,12 @@ class Handler(BaseHTTPRequestHandler):
         self._conversation(body).close()
         self._json({"ok": True})
 
-    def _page(self, query, page="index.html", folder=None):
+    def _page(self, query, page="index.html", folder=None, *, diagnose=False):
         folder = folder or static()
-        body = (folder / page).read_bytes() if folder is not None and (folder / page).is_file() else MISSING
+        if folder is not None and (folder / page).is_file():
+            body = (folder / page).read_bytes()
+        else:
+            body = missing_frontend() if diagnose else MISSING
         headers = []
         if query.get("token"):
             headers.append(("Set-Cookie", f"{COOKIE}={self.server.token}; HttpOnly; SameSite=Strict; Path=/"))

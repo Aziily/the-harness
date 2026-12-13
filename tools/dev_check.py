@@ -46,6 +46,7 @@ CLEAN_PACKAGES: tuple[str, ...] = (
 )
 
 CORE_TESTS: tuple[str, ...] = (
+    "test_frontend_recovery",
     "test_packages",
     "test_cli",
     "test_model_attribution",
