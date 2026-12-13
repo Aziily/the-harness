@@ -258,25 +258,28 @@ def path_remove(folder: str) -> bool:
 def terminal_path(new: bool = True) -> list[str]:
     """The folders a terminal looks in, in order. `new`: a terminal opened now, as the system
     gives it its PATH, whatever this process inherited: on Windows the machine's Path then the
-    user's, from the registry; on macOS this process's PATH and the folders of /etc/paths and
-    /etc/paths.d, which every login shell gets. Otherwise, and on Linux: this process's PATH."""
-    current = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part.strip()]
-    if not new:
-        return current
-    if _windows():
-        import winreg
+    user's, from the registry; on POSIX the refreshed login-shell / system PATH."""
+    try:
+        from harness.sdk import user_env
+    except ImportError:
+        current = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part.strip()]
+        if not new:
+            return current
+        if _windows():
+            import winreg
 
-        written = _read_path(machine=True)[0].split(";") + _read_path()[0].split(";")
-        return [winreg.ExpandEnvironmentStrings(part) for part in written if part.strip()]
-    if sys.platform == "darwin":
-        files = [Path("/etc/paths")] + (sorted(Path("/etc/paths.d").iterdir()) if Path("/etc/paths.d").is_dir() else [])
-        for file in files:
-            try:
-                rows = file.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
-            current += [row.strip() for row in rows if row.strip() and row.strip() not in current]
-    return current
+            written = _read_path(machine=True)[0].split(";") + _read_path()[0].split(";")
+            return [winreg.ExpandEnvironmentStrings(part) for part in written if part.strip()]
+        if sys.platform == "darwin":
+            files = [Path("/etc/paths")] + (sorted(Path("/etc/paths.d").iterdir()) if Path("/etc/paths.d").is_dir() else [])
+            for file in files:
+                try:
+                    rows = file.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                current += [row.strip() for row in rows if row.strip() and row.strip() not in current]
+        return current
+    return user_env.terminal_path(new=new)
 
 
 def commands(folders) -> list[Path]:

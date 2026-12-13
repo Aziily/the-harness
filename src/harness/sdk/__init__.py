@@ -32,7 +32,8 @@ version. Its names, by what they are for:
     Services       ensure, McpClient, McpError, McpSession, McpSessionGone, MCP_PROTOCOL_VERSION (an MCP
                    session over another transport), load_services, SERVICES_ROOT, ServiceSpec
     Paths          ROOT, CHECKOUT_ROOT, home, active_packages, import_roots, python_path, third_party, find,
-                   atomic_write, atomic_read_bytes, atomic_read_text (atomic file I/O)
+                   atomic_write, atomic_read_bytes, atomic_read_text (atomic file I/O),
+                   user_env, hydrate_user_env, refresh_user_path (login-shell/registry PATH SSOT)
     Packages       load_package_manifest, library_places, scrub_library_value, library_package_name,
                    send_library
     Spaces         served_spaces (what the enabled packages serve as spaces, with their declarations),
@@ -317,6 +318,9 @@ _NAMES = {
     "atomic_write": "harness.core:atomic_write",
     "atomic_read_bytes": "harness.core:atomic_read_bytes",
     "atomic_read_text": "harness.core:atomic_read_text",
+    "user_env": "harness.core.user_env",
+    "hydrate_user_env": "harness.core.user_env:hydrate_user_env",
+    "refresh_user_path": "harness.core.user_env:refresh_user_path",
     "ssh": "harness.core.ssh",
     "serve_worker": "harness.core.worker:main",
     "first": "harness.extensions:first",

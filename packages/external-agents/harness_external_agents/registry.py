@@ -14,7 +14,7 @@ import tempfile
 from urllib.request import Request, urlopen
 import zipfile
 
-from harness.sdk import atomic_write, hidden_window_kwargs, home
+from harness.sdk import atomic_write, hidden_window_kwargs, home, user_env
 
 
 URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
@@ -139,7 +139,7 @@ def _quiet(argv, what, env=None):
 
 
 def _require(name):
-    executable = shutil.which(name)
+    executable = user_env.which(name)
     if executable is None:
         raise ValueError(f"{name} is required to install this ACP agent")
     return executable

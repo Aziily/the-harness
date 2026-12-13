@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import shutil
 
-from harness.sdk import home
+from harness.sdk import home, user_env
 
 from .acp import AcpSession, Peer
 from .acp_runtime import apply_claude_model_env
@@ -69,7 +69,7 @@ def command(settings):
     argv = settings.get("argv")
     if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or not arg for arg in argv):
         raise ValueError("an external agent needs a nonempty argv array")
-    executable = shutil.which(argv[0])
+    executable = user_env.which(argv[0])
     if executable is None:
         raise ValueError(f"the configured executable {argv[0]!r} is not installed")
     resolved = Path(executable).resolve()
@@ -146,7 +146,7 @@ def agents():
                          "platform_available": True, "installed": bool(registry.installed(agent.id)), "verified": False})
     rows.extend({"id": identifier, "name": identifier.split(":", 1)[-1], "kind": identifier.split(":", 1)[0],
                  "source": "custom", "installed": bool(isinstance(row, dict) and row.get("argv")
-                                                      and shutil.which(row["argv"][0])),
+                                                      and user_env.which(row["argv"][0])),
                  "verified": False} for identifier, row in {**TERMINALS, **configured()}.items()
                 if not identifier.startswith("cloud:"))
     rows.extend({"id": f"cloud:{name}", "name": name, "kind": "cloud", "source": "cloud",

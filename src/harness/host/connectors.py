@@ -518,9 +518,10 @@ def _probe(name: str, directory=None) -> list:
             import shutil
             import tempfile
 
+            from ..core import user_env
             from ..services.mcp_stdio import StdioServer
 
-            if shutil.which(config["command"]) is None and not Path(config["command"]).is_file():
+            if user_env.which(config["command"]) is None and not Path(config["command"]).is_file():
                 raise Problem(f"{name}: the command {config['command']!r} is not on this computer",
                               "install it, or give its full path", code="mcp_command")
             log = Path(tempfile.mkdtemp(prefix="harness-mcp-test-")) / "server.log"

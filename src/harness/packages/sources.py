@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 
+from ..core import user_env
 from ..core.procs import hidden_window_kwargs
 from . import archive
 from .versions import check_range
@@ -134,7 +135,7 @@ def fetch(source: Source, into: Path, *, timeout: float = 300.0, log=print) -> t
 
 
 def _git(source: Source, into: Path, timeout: float, log) -> tuple[Path, str]:
-    git = shutil.which("git")
+    git = user_env.which("git")
     if git is None:
         raise ValueError("installing from git needs git on this computer; use an archive URL instead")
     target = into / "repo"

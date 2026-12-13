@@ -18,6 +18,7 @@ from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from ..core import user_env
 from ..problems import Problem
 
 FILE = Path(__file__).resolve().parents[1] / "builtin" / "mcp" / "directory.toml"
@@ -64,7 +65,7 @@ def _shown(entry, installed) -> dict:
         next((server["name"] for server in installed if _same(entry, server)), None)
     if entry.get("command"):
         row["runs"] = RUNTIMES.get(entry["command"], entry["command"])
-        row["missing"] = shutil.which(entry["command"]) is None
+        row["missing"] = user_env.which(entry["command"]) is None
     row["source"] = entry.get("source") or "chosen"
     return row
 

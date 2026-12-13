@@ -41,7 +41,7 @@ import sys
 import time
 import tomllib
 
-from ..core import format as formats
+from ..core import format as formats, user_env
 from ..core.procs import file_lock, hidden_window_kwargs, service_environment
 from ..paths import ROOT, home, third_party
 
@@ -324,7 +324,7 @@ def _interpreter(version: str) -> str | None:
     """A Python of `version` on this machine (without uv): this one, or python<version>."""
     if f"{sys.version_info[0]}.{sys.version_info[1]}" == version:
         return sys.executable
-    return shutil.which(f"python{version}")
+    return user_env.which(f"python{version}")
 
 
 @contextlib.contextmanager
@@ -432,7 +432,7 @@ def _install(environment: Environment, out, *, log=lambda message: None) -> None
         if result.returncode != 0:
             raise _InstallFailure(f"{argv[0]} {' '.join(argv[1:4])} ...", result.returncode, _output_tail(out, start))
 
-    uv = shutil.which("uv")
+    uv = user_env.which("uv")
     version = spec["python"]
     if uv:
         run([uv, "venv", "--seed", "--python", version, directory])

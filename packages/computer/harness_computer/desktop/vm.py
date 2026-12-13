@@ -50,7 +50,7 @@ import re
 import secrets
 import shutil
 
-from harness.sdk import hidden_window_kwargs, pid_alive
+from harness.sdk import hidden_window_kwargs, pid_alive, user_env
 import signal
 import socket
 import subprocess
@@ -68,8 +68,7 @@ SETTINGS = {"display_backend": "auto", "vm_image": "", "vm_hypervisor": "auto", 
 # Programs found on PATH (and QEMU's install folders) unless these variables name them.
 OVERRIDES = {"qemu": "HARNESS_QEMU", "vz": "HARNESS_VZ", "image": "HARNESS_VM_IMAGE",
              "password": "HARNESS_VM_PASSWORD", "firmware": "HARNESS_VM_FIRMWARE"}
-QEMU_FOLDERS = {"win32": ("C:/Program Files/qemu", "C:/Program Files (x86)/qemu"),
-                "darwin": ("/opt/homebrew/bin", "/usr/local/bin"), "linux": ("/usr/bin", "/usr/local/bin")}
+QEMU_FOLDERS = {"win32": ("C:/Program Files/qemu", "C:/Program Files (x86)/qemu")}
 # Disk images by their suffix (QEMU's format names); "iso" boots a live system, writes nothing.
 FORMATS = {".qcow2": "qcow2", ".qcow": "qcow2", ".vmdk": "vmdk", ".vhdx": "vhdx", ".vhd": "vpc", ".vdi": "vdi",
            ".raw": "raw", ".img": "raw", ".iso": "iso"}
@@ -125,7 +124,7 @@ def programs(system: str | None = None) -> dict:
     candidates = []
     if given:
         candidates.append(Path(given) / f"qemu-system-x86_64{exe}" if Path(given).is_dir() else Path(given))
-    which = shutil.which("qemu-system-x86_64")
+    which = user_env.which("qemu-system-x86_64")
     if which:
         candidates.append(Path(which))
     candidates += [Path(folder) / f"qemu-system-x86_64{exe}" for folder in QEMU_FOLDERS.get(system, ())]
@@ -133,11 +132,11 @@ def programs(system: str | None = None) -> dict:
         if candidate.is_file():
             found["qemu"] = str(candidate)
             image = candidate.with_name(f"qemu-img{candidate.suffix}")
-            found["qemu_img"] = str(image) if image.is_file() else shutil.which("qemu-img")
+            found["qemu_img"] = str(image) if image.is_file() else user_env.which("qemu-img")
             break
     if system == "darwin":
-        found["swiftc"] = shutil.which("swiftc")
-        found["codesign"] = shutil.which("codesign")
+        found["swiftc"] = user_env.which("swiftc")
+        found["codesign"] = user_env.which("codesign")
     return found
 
 

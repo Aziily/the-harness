@@ -2391,8 +2391,10 @@ def doctor_checks(host: bool = True) -> list[dict]:
         elif chosen is None or not model["ready"]:
             check("model", False, f"no model is set up ({model.get('detail') or 'none chosen'})", "the-harness setup")
         elif providers.is_agent(chosen["provider"]):
+            from .core import user_env
+
             known = providers.AGENTS.get(chosen["provider"].removeprefix("acp:"))
-            path = shutil.which(known.executable) if known else None
+            path = user_env.which(known.executable) if known else None
             signed = onboarding.signed_in(path, known) if path else None
             if known is not None and path is None:
                 check("model", False, f"the model comes from {name}, and its command is not on this computer", known.setup)

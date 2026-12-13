@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .codec import decode_data_url
 from .procs import hidden_window_kwargs
+from . import user_env
 
 _VIDEO_PREFIX = "data:video/mp4;base64,"
 # A first frame's time past this (2001 on) is a wall-clock time: a recording made with
@@ -19,7 +20,7 @@ FRAMES = "its frames' times"
 
 def ffmpeg() -> str | None:
     """The ffmpeg on PATH, else the imageio-ffmpeg package's, else None."""
-    found = shutil.which("ffmpeg")
+    found = user_env.which("ffmpeg")
     if found:
         return found
     try:

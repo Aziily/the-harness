@@ -279,30 +279,9 @@ def _fresh_windows_path(current: str) -> str:
     CLIs (e.g. `agy`, `claude`, `codex`) appear on terminal restart without relaunching the app."""
     if os.name != "nt":
         return current
-    try:
-        import winreg
-    except ImportError:
-        return current
-    parts = [p for p in current.split(";") if p.strip()]
-    seen = {os.path.normcase(os.path.normpath(p.strip())) for p in parts}
-    for root, subkey in (
-        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
-        (winreg.HKEY_CURRENT_USER, r"Environment"),
-    ):
-        try:
-            with winreg.OpenKey(root, subkey) as key:
-                val, _ = winreg.QueryValueEx(key, "Path")
-        except OSError:
-            continue
-        for raw in str(val or "").split(";"):
-            expanded = os.path.expandvars(raw.strip())
-            if not expanded:
-                continue
-            norm = os.path.normcase(os.path.normpath(expanded))
-            if norm not in seen:
-                seen.add(norm)
-                parts.append(expanded)
-    return ";".join(parts)
+    from harness.sdk import user_env
+
+    return user_env.merge_windows_path(current)
 
 
 class TerminalSession:
@@ -332,6 +311,9 @@ class TerminalSession:
         self._start()
 
     def _start(self) -> None:
+        from harness.sdk import refresh_user_path
+
+        refresh_user_path()
         cmd = self._custom_cmd or _default_shell()
         self.shell = self._label or Path(cmd[0]).name
         env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor",

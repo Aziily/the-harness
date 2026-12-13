@@ -8,6 +8,7 @@ import sys
 import threading
 
 from harness.core.procs import hidden_window_kwargs, service_environment
+from harness.core import user_env
 from .mcp import McpSession, McpError, SessionGone
 
 class StdioServer(McpSession):
@@ -26,7 +27,7 @@ class StdioServer(McpSession):
         self._write = threading.Lock()
 
     def _start(self):
-        executable = shutil.which(self.command[0]) or self.command[0]
+        executable = user_env.which(self.command[0]) or self.command[0]
         if not Path(executable).is_file():
             raise McpError(f"{self.command[0]} is not installed on this computer")
         self.log.parent.mkdir(parents=True, exist_ok=True)

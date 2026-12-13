@@ -260,7 +260,9 @@ class ExternalAgent:
         if given:
             # (Windows keeps the quotes of a quoted path in its part.)
             return [part.strip('"') for part in shlex.split(given, posix=os.name != "nt")]
-        found = shutil.which(self.program)
+        from harness.sdk import user_env
+
+        found = user_env.which(self.program)
         return [found] if found else None
 
     def _set_status(self, status: str, **detail) -> None:

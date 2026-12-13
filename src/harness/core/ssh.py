@@ -26,6 +26,8 @@ import threading
 import time
 import uuid
 
+from . import user_env
+
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_RPC_TIMEOUT = 30.0
 IDLE_TTL_SECONDS = 600.0
@@ -235,7 +237,7 @@ def interactive_terminal_cmd(spec: dict) -> list[str]:
     """Build an interactive PTY `ssh -tt` command that lands in `spec['folder']` and starts
     the user's login shell safely regardless of whether the remote default shell is bash,
     zsh, fish, csh, or sh, and without Windows quoting corruption."""
-    ssh_bin = shutil.which("ssh") or "ssh"
+    ssh_bin = user_env.which("ssh") or "ssh"
     cmd = [ssh_bin, "-tt", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
     if spec.get("port"):
         cmd += ["-p", str(spec["port"])]
@@ -258,7 +260,7 @@ def interactive_terminal_cmd(spec: dict) -> list[str]:
 
 def auth_terminal_cmd(target: str, port: int | None = None) -> list[str]:
     """Interactive SSH login command for completing first-time host key / password / 2FA auth."""
-    ssh_bin = shutil.which("ssh") or "ssh"
+    ssh_bin = user_env.which("ssh") or "ssh"
     cmd = [ssh_bin, "-tt"]
     if port:
         cmd += ["-p", str(port)]
@@ -269,7 +271,7 @@ def auth_terminal_cmd(target: str, port: int | None = None) -> list[str]:
 # Self-contained stdlib-only Python 3 remote JSON-RPC agent.
 # Injected on stdin line 1 (base64); lines 2..N are JSON-RPC requests.
 _REMOTE_AGENT_SCRIPT = r'''
-import hashlib, json, math, os, platform, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
+import contextlib, hashlib, json, math, os, platform, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 try:
     import pwd
@@ -297,43 +299,132 @@ def _send(obj):
         _OUT.write(line)
         _OUT.flush()
 
-def _load_login_env():
+_POSIX_DEFAULT_DIRS = frozenset({
+    "/usr/local/sbin", "/usr/local/bin", "/System/Cryptexes/App/usr/bin",
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/games", "/usr/local/games", "/snap/bin",
+})
+_DENIED_ENV_VARS = frozenset({"VIRTUAL_ENV", "PATH", "PWD", "OLDPWD", "SHLVL", "_"})
+_DENIED_ENV_PREFIXES = ("PYTHON", "CONDA_", "DYLD_", "LD_", "HARNESS_")
+
+def _load_login_env(timeout=3.0):
     env = dict(os.environ)
-    shell = env.get("SHELL") or ""
-    if not shell:
+    shell = str(env.get("SHELL") or "").strip()
+    if not shell or not (os.path.isfile(shell) or shutil.which(shell)):
         try:
             shell = (pwd.getpwuid(os.getuid()).pw_shell if pwd is not None else "") or "/bin/sh"
         except Exception:
             shell = "/bin/sh"
-    base_name = os.path.basename(shell)
-    if base_name in ("bash", "zsh", "sh", "ksh", "dash"):
-        try:
-            probe_py = sys.executable or "python3"
-            res = subprocess.run(
-                [shell, "-lc", f'"{probe_py}" -c "import json,os;print(\'__HENV__\'+json.dumps(dict(os.environ)))"'],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3.0, errors="replace"
-            )
-            if res.returncode == 0 and "__HENV__" in res.stdout:
-                raw = res.stdout.split("__HENV__", 1)[1].strip().splitlines()[0]
-                loaded = json.loads(raw)
-                if isinstance(loaded, dict) and loaded.get("PATH"):
-                    env.update({str(k): str(v) for k, v in loaded.items()})
-        except Exception:
-            pass
+    base_name = os.path.basename(shell).lower()
+    probe_py = sys.executable or shutil.which("python3") or "python3"
+    marker = f"__HARNESS_ENV_{secrets.token_hex(8)}__"
+    py_code = "import json,os,sys;m=sys.argv[1];print(m+json.dumps(dict(os.environ))+m)"
+    if base_name in ("nu", "nushell"):
+        argv = [shell, "-l", "-i", "-c", f"run-external {json.dumps(probe_py)} '-E' '-S' '-c' {json.dumps(py_code)} {json.dumps(marker)}"]
+    else:
+        cmd = " ".join(shlex.quote(p) for p in (probe_py, "-E", "-S", "-c", py_code, marker))
+        if base_name in ("sh", "dash", "ash"):
+            argv = [shell, "-lc", cmd]
+        elif base_name in ("tcsh", "csh"):
+            argv = [shell, "-c", cmd]
+        else:
+            argv = [shell, "-ilc", cmd]
+    probe_env = {
+        **env,
+        "TERM": "dumb",
+        "DISABLE_AUTO_UPDATE": "true",
+        "ZSH_TMUX_AUTOSTART": "false",
+        "BASH_SILENCE_DEPRECATION_WARNING": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "SSH_ASKPASS_REQUIRE": "never",
+    }
+    loaded = None
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=probe_env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        stdout, _ = proc.communicate(timeout=timeout)
+        if proc.returncode == 0 and stdout and marker in stdout:
+            parts = stdout.split(marker)
+            if len(parts) >= 3:
+                parsed = json.loads(parts[1])
+                if isinstance(parsed, dict) and isinstance(parsed.get("PATH"), str) and parsed["PATH"].strip():
+                    loaded = {str(k): str(v) for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str)}
+    except Exception:
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                if hasattr(os, "killpg") and proc.pid > 0:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=1.0)
+    finally:
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                if hasattr(os, "killpg") and proc.pid > 0:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+
     home = os.path.expanduser("~")
-    extras = [
+    def _expand(p):
+        p = p.strip()
+        if not p:
+            return ""
+        if p == "~":
+            return home
+        if p.startswith("~/"):
+            return os.path.join(home, p[2:])
+        return p
+
+    cur_parts = [_expand(p) for p in (env.get("PATH") or os.defpath).split(os.pathsep) if _expand(p)]
+    split_idx = next((i for i, p in enumerate(cur_parts) if p in _POSIX_DEFAULT_DIRS), len(cur_parts))
+    prefix, tail = cur_parts[:split_idx], cur_parts[split_idx:]
+    user_extras = [d for d in (
         os.path.join(home, ".local", "bin"),
         os.path.join(home, ".cargo", "bin"),
+        os.path.join(home, ".bun", "bin"),
         os.path.join(home, "bin"),
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-    ]
-    cur_path = env.get("PATH", "")
-    parts = [p for p in cur_path.split(os.pathsep) if p]
-    for ex in extras:
-        if os.path.isdir(ex) and ex not in parts:
-            parts.append(ex)
-    env["PATH"] = os.pathsep.join(parts)
+    ) if os.path.isdir(d)]
+    sys_extras = [d for d in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin") if os.path.isdir(d)]
+    merged, seen = [], set()
+    def _add(items):
+        for item in items:
+            if item and item not in seen:
+                seen.add(item)
+                merged.append(item)
+
+    if loaded:
+        login_parts = [_expand(p) for p in loaded["PATH"].split(os.pathsep) if _expand(p)]
+        missing_user = [d for d in user_extras if d not in set(prefix) | set(login_parts)]
+        if missing_user:
+            ins = next((i for i, p in enumerate(login_parts) if p in _POSIX_DEFAULT_DIRS), len(login_parts))
+            login_parts = login_parts[:ins] + missing_user + login_parts[ins:]
+        _add(prefix)
+        _add(login_parts)
+        _add(tail)
+        _add(sys_extras)
+        for k, v in loaded.items():
+            if k in _DENIED_ENV_VARS or k.upper().startswith(_DENIED_ENV_PREFIXES):
+                continue
+            env[k] = v
+    else:
+        _add(prefix)
+        _add(user_extras)
+        _add(sys_extras)
+        _add(tail)
+    env["PATH"] = os.pathsep.join(merged)
     return env, shell
 
 BASE_ENV, USER_SHELL = _load_login_env()
@@ -1027,7 +1118,7 @@ _REMOTE_BOOTSTRAP = (
 
 def _default_spawn(target: str, port: int | None) -> subprocess.Popen:
     clean_target = _validate_ssh_target(target)
-    ssh_bin = shutil.which("ssh") or "ssh"
+    ssh_bin = user_env.which("ssh") or "ssh"
     cmd = [
         ssh_bin, "-T",
         "-o", "BatchMode=yes",

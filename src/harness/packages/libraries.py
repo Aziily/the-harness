@@ -30,6 +30,7 @@ import subprocess
 import tarfile
 import tempfile
 
+from ..core import user_env
 from ..core.procs import hidden_window_kwargs
 from ..paths import home
 from ..runtime.learning.library import ADMISSIONS, INDEX, SECTIONS, TESTS, Library
@@ -362,7 +363,7 @@ def send(where: str, name: str, write, *, version: str | None = None, private: b
     if version is not None:
         version = str(Version.parse(version))
     target = destination(where)
-    git = shutil.which("git")
+    git = user_env.which("git")
     with tempfile.TemporaryDirectory(prefix="harness-share-") as temporary:
         temporary = Path(temporary)
         create = False
@@ -370,7 +371,7 @@ def send(where: str, name: str, write, *, version: str | None = None, private: b
             if git is None:
                 raise ValueError("sharing to a git repository needs git on this computer")
             clone = temporary / "repository"
-            gh = shutil.which("gh") if target["kind"] == "github" else None
+            gh = user_env.which("gh") if target["kind"] == "github" else None
             if gh is not None:
                 seen = subprocess.run([gh, "repo", "view", f"{target['owner']}/{target['repository']}"],
                                       capture_output=True, encoding="utf-8", errors="replace", timeout=120,
@@ -428,7 +429,7 @@ def send(where: str, name: str, write, *, version: str | None = None, private: b
                 shutil.copyfile(packed, place)
                 preview["sent"] = str(Path(place).resolve())
             else:
-                scp = shutil.which("scp")
+                scp = user_env.which("scp")
                 if scp is None:
                     raise ValueError("sending to another computer needs scp on this one")
                 remote = f"{target['host']}:{place}"
@@ -440,7 +441,7 @@ def send(where: str, name: str, write, *, version: str | None = None, private: b
 
 def _push(git, clone, folder, target, name, version, summary, create, private, log) -> str:
     if create:
-        gh = shutil.which("gh")
+        gh = user_env.which("gh")
         log(f"creating the {'private' if private else 'public'} repository {target['owner']}/{target['repository']}")
         _run([gh, "repo", "create", f"{target['owner']}/{target['repository']}",
               "--private" if private else "--public", "--description", summary[:300]], what="gh repo create")

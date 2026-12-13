@@ -19,9 +19,8 @@ import re
 import shutil
 from urllib.error import HTTPError, URLError
 
+from .core import user_env
 from .core.http import open_url
-
-_SHUTIL_WHICH = shutil.which
 
 
 @dataclass(frozen=True)
@@ -132,35 +131,9 @@ def transcript_provider_list() -> list[dict]:
 
 
 
-def _agent_bin_dirs(executable: str) -> list[Path]:
-    """Per-user bin directories where agent CLI installers place binaries."""
-    home = Path.home()
-    if os.name == "nt":
-        local = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
-        roaming = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
-        return [
-            local / executable / "bin",
-            local / "Programs" / executable / "bin",
-            home / ".local" / "bin",
-            roaming / "npm",
-        ]
-    return [
-        home / ".local" / "bin",
-        home / "bin",
-        home / f".{executable}" / "bin",
-    ]
-
-
 def which_agent(executable: str) -> str | None:
-    """Locate an agent CLI on PATH, or in its standard per-user install folder when the CLI
-    was installed after the desktop app started (before PATH refreshed)."""
-    found = shutil.which(executable)
-    if found:
-        return found
-    if shutil.which is not _SHUTIL_WHICH:
-        return None
-    extra = [str(folder) for folder in _agent_bin_dirs(executable) if folder.is_dir()]
-    return _SHUTIL_WHICH(executable, path=os.pathsep.join(extra)) if extra else None
+    """Locate an agent CLI on PATH, refreshing the user PATH once on lookup miss."""
+    return user_env.which(executable)
 
 
 def is_agent(provider) -> bool:
