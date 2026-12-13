@@ -9,10 +9,22 @@ from harness.settings import Settings
 from harness_computer.host import Workspaces
 from harness.runtime.decision.prompts import assemble_prompt
 from harness.runtime.execution.skills import load_skills, namespace
-from benches.computer.runtime import ComputerEnvironment
+from benches.computer.runtime import ComputerEnvironment, _backend_diagnostic
 
 
 class DesktopModeTests(unittest.TestCase):
+    def test_backend_diagnostics_name_the_failure_and_next_step(self):
+        cases = [
+            (ImportError("cannot import name 'free_port' from 'harness.sdk'"), "package/Harness SDK mismatch"),
+            (ImportError("No module named 'AppKit'"), "missing macOS Computer Use dependencies (PyObjC)"),
+            (RuntimeError("The computer worker needs mss, pyautogui and Pillow"), "missing Computer Use worker dependencies"),
+            (PermissionError("Accessibility is disabled"), "macOS permission problem"),
+            (RuntimeError("socket closed"), "desktop backend initialization failed (RuntimeError)"),
+        ]
+        for error, expected in cases:
+            with self.subTest(error=error):
+                self.assertIn(expected, _backend_diagnostic(error))
+
     def test_workspace_configuration_and_prompt_separate_background_tools(self):
         with tempfile.TemporaryDirectory() as root:
             provider = Workspaces(root, Settings(root))

@@ -170,6 +170,29 @@ def create_environment(**options):
     return ComputerEnvironment(**options)
 
 
+def _backend_diagnostic(error):
+    """Turn backend construction failures into a useful next step."""
+    text = str(error)
+    lowered = text.lower()
+    if isinstance(error, PermissionError) or "accessibility" in lowered or "screen recording" in lowered:
+        return ("macOS permission problem: allow Accessibility and Screen Recording for the app running the "
+                "worker in System Settings > Privacy & Security, then try again")
+    if isinstance(error, ImportError):
+        missing = getattr(error, "name", None)
+        if "harness.sdk" in lowered or "cannot import name" in lowered or "no module named 'harness" in lowered:
+            return ("Computer Use package/Harness SDK mismatch: install compatible versions of the computer "
+                    "package and The Harness")
+        if (missing and ("pyobjc" in missing.lower() or missing in {"AppKit", "ApplicationServices", "Quartz"})) \
+                or any(name.lower() in lowered for name in ("appkit", "applicationservices", "quartz")):
+            return ("missing macOS Computer Use dependencies (PyObjC): reinstall the computer worker environment")
+        return "missing desktop backend dependency: reinstall the computer worker environment"
+    if isinstance(error, RuntimeError) and "computer worker needs" in lowered:
+        return "missing Computer Use worker dependencies: reinstall the computer worker environment"
+    if "pyobjc" in lowered:
+        return "missing macOS Computer Use dependencies (PyObjC): reinstall the computer worker environment"
+    return f"desktop backend initialization failed ({type(error).__name__}): {text or 'no details'}"
+
+
 class Screen:
     """This computer's screen, pointer, keyboard and clipboard: mss for screenshots,
     pyautogui for the pointer and keys, pyperclip for pasting, Pillow for scaling."""
@@ -667,6 +690,7 @@ class ComputerEnvironment(BenchWorker):
             raise ValueError(f"workspace is one of {', '.join(WORKSPACES)}")
         directory = home() / "apps" / f"worker-{os.getpid()}"
         self._display = None
+        self._backend_error = None
         if workspace == "display" and (getattr(screen, "vm", False) or
                                        (screen is None and _display_route(display_backend, vm) == "vm")):
             # A virtual machine of its own, ended with the worker: its screen is the
@@ -707,8 +731,9 @@ class ComputerEnvironment(BenchWorker):
             try:
                 backend = desktop.backend(directory=str(directory))
             except Exception as error:
+                self._backend_error = _backend_diagnostic(error)
                 if workspace == "apps":
-                    raise ValueError(f"an apps workspace needs this computer's desktop backend: {error}") from error
+                    raise ValueError(f"an apps workspace needs this computer's desktop backend: {self._backend_error}") from error
                 backend = None
         if workspace == "apps" and backend is None:
             raise ValueError(f"an apps workspace needs a desktop backend, which this computer ({platform.system()}) "
@@ -727,7 +752,10 @@ class ComputerEnvironment(BenchWorker):
         # The operating system belongs to the worker that sends the inputs, which may
         # run on another machine from the harness or the app's browser.
         self._system = platform.system() or "unknown"
-        self._screen = screen or Screen(monitor)
+        try:
+            self._screen = screen or Screen(monitor)
+        except Exception as error:
+            raise RuntimeError(f"computer worker initialization failed: {_backend_diagnostic(error)}") from error
         pixels = (int(self._screen.width), int(self._screen.height))
         scale = min(1.0, float(max_side) / max(pixels))
         self._physical = pixels
@@ -805,6 +833,7 @@ class ComputerEnvironment(BenchWorker):
                 # The user may take this computer over and hand it back (hand_back).
                 "hand_back": self._workspace != "display" and not self.own_input,
                 "workspace": self._workspace, "windows": self._workspace != "desktop" and self._desk is not None, "action_ids": True,
+                **({"backend_error": self._backend_error} if self._backend_error else {}),
                 **({"display": self._display.describe()} if self._display is not None else {}), **self._permissions()}
 
     def _permissions(self):
