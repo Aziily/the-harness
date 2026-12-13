@@ -22,7 +22,7 @@ import re
 import shlex
 from typing import Any
 
-from harness.sdk import home as harness_home
+from harness.sdk import chat_commands as package_chat_commands, home as harness_home
 
 
 COMMAND_RE = re.compile(r"^/([A-Za-z0-9][A-Za-z0-9_.:-]*)(?:\s+(.*))?$", re.S)
@@ -914,10 +914,23 @@ def discover(
             by_name[key] = item
             ordered_keys.append(key)
 
+    reserved_builtin: set[str] = set()
     for row in BUILTIN_WORKFLOWS:
         _put({**row, "kind": "workflow", "source": "builtin"})
+        reserved_builtin.add(row["name"].lower())
+        reserved_builtin.update(str(a).lower() for a in (row.get("aliases") or ()))
     for row in BUILTIN_ACTIONS:
         _put({**row, "kind": "action", "source": "builtin"})
+        reserved_builtin.add(row["name"].lower())
+        reserved_builtin.update(str(a).lower() for a in (row.get("aliases") or ()))
+    for row in package_chat_commands(surface="app"):
+        pkg_name = str(row.get("name") or "").lower()
+        if not pkg_name or pkg_name in reserved_builtin:
+            continue
+        aliases = [a for a in (row.get("aliases") or ()) if str(a).lower() not in reserved_builtin]
+        _put({**row, "aliases": aliases, "kind": "action", "group": row.get("group") or "action", "source": "package"})
+        reserved_builtin.add(pkg_name)
+        reserved_builtin.update(str(a).lower() for a in aliases)
     for row in _skill_commands(identity, skills):
         _put(row, override=True)
     for root, scope in _user_command_roots():

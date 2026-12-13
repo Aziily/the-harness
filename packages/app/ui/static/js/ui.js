@@ -40,7 +40,7 @@ export function overlayHost() {
 // Shared overlay catalog (single source of truth for focus guards & native WebView occlusion):
 //   - MODAL_OVERLAY_SELECTOR: full-viewport scrims / modals / sheets that always occlude or dim the canvas
 //   - FLOATING_OVERLAY_SELECTOR: anchored popovers / menus / drawers that only occlude the region they intersect
-export const MODAL_OVERLAY_SELECTOR = '.pg-layer.open, .pg-settings.open, .pal-layer, dialog[open]'
+export const MODAL_OVERLAY_SELECTOR = '.pg-layer.open, .pg-settings.open, .pal-layer, [data-modal-overlay], dialog[open]'
 export const FLOATING_OVERLAY_SELECTOR = '.menu, .ctx-pop, .pc-pop, .pg-bg-pop, .pg-ac, .cm-mention-pop, .sp-search-pop, .app.side-open .pg-side'
 export const INTERACTIVE_OVERLAY_SELECTOR = `${MODAL_OVERLAY_SELECTOR}, ${FLOATING_OVERLAY_SELECTOR}`
 
@@ -93,6 +93,7 @@ export function problem(p, { title, retry, more = '' } = {}) {
 // ── actions ──
 const actions = new Map()
 export function on(name, run) { actions.set(name, run) }
+export function off(name, run) { if (!run || actions.get(name) === run) actions.delete(name) }
 // While `promise` runs the control shows it and takes no more clicks.
 export function lock(node, promise) {
     if (!node || !promise || typeof promise.then !== 'function') return promise

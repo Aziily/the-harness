@@ -21,6 +21,9 @@ export async function draw(ctx) {
     const budgetAvailable = life && typeof life.budget_available === 'boolean'
         ? life.budget_available
         : (whoRow ? whoRow.budget_available !== false : true)
+    if (!budgetAvailable && ctx.claim) {
+        ctx.claim('agent.daily_budget'); ctx.claim('agent.reserve'); ctx.claim('agent.daily_calls')
+    }
     const limitsSection = budgetAvailable
         ? ctx.group(tt('每日额度', 'Daily limits'), ['agent.daily_budget', 'agent.reserve', 'agent.daily_calls'])
         : `<div class="lg">${tt('每日额度', 'Daily limits')}</div>`

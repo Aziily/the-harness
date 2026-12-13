@@ -26,7 +26,7 @@ from ..paths import data
 from ..problems import Problem
 from .. import spending
 from harness.runtime.learning.active import progress_line
-from ..terminal import COMMANDS
+from ..terminal import COMMANDS, all_commands
 from . import agent as life
 from . import calendar, connectors, control, keymap as keymaps, library, settings as tui_settings, terminal_setup, usage, views
 
@@ -56,7 +56,7 @@ class Commands:
             return wrap(f"{usage:<24}{about}", room, subsequent_indent=" " * 24)
 
         listed = []
-        for name, found in sorted((name, found) for name, found in COMMANDS.items() if not found.hidden
+        for name, found in sorted((name, found) for name, found in all_commands().items() if not found.hidden
                                   and self.available(name) is None):
             other = f" (also {', '.join('/' + alias for alias in found.aliases)})" if found.aliases else ""
             listed += entry(f"/{name} {found.words}".strip(), found.note + other)

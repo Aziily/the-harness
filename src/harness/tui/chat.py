@@ -65,9 +65,9 @@ from ..host.client import HostGone, RemoteError
 from ..host.sessions import ENDED, word
 from ..paths import data
 from ..problems import Problem, lines as problem_lines
-from .. import spending
+from .. import extensions, spending
 from harness.runtime.learning.active import progress_line
-from ..terminal import APPROVE_WORDS, COMMANDS, command, find, item_lines
+from ..terminal import APPROVE_WORDS, COMMANDS, all_commands, command, find, item_lines
 from . import agent as life
 from . import control, editing, keymap as keymaps, keys, terminal_setup, views
 from .answer import Answer
@@ -873,24 +873,34 @@ class Chat(Commands):
 
     # The approval level and the settings the chat reads.
 
-    def _read_settings(self):
-        """What settings say of the chat (via /api/app/settings when host is connected, else config.toml)."""
+    def settings_values(self) -> dict:
+        """Read global settings via /api/app/settings when host is connected, else local config.toml."""
         from ..settings import Settings
 
-        values = None
         host = getattr(self.conversation, "host", None) or getattr(self, "host", None)
         if host is not None:
             try:
                 remote = host.get("/api/app/settings")
                 if isinstance(remote, dict) and isinstance(remote.get("values"), dict):
-                    values = remote["values"]
+                    return remote["values"]
             except Exception:  # noqa: BLE001
-                values = None
-        if values is None:
-            try:
-                values = Settings(data()).get()
-            except (OSError, ValueError):
-                return
+                pass
+        try:
+            return Settings(data()).get()
+        except (OSError, ValueError):
+            return {}
+
+    def language(self) -> str:
+        """Resolved UI language ('zh' or 'en') from general.language or system locale."""
+        from . import settings as tui_settings
+
+        return tui_settings.lang_of(self.settings_values())
+
+    def _read_settings(self):
+        """What settings say of the chat (via /api/app/settings when host is connected, else config.toml)."""
+        values = self.settings_values()
+        if not values:
+            return
         approvals = values.get("approvals") or {}
         self.level = approvals.get("programs", self.level)
         self.exec_mode = approvals.get("mode", self.exec_mode)
@@ -1004,6 +1014,27 @@ class Chat(Commands):
             if sys.platform != "win32" and self.app.output.get_size() != size:
                 self._resized()
 
+    def update_settings(self, patch: dict) -> None:
+        """Persist global settings via the session host or local config.toml (for package commands)."""
+        self._update_settings(patch)
+
+    async def choose(self, title: str, rows: list[str], *, current: int = 0, hint: str = ""):
+        """Show a full-screen choice picker over the chat (for package commands)."""
+        return await self._view(views.choose(title, rows, current=current, hint=hint))
+
+    async def full_screen(self, fn, *args, **kwargs):
+        """Suspend prompt_toolkit to run a blocking full-screen TTY callable cleanly."""
+        if hasattr(self, "_report_keys"):
+            self._report_keys(False)
+        try:
+            async with in_terminal(render_cli_done=False):
+                return await asyncio.to_thread(fn, *args, **kwargs)
+        finally:
+            if hasattr(self, "_report_keys"):
+                self._report_keys(True)
+            if sys.platform != "win32" and hasattr(self, "_resized"):
+                self._resized(force=True)
+
     def run(self):
         """Until the user leaves; returns the conversation shown then (None: none)."""
         # The views opened over the chat read the same keys as the chat: the session's input is
@@ -1011,6 +1042,8 @@ class Chat(Commands):
         # session of its own would hide the running chat from patch_stdout's thread).
         session = get_app_session()
         before, session._input = session._input, self.app.input
+        if not (type(self.app.output).__name__.startswith("Dummy") or type(self.app.input).__name__.startswith("Dummy")):
+            extensions.tui_start(self)
         self._banner()
         self.printed_size = self.app.output.get_size()
         try:
@@ -1785,7 +1818,20 @@ class Chat(Commands):
                     self._asked(None)
                 self._background(command, self.conversation, name, values)
         else:
-            getattr(self, "do_" + name.replace("-", "_"))(rest)
+            method = getattr(self, "do_" + name.replace("-", "_"), None)
+            if method is not None:
+                method(rest)
+            else:
+                entry = next((row for row in extensions.chat_commands(surface="tui") if row["name"] == name), None)
+                handler = entry.get("tui") if entry else None
+                if callable(handler):
+                    try:
+                        res = handler(self, rest)
+                    except Exception as error:  # noqa: BLE001
+                        self.problem(error)
+                    else:
+                        if asyncio.iscoroutine(res):
+                            self.app.create_background_task(self._guarded(lambda coro=res: coro))
         return True
 
     def available(self, name: str):
@@ -1808,8 +1854,9 @@ class Chat(Commands):
 
     def _unknown(self, name: str) -> str:
         """Claude Code's answer to a command that is none, with the nearest one when there is one."""
-        names = [*[known for known, row in COMMANDS.items() if not row.hidden],
-                 *[alias for row in COMMANDS.values() for alias in row.aliases], *[row[0] for row in self.skills]]
+        catalog = all_commands()
+        names = [*[known for known, row in catalog.items() if not row.hidden],
+                 *[alias for row in catalog.values() for alias in row.aliases], *[row[0] for row in self.skills]]
         near = difflib.get_close_matches(name, names, n=1, cutoff=0.6)
         return f"Unknown command: /{name}" + (f". Did you mean /{near[0]}?" if near else "")
 
@@ -2364,10 +2411,11 @@ class Completions(Completer):
         wanted = re.sub(r"[-_:]", "", typed.lower())
         first, later = [], []
         offered = getattr(self.chat, "available", lambda name: None)
-        rows = [(name, found.words, found.note, (name, *found.aliases)) for name, found in COMMANDS.items()
+        catalog = all_commands()
+        rows = [(name, found.words, found.note, (name, *found.aliases)) for name, found in catalog.items()
                 if not found.hidden and offered(name) is None]
         rows += [(name, "", about, (name,)) for name, about in getattr(self.chat, "skills", ())
-                 if name not in COMMANDS]
+                 if name not in catalog]
         for name, words, note, names in rows:
             plain = [re.sub(r"[-_:]", "", known) for known in names]
             if any(known.startswith(wanted) for known in plain):
@@ -2603,6 +2651,12 @@ class Completions(Completer):
                 return []
         if name == "queue":
             return ["list", "edit", "rm", "clear"]
+        for row in extensions.chat_commands(surface="tui"):
+            if row["name"] == name and callable(row.get("completions")):
+                try:
+                    return list(row["completions"](self.chat) or ())
+                except Exception:
+                    return []
         return []
 
 

@@ -40,7 +40,7 @@ export async function draw(ctx) {
             + `<div class="sr" data-default-row><div><b id="mm-default">${tt('默认模型', 'Default model')} ${state}</b><small data-default-status></small></div><div class="ctl">${models.modelTriggerHtml({ html: activeHtml, attrs: `aria-labelledby="mm-default" data-default-model data-value="${esc(llm.id || '')}"` })}</div></div>`
             + `</div>`
             : empty(tt('暂无可用模型', 'No models configured'), ''))
-        + ctx.setting('model.max_output_tokens') + ctx.setting('model.checker') + ctx.setting('model.vision')
+        + ctx.setting('model.max_output_tokens') + ctx.setting('model.checker') + ctx.setting('model.vision') + ctx.setting('model.stream')
 
     const all = models.bySource(list, { defaultId: llm.id })
     const saved = all.map((g) => {

@@ -80,6 +80,7 @@ async function install(source) {
     say('')
     if (problems.length) toast(problems.map((p) => (typeof p === 'string' ? p : p.problem || p.error || JSON.stringify(p))).join(' · '), { error: true })
     else toast(tt(`已安装 ${((r.data && r.data.installed) || [source]).map((p) => (typeof p === 'string' ? p : p.name)).join('、')}`, `Installed ${((r.data && r.data.installed) || [source]).map((p) => (typeof p === 'string' ? p : p.name)).join(', ')}`))
+    if (c && c.app && c.app.reloadSettings) await c.app.reloadSettings()
     return c.reload()
 }
 
@@ -90,18 +91,21 @@ export function actions() {
     on('package-enable', async (n) => {
         const r = await post('/api/app/packages/enable', { name: n.dataset.arg, on: n.dataset.on === '1' })
         if (!r.ok) return said(r)
+        if (c && c.app && c.app.reloadSettings) await c.app.reloadSettings()
         return c.reload()
     })
     on('package-update', async (n) => {
         const r = await post('/api/app/packages/update', { names: n.dataset.arg ? [n.dataset.arg] : [] })
         if (!r.ok) return said(r, tt('更新失败', 'Update failed'))
         toast(tt('已是最新', 'Up to date'))
+        if (c && c.app && c.app.reloadSettings) await c.app.reloadSettings()
         return c.reload()
     })
     on('package-remove', async (n) => {
         if (!(await confirm({ title: tt(`移除扩展包 ${n.dataset.arg}？`, `Remove the package ${n.dataset.arg}?`), text: tt('它提供的环境、技能或渠道不再可用；数据不动。', 'What it provides (environments, skills, channels) is no longer available; data is not touched.'), yes: tt('移除', 'Remove'), danger: true }))) return
         const r = await post('/api/app/packages/remove', { name: n.dataset.arg })
         if (!r.ok) return said(r)
+        if (c && c.app && c.app.reloadSettings) await c.app.reloadSettings()
         return c.reload()
     })
 }

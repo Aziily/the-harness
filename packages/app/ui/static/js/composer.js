@@ -21,6 +21,7 @@ import { recordPromptSent } from './star_prompt.js'
 import { label } from './keys.js'
 import * as models from './models.js'
 import * as onboarding from './onboarding.js'
+import * as plugins from './plugins.js'
 
 const drafts = perChat('draft')
 const state = new Map() // "identity/chat" -> {files: [attachment], editing: queued id | null}
@@ -165,6 +166,10 @@ function memorySnippet(text) {
 }
 
 let slashCache = { key: null, items: null, loading: false }
+
+export function invalidateSlashCommands() {
+    slashCache = { key: null, items: null, loading: false }
+}
 
 async function loadSlashCommands(app, { force = false } = {}) {
     if (!app.identity || !app.chat) return
@@ -327,6 +332,7 @@ async function runSlashAction(app, name, arg = '') {
     if (cmd === 'permissions') { app.openSettings && app.openSettings('permissions'); return true }
     if (cmd === 'customizations') { app.openCustomizations && app.openCustomizations(); return true }
     if (cmd === 'help') { app.openHelp && app.openHelp(); return true }
+    if (await plugins.runSlash(cmd, rest)) return true
     return false
 }
 
@@ -339,7 +345,21 @@ async function tryRunTypedSlash(app, rawText) {
 
 function slashCommands(app) {
     const k = app.identity && app.chat ? `${app.identity.id}/${app.chat}` : null
-    const raw = (slashCache.key === k && Array.isArray(slashCache.items)) ? slashCache.items : fallbackSlashCatalog(app)
+    const base = (slashCache.key === k && Array.isArray(slashCache.items)) ? slashCache.items : fallbackSlashCatalog(app)
+    const raw = [...base]
+    const known = new Set()
+    for (const c of base) {
+        if (c && c.name) known.add(String(c.name).toLowerCase())
+        for (const a of (Array.isArray(c && c.aliases) ? c.aliases : [])) known.add(String(a).toLowerCase())
+    }
+    for (const spec of plugins.slashCatalog(app)) {
+        const key = String((spec && spec.name) || '').toLowerCase()
+        if (!key || known.has(key)) continue
+        const aliases = (Array.isArray(spec.aliases) ? spec.aliases : []).filter((a) => !known.has(String(a).toLowerCase()))
+        raw.push({ ...spec, aliases })
+        known.add(key)
+        for (const a of aliases) known.add(String(a).toLowerCase())
+    }
     return raw.map((c) => {
         const sub = tt(c.description_zh || c.description_en || '', c.description_en || c.description_zh || '')
         const argHint = tt(c.arg_hint_zh || c.arg_hint_en || '', c.arg_hint_en || c.arg_hint_zh || '')

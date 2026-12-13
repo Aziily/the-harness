@@ -329,6 +329,15 @@ class _Schema(Mapping):
     What a person reads: title = { en = "...", zh = "..." }, about_zh = "...", and for a
     choice labels = { fast = { en = "Fast", zh = "快" }, ... }. shown = false keeps a key out
     of every frontend; advanced = true marks tuning few people need.
+    A package's settings.toml may also declare:
+    - section-level `title = { en = "...", zh = "..." }`: heading for the package's group;
+    - `page = "<page_id>"` (section or row): canonical CATALOG_PAGES id (or alias) whose scope
+      must match the setting's `scope` ("global" vs "identity");
+    - `surfaces = ["app"]` or `["tui"]` (section or row): subset of SURFACES ("app", "tui")
+      where the setting is shown;
+    - `options = "module:function"` on a `choice` row: callable returning dynamic choices
+      (`[{"value", "en", "zh"}, ...]` or `["val", ...]`), falling back to static `labels`
+      and retaining `default`.
     A row may name what checks its value (check = "module:function", returning the value as
     kept or raising ValueError): a list of rules, a text of a form of its own. A package's
     section of a name the core has is left out."""
@@ -338,6 +347,9 @@ class _Schema(Mapping):
         self._cache = (None, core)
         self._root_key = None
         self._checks = {}
+        self._pages = {}
+        self._surfaces = {}
+        self._section_titles = {}
 
     @staticmethod
     def _row(row: dict, applies: str) -> Setting:
@@ -350,28 +362,149 @@ class _Schema(Mapping):
                        row.get("about_zh"), row.get("labels") if isinstance(row.get("labels"), dict) else None,
                        row.get("shown", True) is not False, row.get("advanced") is True)
 
+    @staticmethod
+    def _resolve_options(reference: str, spec: Setting) -> Setting:
+        import importlib
+
+        mod_name, sep, attr_name = reference.partition(":")
+        if not sep or not mod_name or not attr_name:
+            return spec
+        try:
+            fn = getattr(importlib.import_module(mod_name), attr_name)
+            items = fn() if callable(fn) else fn
+        except Exception:
+            return spec
+        if not isinstance(items, (list, tuple)) or not items:
+            return spec
+        static_labels = spec.labels if isinstance(spec.labels, dict) else {}
+        bounds = []
+        labels = {}
+        for item in items:
+            if isinstance(item, dict):
+                val = str(item.get("value") or "").strip()
+                if not val or val in labels:
+                    continue
+                fallback = static_labels.get(val) if isinstance(static_labels.get(val), dict) else {}
+                en = str(item.get("en") or fallback.get("en") or item.get("zh") or fallback.get("zh") or val)
+                zh = str(item.get("zh") or fallback.get("zh") or item.get("en") or fallback.get("en") or val)
+                bounds.append(val)
+                labels[val] = {"en": en, "zh": zh}
+            elif isinstance(item, str) and item.strip() and item.strip() not in labels:
+                val = item.strip()
+                fallback = static_labels.get(val) if isinstance(static_labels.get(val), dict) else {}
+                en = str(fallback.get("en") or fallback.get("zh") or val)
+                zh = str(fallback.get("zh") or fallback.get("en") or val)
+                bounds.append(val)
+                labels[val] = {"en": en, "zh": zh}
+        if not bounds:
+            return spec
+        if isinstance(spec.default, str) and spec.default not in labels:
+            def_val = spec.default
+            fallback = static_labels.get(def_val) if isinstance(static_labels.get(def_val), dict) else {}
+            en = str(fallback.get("en") or fallback.get("zh") or def_val)
+            zh = str(fallback.get("zh") or fallback.get("en") or def_val)
+            bounds.insert(0, def_val)
+            labels = {def_val: {"en": en, "zh": zh}, **labels}
+        return spec._replace(bounds=tuple(bounds), labels=labels)
+
     def _sections(self) -> dict:
+        import sys
         from . import paths
+        from .extensions import _unfit
 
         cache_key = paths.packages_cache_key()
         if self._root_key is not None and cache_key == self._root_key:
             return self._cache[1]
         files = tuple(paths.find("settings.toml"))
-        if files != self._cache[0]:
+        stamp = (cache_key, files)
+        if stamp != self._cache[0]:
             sections = dict(self._core)
             checks = {}
+            pages = {}
+            surfaces = {}
+            section_titles = {}
+            active_by_root = {pkg.path.resolve(): pkg for pkg in paths.packages()}
             for path in files:
+                pkg_root = path.parent.resolve()
+                pkg = active_by_root.get(pkg_root)
+                if pkg is not None and _unfit(pkg):
+                    continue
+                if (pkg_root / "package.toml").is_file() and str(pkg_root) not in sys.path:
+                    sys.path.append(str(pkg_root))
                 with path.open("rb") as handle:
                     for section, keys in tomllib.load(handle).items():
                         if section in self._core or not isinstance(keys, dict):
                             continue
-                        sections[section] = {key: self._row(row, keys.get("applies", "next_conversation"))
-                                             for key, row in keys.items() if isinstance(row, dict)}
-                        checks.update({(section, key): row["check"] for key, row in keys.items()
-                                       if isinstance(row, dict) and row.get("check")})
-            self._cache, self._checks = (files, sections), checks
+                        section_page = keys.get("page")
+                        section_surfaces = keys.get("surfaces")
+                        raw_title = keys.get("title")
+                        if isinstance(raw_title, dict) and "default" not in raw_title and "kind" not in raw_title:
+                            en = str(raw_title.get("en") or raw_title.get("zh") or section)
+                            zh = str(raw_title.get("zh") or raw_title.get("en") or section)
+                            section_titles[section] = {"en": en, "zh": zh}
+                        sec_rows = {}
+                        for key, row in keys.items():
+                            if not isinstance(row, dict):
+                                continue
+                            if key == "title" and "default" not in row and "kind" not in row:
+                                continue
+                            spec = self._row(row, keys.get("applies", "next_conversation"))
+                            if spec.kind == "choice" and isinstance(row.get("options"), str):
+                                spec = self._resolve_options(row["options"], spec)
+                            raw_page = row.get("page", section_page)
+                            if raw_page is not None:
+                                resolved_page = resolve_page(str(raw_page))
+                                if resolved_page is None:
+                                    raise ValueError(f"{path}: {section}.{key} names unknown settings page {raw_page!r}")
+                                expected_scope = _PAGE_BY_ID[resolved_page]["scope"]
+                                if expected_scope != spec.scope:
+                                    raise ValueError(
+                                        f"{path}: {section}.{key} has scope={spec.scope!r} but page={resolved_page!r} "
+                                        f"is {expected_scope!r}"
+                                    )
+                                pages[(section, key)] = resolved_page
+                            raw_surfaces = row.get("surfaces", section_surfaces)
+                            if raw_surfaces is not None:
+                                if not isinstance(raw_surfaces, (list, tuple)) or not raw_surfaces:
+                                    raise ValueError(
+                                        f"{path}: {section}.{key} surfaces must be a non-empty list of {SURFACES}"
+                                    )
+                                cleaned = tuple(
+                                    dict.fromkeys(str(s).strip().lower() for s in raw_surfaces if str(s).strip())
+                                )
+                                invalid = [s for s in cleaned if s not in SURFACES]
+                                if not cleaned or invalid:
+                                    raise ValueError(
+                                        f"{path}: {section}.{key} has unknown surfaces {invalid}; expected {SURFACES}"
+                                    )
+                                surfaces[(section, key)] = cleaned
+                            sec_rows[key] = spec
+                            if row.get("check"):
+                                checks[(section, key)] = row["check"]
+                        sections[section] = sec_rows
+            self._cache = (stamp, sections)
+            self._checks = checks
+            self._pages = pages
+            self._surfaces = surfaces
+            self._section_titles = section_titles
         self._root_key = cache_key if paths.packages_ready() else None
         return self._cache[1]
+
+    def page(self, section: str, key: str) -> str | None:
+        """Optional settings page id declared by a package's settings.toml."""
+        self._sections()
+        return self._pages.get((section, key))
+
+    def surfaces(self, section: str, key: str) -> tuple[str, ...] | None:
+        """Optional surface filter (e.g. ('app',), ('tui',)) declared in a package's settings.toml."""
+        self._sections()
+        return self._surfaces.get((section, key))
+
+    def section_title(self, section: str) -> dict | None:
+        """Optional localized section title ({en, zh}) declared in a package's settings.toml."""
+        self._sections()
+        title = self._section_titles.get(section)
+        return dict(title) if title else None
 
     def __getitem__(self, section):
         return self._sections()[section]
@@ -847,13 +980,19 @@ def describe(section: str, key: str, spec: Setting) -> dict:
             labels[value] = {"en": en, "zh": str(label.get("zh") or en)}
             options.append({"value": value, **labels[value]})
     about = {"en": spec.about, "zh": spec.about_zh or spec.about}
+    surfs = SCHEMA.surfaces(section, key)
+    sec_title = SCHEMA.section_title(section)
     return {**spec._asdict(), "name": f"{section}.{key}", "title": title, "about": about, "description": about,
             "type": spec.kind, "choices": choices, "labels": labels, "options": options,
-            "page": page_of(section, key, spec), "widget": widget_of(section, key, spec)}
+            "page": page_of(section, key, spec), "widget": widget_of(section, key, spec),
+            **({"surfaces": list(surfs)} if surfs else {}),
+            **({"section_title": sec_title} if sec_title else {})}
 
 
-# Canonical settings navigation shared by GUI, TUI, and CLI (SSOT).
+# Canonical settings surfaces and navigation shared by GUI, TUI, and CLI (SSOT).
 # Global pages configure this computer; identity pages configure the selected agent identity.
+SURFACES = ("app", "tui")
+
 CATALOG_PAGES = (
     {"id": "general", "scope": "global", "title": {"en": "General", "zh": "通用"}, "aliases": ()},
     {"id": "model", "scope": "global", "title": {"en": "Models & Providers", "zh": "模型与提供方"}, "aliases": ("models",)},
@@ -866,6 +1005,27 @@ CATALOG_PAGES = (
     {"id": "channels", "scope": "identity", "title": {"en": "Channels & Sources", "zh": "渠道与技能源"}, "aliases": ()},
     {"id": "learned", "scope": "identity", "title": {"en": "Learning & Memory", "zh": "学习与记忆"}, "aliases": ()},
 )
+
+_PAGE_BY_ID = {row["id"]: row for row in CATALOG_PAGES}
+_PAGE_ALIASES = {
+    alias: row["id"]
+    for row in CATALOG_PAGES
+    for alias in (row["id"], *row["aliases"], row["title"]["en"].lower(), row["title"]["zh"].lower())
+}
+
+
+def resolve_page(name: str) -> str | None:
+    """Resolve a canonical settings page id, alias, or localized title to its CATALOG_PAGES id."""
+    return _PAGE_ALIASES.get(str(name or "").strip().lower())
+
+
+def visible_on(section: str, key: str, surface: str | None) -> bool:
+    """Whether section.key is visible on `surface` ('app' or 'tui'; None means any)."""
+    if surface is None:
+        return True
+    section = canonical_section(section)
+    surfs = SCHEMA.surfaces(section, key)
+    return not surfs or surface in surfs
 
 _SECTION_PAGE = {
     "general": "general",
@@ -917,6 +1077,9 @@ def page_of(section: str, key: str, spec: Setting | None = None) -> str:
     name = f"{section}.{key}"
     if name in _KEY_PAGE:
         return _KEY_PAGE[name]
+    declared = SCHEMA.page(section, key)
+    if declared:
+        return declared
     if section in _SECTION_PAGE:
         return _SECTION_PAGE[section]
     if spec is not None and spec.scope == "identity":
@@ -940,13 +1103,15 @@ def widget_of(section: str, key: str, spec: Setting) -> str:
             "rules": "rules", "map": "map"}.get(spec.kind, "text")
 
 
-def catalog() -> dict:
+def catalog(surface: str | None = None) -> dict:
     """Canonical settings navigation and section metadata for GUI and TUI."""
+    if surface is not None and surface not in SURFACES:
+        raise ValueError(f"unknown settings surface {surface!r}; expected one of {SURFACES}")
     pages = []
     by_page = {row["id"]: [] for row in CATALOG_PAGES}
     for section, keys in SCHEMA.items():
         for key, spec in keys.items():
-            if not spec.shown:
+            if not spec.shown or not visible_on(section, key, surface):
                 continue
             target = page_of(section, key, spec)
             by_page.setdefault(target, []).append(f"{section}.{key}")

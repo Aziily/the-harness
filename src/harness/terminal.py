@@ -151,11 +151,42 @@ REMEMBER = {"step": "once"}
 APPROVE_WORDS = KEPT[1:]
 
 
+def all_commands() -> dict[str, Command]:
+    """Built-in COMMANDS merged with package-contributed TUI chat_commands (extensions.py)."""
+    from .extensions import chat_commands
+
+    merged = dict(COMMANDS)
+    for row in chat_commands(surface="tui"):
+        name = row["name"]
+        if name not in merged:
+            merged[name] = Command(
+                words=row.get("words", ""),
+                note=row.get("note", ""),
+                aliases=tuple(row.get("aliases") or ()),
+            )
+    return merged
+
+
 def find(word: str):
     """(name, Command) of the chat's command `word` (its name or an alias), or None."""
     name = ALIASES.get(word, word)
     found = COMMANDS.get(name)
-    return None if found is None or found.hidden else (name, found)
+    if found is not None:
+        return None if found.hidden else (name, found)
+    from .extensions import chat_commands
+
+    key = str(word or "").strip().lower()
+    for row in chat_commands(surface="tui"):
+        if key == row["name"] or key in (row.get("aliases") or ()):
+            return (
+                row["name"],
+                Command(
+                    words=row.get("words", ""),
+                    note=row.get("note", ""),
+                    aliases=tuple(row.get("aliases") or ()),
+                ),
+            )
+    return None
 
 
 def command(conversation, name: str, values: dict | None = None) -> None:

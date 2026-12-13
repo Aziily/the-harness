@@ -55,11 +55,18 @@ by name and imports no package itself. A host module may define:
     background(server)               a service with start(), close(), and keep_alive().
                                      Optionally registered(run, conversation) is called
                                      after session registration, before execution.
+    ui_plugin / ui_plugins           relative ES module path(s) under ui/static/ loaded by
+                                     the desktop app (e.g. "plugin.mjs"), served at
+                                     /static/<package>/<file>
+    chat_commands                    interactive /slash commands contributed to the terminal
+                                     chat and agent slash catalog (iterable or callable)
+    tui_start(chat)                  hook called before the terminal chat banner on real TTYs
 
 Standard library only.
 """
 
 import importlib
+from pathlib import Path
 import sys
 
 _CACHE = {}
@@ -195,3 +202,141 @@ def overlay():
     if window is None:
         raise ValueError("No installed frontend provides an overlay")
     return window
+
+
+def ui_plugins() -> list[dict]:
+    """Client-side ES module UI plugins declared by enabled packages (`ui_plugin` / `ui_plugins`)."""
+    found: list[dict] = []
+    seen: set[str] = set()
+    for package, module in hosts():
+        raw = getattr(module, "ui_plugins", None)
+        if raw is None:
+            raw = getattr(module, "ui_plugin", None)
+        if not raw:
+            continue
+        if isinstance(raw, str):
+            entries = (raw,)
+        elif isinstance(raw, (list, tuple, set)):
+            entries = tuple(raw)
+        else:
+            continue
+        static_root = (Path(package.path) / "ui" / "static").resolve()
+        if not static_root.is_dir():
+            continue
+        for item in entries:
+            rel = str(item or "").strip().replace("\\", "/")
+            if not rel or rel.startswith("/") or ":" in rel.split("/")[0]:
+                continue
+            target = (static_root / rel).resolve()
+            if static_root not in target.parents or not target.is_file() or target.suffix not in (".js", ".mjs"):
+                continue
+            url = f"/static/{package.name}/{target.relative_to(static_root).as_posix()}"
+            if url in seen:
+                continue
+            seen.add(url)
+            found.append({"package": package.name, "entry": url})
+    return found
+
+
+_COMMAND_SURFACES = ("app", "tui")
+_PUBLIC_COMMAND_KEYS = (
+    "package", "name", "aliases", "surfaces", "words", "note", "group", "icon",
+    "title_en", "title_zh", "description_en", "description_zh",
+    "arg_hint_en", "arg_hint_zh", "needs_arg", "keywords",
+)
+
+
+def chat_commands(*, surface: str | None = None) -> list[dict]:
+    """Interactive /slash commands contributed by enabled packages (`chat_commands`)."""
+    from .terminal import ALIASES, COMMANDS
+
+    if surface is not None and surface not in _COMMAND_SURFACES:
+        raise ValueError(f"unknown command surface {surface!r}; expected one of {_COMMAND_SURFACES}")
+    reserved = set(COMMANDS) | set(ALIASES)
+    found: list[dict] = []
+    seen: set[str] = set()
+    for package, module in hosts():
+        raw = getattr(module, "chat_commands", None)
+        if raw is None:
+            continue
+        try:
+            items = raw() if callable(raw) else raw
+        except Exception:
+            continue
+        for row in items or ():
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip().lstrip("/").lower()
+            if not name or name in reserved or name in seen:
+                continue
+            tui_fn = row.get("tui") if callable(row.get("tui")) else None
+            raw_surfaces = row.get("surfaces")
+            if raw_surfaces is not None:
+                if not isinstance(raw_surfaces, (list, tuple)):
+                    continue
+                surfaces = tuple(
+                    dict.fromkeys(
+                        s for s in (str(x or "").strip().lower() for x in raw_surfaces) if s in _COMMAND_SURFACES
+                    )
+                )
+                if not surfaces:
+                    continue
+            else:
+                surfaces = ("app", "tui") if tui_fn is not None else ("app",)
+            aliases = tuple(
+                dict.fromkeys(
+                    a for a in (str(x or "").strip().lstrip("/").lower() for x in (row.get("aliases") or ()))
+                    if a and a != name and a not in reserved and a not in seen
+                )
+            )
+            seen.add(name)
+            seen.update(aliases)
+            if surface is not None:
+                if surface not in surfaces:
+                    continue
+                if surface == "tui" and tui_fn is None:
+                    continue
+            found.append({
+                "package": package.name,
+                "name": name,
+                "aliases": aliases,
+                "surfaces": surfaces,
+                "words": str(row.get("words") or ""),
+                "note": str(row.get("note") or row.get("description_en") or ""),
+                "group": str(row.get("group") or "action"),
+                "icon": str(row.get("icon") or "command"),
+                "title_en": str(row.get("title_en") or name),
+                "title_zh": str(row.get("title_zh") or row.get("title_en") or name),
+                "description_en": str(row.get("description_en") or row.get("note") or ""),
+                "description_zh": str(row.get("description_zh") or row.get("description_en") or row.get("note") or ""),
+                "arg_hint_en": str(row.get("arg_hint_en") or row.get("words") or ""),
+                "arg_hint_zh": str(row.get("arg_hint_zh") or row.get("arg_hint_en") or row.get("words") or ""),
+                "needs_arg": bool(row.get("needs_arg", False)),
+                "keywords": str(row.get("keywords") or name),
+                "tui": tui_fn,
+                "completions": row.get("completions") if callable(row.get("completions")) else None,
+            })
+    return found
+
+
+def public_chat_commands(*, surface: str | None = "app") -> list[dict]:
+    """JSON-serializable package /slash command metadata (SSOT for frontends without Python callables)."""
+    out: list[dict] = []
+    for row in chat_commands(surface=surface):
+        clean = {key: row[key] for key in _PUBLIC_COMMAND_KEYS if key in row}
+        clean["aliases"] = list(clean.get("aliases") or ())
+        clean["surfaces"] = list(clean.get("surfaces") or ())
+        out.append(clean)
+    return out
+
+
+def tui_start(chat) -> None:
+    """Invoke each package host module's optional `tui_start(chat)` hook before the TUI banner."""
+    for module in modules():
+        hook = getattr(module, "tui_start", None)
+        if not callable(hook):
+            continue
+        try:
+            hook(chat)
+        except Exception:
+            continue

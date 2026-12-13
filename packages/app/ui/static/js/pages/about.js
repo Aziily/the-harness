@@ -39,6 +39,7 @@ export async function draw(ctx) {
         sub: esc(GITHUB_REPO),
         actions: starBtn + `<a class="pg-ic" href="${esc(GITHUB_REPO_URL)}" target="_blank" rel="noopener" data-external="1" aria-label="${esc(tt('在 GitHub 打开', 'Open on GitHub'))}" data-tip="${esc(tt('在 GitHub 打开', 'Open on GitHub'))}">${icon('external', 14)}</a>`,
     })
+    if (ctx.claim) { ctx.claim('app.update'); ctx.claim('app.agent_self_update') }
     return `<div class="lg">The Harness</div>`
         + fact(tt('版本', 'Version'), a.version)
         + githubRow

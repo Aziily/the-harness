@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .. import model_list
 from ..core import format as formats
-from ..settings import CATALOG_PAGES, page_of as _catalog_page_of
+from ..settings import CATALOG_PAGES, page_of as _catalog_page_of, resolve_page as _catalog_resolve_page
 from . import views
 
 # Keep ORDER/PAGES/KEYS aliases for backward compatibility with callers and tests,
@@ -92,7 +92,7 @@ def en(words, fallback="") -> str:
 
 def resolve_page(name: str) -> str:
     raw = str(name or "").strip().lower()
-    return LEGACY_PAGE_ALIASES.get(raw, raw)
+    return _catalog_resolve_page(raw) or LEGACY_PAGE_ALIASES.get(raw, raw)
 
 
 def sort_identities(rows: list, current_id: str | None = None) -> list:
@@ -186,7 +186,8 @@ def settings_rows(schema: dict, values: dict, own: dict | None = None, pages=Non
         for key, description in keys.items():
             name = f"{section}.{key}"
             page_id = page_of(name, description)
-            if name in LEFT_OUT or description.get("shown") is False:
+            surfaces = description.get("surfaces")
+            if name in LEFT_OUT or description.get("shown") is False or (surfaces and "tui" not in surfaces):
                 continue
             if wanted is not None and page_id not in wanted:
                 continue

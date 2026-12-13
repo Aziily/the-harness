@@ -118,6 +118,7 @@ async function makeSubCtx(app) {
         setting(name, options = {}) {
             const s = spec(name)
             if (s.shown === false) return ''
+            if (Array.isArray(s.surfaces) && s.surfaces.length && !s.surfaces.includes('app')) return ''
             return settingRow({ name, spec: s, value: value(name), ...options })
         },
         group(title, names) {

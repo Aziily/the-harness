@@ -74,6 +74,7 @@ CORE_TESTS: tuple[str, ...] = (
     "test_host_tool_validation",
     "test_registry_sync",
     "test_output_token_defaults_and_truncation",
+    "test_ui_plugin_hooks",
 )
 
 AGENT_CONTRACT_TESTS: tuple[str, ...] = (
@@ -169,6 +170,7 @@ WINDOWS_CORE_TESTS: tuple[str, ...] = (
     "test_affinity_reservoir_example",
     "test_output_token_defaults_and_truncation",
     "test_chats_sqlite_lock_resilience",
+    "test_ui_plugin_hooks",
 )
 
 AGENT_PYTHONPATH_PARTS: tuple[str, ...] = (

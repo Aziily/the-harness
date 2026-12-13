@@ -123,6 +123,7 @@ export function searchSettings(schema, ownSchema, query, lang = 'en') {
     const out = []
     const inspect = (name, spec) => {
         if (!spec || spec.shown === false || seen.has(name)) return
+        if (Array.isArray(spec.surfaces) && spec.surfaces.length && !spec.surfaces.includes('app')) return
         seen.add(name)
         const titleObj = spec.title || {}
         const title = (lang === 'zh' ? titleObj.zh || titleObj.en : titleObj.en || titleObj.zh) || name
