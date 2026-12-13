@@ -808,15 +808,32 @@ class ChatModel:
                     continue
                 last_error = RuntimeError(f"{self.provider} error: {redact(text, self._api_key)}")
                 continue
+            if not isinstance(body, dict):
+                last_error = ValueError(f"Expected completion JSON object, got {type(body).__name__}")
+                continue
             choices = body.get("choices") or []
-            if len(choices) != 1:
+            if len(choices) != 1 or not isinstance(choices[0], dict):
                 last_error = ValueError(f"Expected one completion choice, got {len(choices)}")
                 continue
             message = choices[0].get("message") or {}
+            if not isinstance(message, dict):
+                message = {}
             usage = body.get("usage") or {}
+            if not isinstance(usage, dict):
+                usage = {}
             raw_tool_calls = message.get("tool_calls") or []
             structured_calls = _normalize_tool_calls(raw_tool_calls) if tools else []
-            raw_text = message.get("content") or ""
+            raw_content = message.get("content")
+            if isinstance(raw_content, str):
+                raw_text = raw_content
+            elif isinstance(raw_content, list):
+                raw_text = "".join(
+                    str(part.get("text") or "")
+                    for part in raw_content
+                    if isinstance(part, dict) and part.get("type") in ("text", "output_text")
+                )
+            else:
+                raw_text = ""
             text_out = raw_text if tools else (raw_text + _tool_blocks(raw_tool_calls))
             reasoning_text = message.get("reasoning") or message.get("reasoning_content") or ""
             raw_details = message.get("reasoning_details")
@@ -1286,8 +1303,44 @@ def _read_sse(lines, on_text=None):
     reasoning_details: list[dict] = []
     annotations: list = []
     finish = None
-    # Native tool calls, by index: id, type, name and streamed argument fragments.
-    tools = {}
+    # Native tool calls, by slot index: id, type, name and streamed argument fragments.
+    tools: dict[int, dict] = {}
+    tool_id_to_slot: dict[str, int] = {}
+    explicit_idx_to_slot: dict[int, int] = {}
+    last_tool_slot: int | None = None
+
+    def _next_tool_slot() -> int:
+        return max(tools, default=-1) + 1
+
+    def _resolve_tool_slot(piece: dict, piece_id: str, piece_name: str) -> int:
+        raw_idx = piece.get("index")
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+            if piece_id and piece_id in tool_id_to_slot:
+                slot = tool_id_to_slot[piece_id]
+            else:
+                slot = explicit_idx_to_slot.get(raw_idx, raw_idx)
+                existing = tools.get(slot)
+                if existing and (
+                    (piece_id and existing["id"] and existing["id"] != piece_id)
+                    or (piece_name and existing["function"]["arguments"])
+                    or (
+                        raw_idx not in explicit_idx_to_slot
+                        and (piece_id or (piece_name and existing["function"]["name"]))
+                    )
+                ):
+                    slot = _next_tool_slot()
+            explicit_idx_to_slot[raw_idx] = slot
+            return slot
+        if piece_id:
+            if piece_id in tool_id_to_slot:
+                return tool_id_to_slot[piece_id]
+            return _next_tool_slot()
+        if last_tool_slot is not None:
+            last_tool = tools.get(last_tool_slot)
+            if piece_name and last_tool and last_tool["function"]["arguments"]:
+                return _next_tool_slot()
+            return last_tool_slot
+        return _next_tool_slot()
     for event, data in read_sse(lines):
         if event is None:
             # ": keep-alive" comments, which a provider sends while the model has not
@@ -1307,14 +1360,22 @@ def _read_sse(lines, on_text=None):
             chunk = json.loads(data)
         except json.JSONDecodeError as err:
             raise OSError(f"stream returned truncated JSON chunk: {err}") from err
+        if not isinstance(chunk, dict):
+            continue
         if chunk.get("error"):
             return {"error": chunk["error"]}
         response_id = response_id or chunk.get("id")
         usage = chunk.get("usage") or usage
         for choice in chunk.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
             delta = choice.get("delta") or {}
-            text_piece = delta.get("content") or ""
-            reason_piece = delta.get("reasoning") or delta.get("reasoning_content") or ""
+            if not isinstance(delta, dict):
+                continue
+            raw_text_piece = delta.get("content")
+            text_piece = raw_text_piece if isinstance(raw_text_piece, str) else ""
+            raw_reason_piece = delta.get("reasoning") or delta.get("reasoning_content")
+            reason_piece = raw_reason_piece if isinstance(raw_reason_piece, str) else ""
             content.append(text_piece)
             reasoning.append(reason_piece)
             _merge_reasoning_details(reasoning_details, delta.get("reasoning_details"))
@@ -1322,21 +1383,32 @@ def _read_sse(lines, on_text=None):
                 if isinstance(ann_source, list):
                     annotations.extend(ann_source)
             for piece in delta.get("tool_calls") or []:
+                if not isinstance(piece, dict):
+                    continue
+                raw_id = piece.get("id")
+                piece_id = str(raw_id) if raw_id not in (None, "") else ""
+                function = piece.get("function") or {}
+                if not isinstance(function, dict):
+                    function = {}
+                raw_name = function.get("name")
+                piece_name = raw_name if isinstance(raw_name, str) else ""
+                tc_idx = _resolve_tool_slot(piece, piece_id, piece_name)
                 tool = tools.setdefault(
-                    piece.get("index", 0),
+                    tc_idx,
                     {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
                 )
-                if piece.get("id"):
-                    tool["id"] = str(piece["id"])
+                if piece_id:
+                    tool["id"] = piece_id
+                    tool_id_to_slot[piece_id] = tc_idx
                 if piece.get("type"):
                     tool["type"] = str(piece["type"])
-                function = piece.get("function") or {}
-                tool["function"]["name"] += function.get("name") or ""
+                tool["function"]["name"] += piece_name
                 arguments = function.get("arguments")
                 if arguments is not None:
                     tool["function"]["arguments"] += (
                         arguments if isinstance(arguments, str) else json.dumps(arguments)
                     )
+                last_tool_slot = tc_idx
             if on_text is not None:
                 for kind, piece in (("reasoning", reason_piece), ("text", text_piece)):
                     if piece:
@@ -1396,7 +1468,10 @@ def _read_responses_sse(lines, on_text=None) -> dict:
         return next_idx
 
     def _ensure_content_part(item: dict, content_index: int, part_type: str = "output_text") -> dict:
-        parts = item.setdefault("content", [])
+        parts = item.get("content")
+        if not isinstance(parts, list):
+            parts = []
+            item["content"] = parts
         while len(parts) <= content_index:
             parts.append({"type": part_type, "text": ""})
         if not isinstance(parts[content_index], dict):
@@ -1404,7 +1479,10 @@ def _read_responses_sse(lines, on_text=None) -> dict:
         return parts[content_index]
 
     def _ensure_summary_part(item: dict, summary_index: int) -> dict:
-        parts = item.setdefault("summary", [])
+        parts = item.get("summary")
+        if not isinstance(parts, list):
+            parts = []
+            item["summary"] = parts
         while len(parts) <= summary_index:
             parts.append({"type": "summary_text", "text": ""})
         if not isinstance(parts[summary_index], dict):
@@ -1442,11 +1520,14 @@ def _read_responses_sse(lines, on_text=None) -> dict:
             item = dict(chunk.get("item") or {})
             idx = _resolve_index(chunk, item)
             if item.get("type") == "function_call":
-                item.setdefault("arguments", "")
+                if not isinstance(item.get("arguments"), str):
+                    item["arguments"] = ""
             elif item.get("type") == "message":
-                item.setdefault("content", [])
+                if not isinstance(item.get("content"), list):
+                    item["content"] = []
             elif item.get("type") == "reasoning":
-                item.setdefault("summary", [])
+                if not isinstance(item.get("summary"), list):
+                    item["summary"] = []
             output_items[idx] = item
         elif ev_type == "response.content_part.added":
             idx = _resolve_index(chunk)
@@ -1454,7 +1535,10 @@ def _read_responses_sse(lines, on_text=None) -> dict:
             c_idx = int(chunk.get("content_index") or 0)
             part = chunk.get("part")
             if isinstance(part, dict):
-                parts = item.setdefault("content", [])
+                parts = item.get("content")
+                if not isinstance(parts, list):
+                    parts = []
+                    item["content"] = parts
                 while len(parts) <= c_idx:
                     parts.append({"type": "output_text", "text": ""})
                 parts[c_idx] = dict(part)
@@ -1516,7 +1600,11 @@ def _read_responses_sse(lines, on_text=None) -> dict:
                 item = output_items.setdefault(idx, {"type": "message", "role": "assistant", "content": []})
                 c_idx = int(chunk.get("content_index") or 0)
                 part = _ensure_content_part(item, c_idx, "output_text")
-                part.setdefault("annotations", []).append(dict(ann))
+                anns = part.get("annotations")
+                if not isinstance(anns, list):
+                    anns = []
+                    part["annotations"] = anns
+                anns.append(dict(ann))
         elif ev_type == "response.function_call_arguments.delta":
             delta = chunk.get("delta") or ""
             idx = _resolve_index(chunk)
@@ -1576,8 +1664,8 @@ def still_running(messages: list[dict]) -> bool:
     or a wait's time is over while units run (a wait whose time is over with nothing
     running is the script's own to answer)."""
     content = messages[-1].get("content") if messages else None
-    if isinstance(content, str) or not content:
-        return bool(_STILL_RUNNING.match(content or ""))
+    if isinstance(content, str) or not isinstance(content, list) or not content:
+        return bool(_STILL_RUNNING.match(content if isinstance(content, str) else ""))
     told = [part for part in content if not part.get("ambient")]
     ambient = "\n".join(part.get("text", "") for part in content if part.get("ambient"))
     # (What the wait's check printed comes after the end of the wait.)

@@ -4251,11 +4251,21 @@ class Session:
             self._pending_experience_seq = None
             self._pending_experience_has_delta = False
             self._pending_handoff_status_seq = None
+            err_tb = str((run.summary or {}).get("error_traceback") or "").strip()
             err = self._last_error
             if err is not None:
-                raise (self.explain(err) if self.explain is not None else err) from None
+                raised = self.explain(err) if self.explain is not None else err
+                if err_tb and not getattr(raised, "error_traceback", None):
+                    try:
+                        raised.error_traceback = err_tb
+                    except Exception:
+                        pass
+                raise raised from None
             msg = (run.summary or {}).get("error") or "turn failed"
-            raise RuntimeError(msg)
+            raised = RuntimeError(msg)
+            if err_tb:
+                raised.error_traceback = err_tb
+            raise raised
         pending_seq = self._pending_experience_seq
         self._pending_experience_seq = None
         self._pending_experience_has_delta = False

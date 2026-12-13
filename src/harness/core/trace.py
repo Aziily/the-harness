@@ -164,7 +164,17 @@ class Trace:
 def _text_of(content):
     if isinstance(content, str):
         return [content]
-    return [part.get("text", "") for part in content or [] if part.get("type") in ("text", "input_text")]
+    if not isinstance(content, (list, tuple)):
+        return []
+    out = []
+    for part in content:
+        if isinstance(part, str):
+            out.append(part)
+        elif isinstance(part, dict) and part.get("type") in ("text", "input_text"):
+            text = part.get("text")
+            if isinstance(text, str):
+                out.append(text)
+    return out
 
 
 def context_summary(messages, system=None):
@@ -172,18 +182,30 @@ def context_summary(messages, system=None):
     text, size, images still attached and images replaced by an omission note. The
     trace keeps each message's content once (where it was first sent); this records
     how the whole history looked at each call, after windowing and image pruning."""
-    rows = [{"role": "system", "text": system[:160], "chars": len(system), "images": 0, "omitted": 0}] if system else []
-    for message in messages:
+    system_text = system if isinstance(system, str) else (str(system) if system else "")
+    rows = [{"role": "system", "text": system_text[:160], "chars": len(system_text), "images": 0, "omitted": 0}] if system_text else []
+    for message in messages or ():
+        if not isinstance(message, dict):
+            continue
         content = message.get("content")
         texts = _text_of(content)
-        parts = [] if isinstance(content, str) else list(content or [])
-        calls = [f"{(c.get('function') or {}).get('name')}(...)" for c in message.get("tool_calls") or []]
+        parts = content if isinstance(content, (list, tuple)) else ()
+        raw_calls = message.get("tool_calls")
+        calls = []
+        if isinstance(raw_calls, (list, tuple)):
+            for c in raw_calls:
+                if not isinstance(c, dict):
+                    continue
+                fn = c.get("function")
+                name = fn.get("name") if isinstance(fn, dict) else None
+                if isinstance(name, str) and name:
+                    calls.append(f"{name}(...)")
         joined = " ".join(t for t in texts if t) or " ".join(calls)
         rows.append({
             "role": message.get("role"),
             "text": " ".join(joined.split())[:160],
             "chars": sum(len(t) for t in texts),
-            "images": sum(part.get("type") in ("input_image", "image_url") for part in parts),
+            "images": sum(isinstance(part, dict) and part.get("type") in ("input_image", "image_url") for part in parts),
             "omitted": sum("image omitted" in t for t in texts),
         })
     return rows

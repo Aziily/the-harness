@@ -340,14 +340,15 @@ def prune_images(messages: list[dict], keep: int) -> None:
     """Keep images only in the last `keep` user messages."""
     seen = 0
     for message in reversed(messages):
-        if message["role"] != "user" or isinstance(message["content"], str):
+        content = message.get("content")
+        if message.get("role") != "user" or not isinstance(content, list):
             continue
-        if any(part["type"] == "input_image" for part in message["content"]):
+        if any(isinstance(part, dict) and part.get("type") == "input_image" for part in content):
             seen += 1
             if seen > keep:
-                message["content"] = [part if part["type"] != "input_image"
+                message["content"] = [part if not (isinstance(part, dict) and part.get("type") == "input_image")
                                       else {"type": "input_text", "text": "[earlier image omitted]"}
-                                      for part in message["content"]]
+                                      for part in content]
 
 
 OMITTED = {"type": "input_text", "text": "[earlier image omitted]"}
@@ -377,17 +378,18 @@ def prune_views(messages: list[dict], keep: int = 1, pins=(), others: int = 2) -
     turns = seen = 0
     pins = set(pins)
     for message in reversed(messages):
-        if message["role"] != "user" or isinstance(message["content"], str):
+        content = message.get("content")
+        if message.get("role") != "user" or not isinstance(content, list):
             continue
         turns += 1
-        other = any(part["type"] == "input_image" and "view" not in part for part in message["content"])
+        other = any(isinstance(part, dict) and part.get("type") == "input_image" and "view" not in part for part in content)
         seen += other
-        if not any(part["type"] == "input_image" for part in message["content"]):
+        if not any(isinstance(part, dict) and part.get("type") == "input_image" for part in content):
             continue
         message["content"] = [
-            OMITTED if part["type"] == "input_image" and (
+            OMITTED if isinstance(part, dict) and part.get("type") == "input_image" and (
                 (turns > keep and part.get("pin") not in pins) if "view" in part else seen > others)
-            else part for part in message["content"]]
+            else part for part in content]
 
 
 def tokens(message) -> int:
@@ -397,7 +399,11 @@ def tokens(message) -> int:
     if isinstance(content, str):
         total += len(content) // 4
     elif isinstance(content, list):
-        total += sum(1200 if part.get("type") == "input_image" else len(part.get("text") or "") // 4 for part in content)
+        total += sum(
+            1200 if isinstance(part, dict) and part.get("type") == "input_image"
+            else (len(part.get("text") or "") // 4 if isinstance(part, dict) else 0)
+            for part in content
+        )
     if message.get("tool_calls"):
         total += len(json.dumps(message["tool_calls"], ensure_ascii=False)) // 4
     return total
@@ -478,7 +484,7 @@ def clear_results(messages: list[dict], keep: int, cleared: str) -> int:
         if role != "user" or not isinstance(content, list):
             continue
         for part in reversed(content):
-            if part.get("result"):
+            if isinstance(part, dict) and part.get("result"):
                 seen += 1
                 if seen > keep and part.get("text") != cleared:
                     part["text"], replaced = cleared, replaced + 1
@@ -545,9 +551,9 @@ def text_only(messages: list[dict]) -> list[dict]:
     out = []
     for message in messages:
         content = message.get("content")
-        if isinstance(content, list) and any(part.get("type") == "input_image" for part in content):
+        if isinstance(content, list) and any(isinstance(part, dict) and part.get("type") == "input_image" for part in content):
             message = {**message, "content": [
-                {"type": "input_text", "text": NOT_SENT} if part.get("type") == "input_image" else part
+                {"type": "input_text", "text": NOT_SENT} if isinstance(part, dict) and part.get("type") == "input_image" else part
                 for part in content]}
         out.append(message)
     return out

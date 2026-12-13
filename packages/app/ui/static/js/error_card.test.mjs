@@ -257,3 +257,24 @@ test('inspectErrorTurn preserves attachment IDs for image-only retries and hides
     const badInfo = chat.inspectErrorTurn(missingId, 2)
     assert.equal(badInfo.canRetry, false)
 })
+
+test('formatErrorCopy includes traceback when present without polluting failedCard summary', () => {
+    const rec = {
+        seq: 5,
+        event: 'error',
+        time: 1796785441.062,
+        job: 'wake-9',
+        job_kind: 'wake',
+        error: "TypeError: 'NoneType' object is not iterable",
+        code: 'RuntimeError',
+        model: 'local-llama',
+        provider: 'openai_chat',
+        traceback: 'Traceback (most recent call last):\n  File "run.py", line 2719, in _summary_request\nTypeError: \'NoneType\' object is not iterable',
+    }
+    const copied = chat.formatErrorCopy(rec, { chat: 'main' })
+    assert.match(copied, /_summary_request/)
+    assert.match(copied, /traceback|堆栈/)
+    const html = chat.renderFeed([rec], { name: 'default' }).join('')
+    assert.match(html, /NoneType/)
+    assert.doesNotMatch(html, /_summary_request/)
+})

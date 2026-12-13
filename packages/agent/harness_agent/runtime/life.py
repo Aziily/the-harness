@@ -121,6 +121,25 @@ MAX_AUTO_RESUME_ATTEMPTS = 2
 REACTIVE_WAITING_CAP = 20
 
 
+_ERROR_TRACEBACK_MAX_CHARS = 8000
+
+
+def _format_error_traceback(error: BaseException, limit: int = _ERROR_TRACEBACK_MAX_CHARS) -> str:
+    """Return a bounded traceback for `error`, preferring any preserved `error_traceback`
+    from `TaskRun` and falling back to formatting `error.__traceback__`."""
+    tb = str(getattr(error, "error_traceback", "") or "").strip()
+    if not tb:
+        raw = "".join(traceback.format_exception(type(error), error, error.__traceback__)).strip()
+        if raw and raw != "NoneType: None":
+            tb = raw
+    if not tb:
+        return ""
+    if len(tb) <= limit:
+        return tb
+    head = "... (traceback truncated) ...\n"
+    return head + tb[-(limit - len(head)):]
+
+
 class Job:
     """One thing for a chat's worker: an owner's message, or a wake."""
 
@@ -3806,12 +3825,14 @@ class Life(
 
                     problem = problems.explain(error)
                     err_kind, err_recoverable = classify_error(error, code=problem.code)
+                    err_tb = _format_error_traceback(error)
                     err_model = self._error_model_info(
                         chat, session, target_info=target_model_info, model_bound=model_bound
                     )
                     self.chats.record(chat, "error", job=job.id, job_kind=job.kind, error=problem.reason, kind=type(error).__name__,
                                       **({"fix": problem.fix} if problem.fix else {}), code=problem.code,
                                       **({"log": problem.log} if problem.log else {}),
+                                      **({"traceback": err_tb} if err_tb else {}),
                                       **err_model)
                     had_exception = True
                     job.result = {

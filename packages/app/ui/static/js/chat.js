@@ -1865,6 +1865,7 @@ export function formatErrorCopy(r, { chat = '', fallbackModel = null, formatProv
         chat ? `${tt('对话', 'chat')}: ${chat}` : '',
         rec.time ? `${tt('时间', 'time')}: ${new Date(rec.time * 1000).toISOString()}` : '',
         rec.log ? `${tt('日志', 'log')}: ${rec.log}` : '',
+        rec.traceback ? `${tt('堆栈', 'traceback')}:\n${rec.traceback}` : '',
     ].filter(Boolean).join('\n')
 }
 
