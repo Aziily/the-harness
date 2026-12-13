@@ -37,6 +37,34 @@ class TreeTests(TestCase):
         self.env.stop()
         self.folder.cleanup()
 
+    def test_snapshot_legacy_source(self):
+        from harness_agent.runtime.life_tree import _node_source
+
+        self.assertEqual(_node_source({"source": "learned", "origin": {"by": "owner"}}), "learned")
+        self.assertEqual(_node_source({"name": "legacy"}), "custom")
+        self.assertEqual(_node_source({"source": "", "origin": None}), "custom")
+
+    def test_snapshot_sources_after_tree_reload(self):
+        from harness_agent.runtime.life import Life
+        from harness_agent.tree.reactions import Tree
+
+        tree = Tree(self.identity)
+        for name, origin in (
+            ("agent_rule", {"by": "agent", "chat": "main"}),
+            ("owner_rule", {"by": "owner"}),
+            ("unknown_rule", {"chat": "shared"}),
+        ):
+            tree.add(name, {"event": "ops.test"}, {"nothing": True},
+                     parent="dispatch", authority="owner", origin=origin)
+        life = Life(self.identity, model=lambda: Recorder([]), tasks=lambda row: NoTasks())
+        snapshot = life.state_snapshot()
+        sources = {n["name"]: n["source"] for n in snapshot["tree_nodes"]}
+        self.assertEqual(sources["root"], "builtin")
+        self.assertEqual(sources["agent_rule"], "learned")
+        self.assertEqual(sources["owner_rule"], "owner")
+        self.assertEqual(sources["unknown_rule"], "custom")
+        self.assertEqual(snapshot["tree"]["learned"], 1)
+
     def test_minimal_initial_tree_nodes_can_be_disabled_not_deleted(self):
         from harness_agent.tree.reactions import FORMAT, Tree
 

@@ -9,7 +9,21 @@ import json
 from harness_agent.memory.state import read, save
 from harness_agent.places import places as places_module
 from harness_agent.places.chats import MAIN, MAINTENANCE
-from harness_agent.tree.reactions import FACTS, is_executable_skill_row
+from harness_agent.tree.reactions import FACTS, SEED_NODE_NAMES, is_executable_skill_row
+
+
+def _node_source(node: dict) -> str:
+    """Resolve snapshot labels without changing stored nodes or inferring authorship from chat."""
+    source = node.get("source")
+    if isinstance(source, str) and source.strip():
+        return source
+    if node.get("name") in SEED_NODE_NAMES:
+        return "builtin"
+    origin = node.get("origin")
+    author = origin.get("by") if isinstance(origin, dict) else None
+    if author == "owner":
+        return "owner"
+    return "learned" if author == "agent" else "custom"
 
 
 class _LifeTreeMixin:
@@ -24,7 +38,7 @@ class _LifeTreeMixin:
             except Exception:
                 pass
         view_facts = dict(self._view(chat=chat).get("facts") or {})
-        nodes = list(self.tree.data.get("nodes") or ())
+        nodes = [dict(n, source=_node_source(n)) for n in self.tree.data.get("nodes") or ()]
         try:
             budget = self.identity.account().day()
         except Exception:
@@ -172,7 +186,7 @@ class _LifeTreeMixin:
             "tree": {
                 "total": len(nodes),
                 "enabled": sum(1 for n in nodes if n.get("enabled", True)),
-                "learned": sum(1 for n in nodes if n.get("source") == "learned"),
+                "learned": sum(1 for n in nodes if n["source"] == "learned"),
                 "summary": self.tree.describe(),
             },
             "tree_nodes": [
@@ -180,7 +194,7 @@ class _LifeTreeMixin:
                     "name": n.get("name"),
                     "under": n.get("under"),
                     "enabled": bool(n.get("enabled", True)),
-                    "source": n.get("source", "builtin"),
+                    "source": n["source"],
                     "about": n.get("about", ""),
                     "when": n.get("when"),
                     "do": n.get("do"),
