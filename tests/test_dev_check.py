@@ -52,6 +52,8 @@ class DevCheckContractTests(unittest.TestCase):
             self.assertIn(key, payload)
         self.assertIn("test_dev_check", payload["core_tests"])
         self.assertGreater(len(payload["js_tests"]), 0)
+        normalized_js_tests = [path.replace("\\", "/") for path in payload["js_tests"]]
+        self.assertIn("plugins/orca-the-harness/tests/manifest.test.mjs", normalized_js_tests)
 
     def test_ci_workflow_consumes_dev_check_as_ssot(self):
         ci_text = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")

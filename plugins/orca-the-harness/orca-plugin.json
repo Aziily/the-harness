@@ -1,0 +1,63 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "the-harness",
+  "name": "The Harness",
+  "version": "0.1.0",
+  "description": "Desktop, browser, and resident Ghost Bot sessions for Orca worktrees via The Harness.",
+  "author": {
+    "name": "EvolvingLMMs-Lab",
+    "url": "https://harness.lmms-lab.com"
+  },
+  "repository": "https://github.com/EvolvingLMMs-Lab/the-harness",
+  "homepage": "https://harness.lmms-lab.com",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "terminal:send" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "harness",
+        "title": "The Harness",
+        "icon": "bot",
+        "entry": "panel.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "the-harness.start-host",
+        "title": "The Harness: Start Session Host"
+      },
+      {
+        "id": "the-harness.open-tui",
+        "title": "The Harness: Open Terminal Chat in Worktree"
+      },
+      {
+        "id": "the-harness.open-app",
+        "title": "The Harness: Open Desktop App"
+      },
+      {
+        "id": "the-harness.refresh",
+        "title": "The Harness: Refresh Sessions"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "harness",
+        "command": "harness",
+        "args": ["mcp"]
+      }
+    ]
+  }
+}

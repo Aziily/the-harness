@@ -210,6 +210,7 @@ def build_pythonpath(root: Path = ROOT, existing: str | None = None, sep: str = 
 def js_test_files(root: Path = ROOT) -> list[str]:
     """Return sorted relative JS test file paths for `node --test`."""
     found = sorted(glob.glob(str(root / "packages/app/ui/static/js/*.test.mjs")))
+    found.extend(sorted(glob.glob(str(root / "plugins/*/tests/*.test.mjs"))))
     md_test = root / "tests/markdown.test.mjs"
     if md_test.is_file():
         found.append(str(md_test))
@@ -261,7 +262,8 @@ def run_group(group: str, *, base: str = "origin/main", root: Path = ROOT, verbo
             print("No JS test files found.", file=sys.stderr)
             return 1
         node = os.environ.get("HARNESS_TEST_NODE") or "node"
-        return _run([node, "--test", *files], env=base_env, cwd=root)
+        env = {**base_env, "HARNESS_TEST_PYTHON": base_env.get("HARNESS_TEST_PYTHON") or py}
+        return _run([node, "--test", *files], env=env, cwd=root)
 
     if group == "packages":
         env = {**base_env, "PYTHONPATH": build_pythonpath(root, base_env.get("PYTHONPATH"))}

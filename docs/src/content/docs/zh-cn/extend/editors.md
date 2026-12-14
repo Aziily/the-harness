@@ -1,6 +1,6 @@
 ---
 title: "在应用、编辑器和 agent 里使用 The Harness"
-description: "The Harness 作为 MCP 服务器和 ACP agent，Claude Code 和 Codex 作为它的子 agent，以及一个 Claude Code 插件。"
+description: "The Harness 作为 MCP 服务器和 ACP agent，Claude Code 和 Codex 作为它的子 agent，以及 Claude Code 插件和 Orca 插件。"
 ---
 
 应用、编辑器和别的 agent 可以驱动 The Harness，The Harness 也可以把工作交给它们。
@@ -10,6 +10,7 @@ description: "The Harness 作为 MCP 服务器和 ACP agent，Claude Code 和 Co
 | 任何 MCP 客户端：Cursor、ChatGPT、Claude 等应用，Claude Code、Codex、OpenCode、Pi 等 agent | `the-harness mcp`，一个 MCP 服务器 | `mcp-server` |
 | Zed 和其他 ACP 编辑器 | `the-harness acp`，一个 Agent Client Protocol 的 agent | `acp` |
 | Claude Code，作为插件 | MCP 服务器、两个 skill 和两个命令 | 本仓库的 `plugins/the-harness` |
+| Orca，作为插件 | 侧栏面板、MCP 服务器和工作区命令 | 本仓库的 `plugins/orca-the-harness` |
 | The Harness 自己的 agent | Claude Code 或 Codex 作为子 agent | `external-agents` |
 
 每种方式都在会话宿主里开会话，所以它们和其他会话一样出现在 app 和终端对话的 `/sessions` 里。
@@ -49,7 +50,7 @@ the-harness install mcp-server
 | `list_packages`、`install_package` | 包（官方包，按名字安装） |
 | `list_library` | agent 学到的东西 |
 
-长任务从不阻塞客户端：它返回会话，客户端用 `get_session` 跟进。会话在等批准时（敏感步骤、用户真实的鼠标键盘，或者 `approvals.ask = "programs"` 下的每个程序：见[权限设置](/docs/zh-cn/configure/permissions/#审批)），工具会说明，由用户在 The Harness 里批准：在 app 里，或者在终端对话里（`/sessions`，然后 `/approve`）。没有哪个工具能批准它。
+长任务从不阻塞客户端：它返回会话，客户端用 `get_session` 跟进。会话在等批准时（敏感步骤、用户真实的鼠标键盘，或者 `approvals.ask = "programs"` 下的每个程序：见[权限设置](/docs/zh-cn/configure/permissions/#审批)），工具会说明，由用户在 The Harness 里批准：在 app 里、在终端对话里（`/sessions`，然后 `/approve`），或者在 Orca 的 The Harness 面板里。没有哪个工具能批准它。
 
 ## ACP agent
 
@@ -73,6 +74,14 @@ the-harness install acp
 ```
 
 它带来 MCP 服务器、`act-with-the-harness` 和 `follow-harness-sessions` 两个 skill，以及 `/harness <task>` 和 `/harness-sessions` 两个命令。先装好 The Harness 和 `mcp-server` 包。
+
+## Orca 插件
+
+```bash
+orca plugin install https://github.com/EvolvingLMMs-Lab/the-harness/tree/main/plugins/orca-the-harness
+```
+
+它带来 The Harness 侧栏面板（宿主状态、仅限人工点击的批准队列、任务发起、按 worktree 过滤的会话列表、实时画面预览和继续对话），为工作区 agent 注册 `harness` MCP 服务器，并提供启动宿主、打开 app 以及在当前工作区新终端中打开终端对话的命令。先装好 The Harness 和 `mcp-server` 包。
 
 ## Claude Code 和 Codex 作为子 agent
 
