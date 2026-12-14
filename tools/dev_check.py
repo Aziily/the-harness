@@ -30,6 +30,7 @@ CLEAN_PACKAGES: tuple[str, ...] = (
     "acp",
     "browser",
     "computer",
+    "dingtalk",
     "discord",
     "email",
     "eval",

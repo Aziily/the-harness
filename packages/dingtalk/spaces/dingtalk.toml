@@ -1,0 +1,41 @@
+line = "A DingTalk bot: private messages and group mentions over Stream Mode"
+entry = "harness_dingtalk.space:main"
+
+[channel]
+name = { en = "DingTalk", zh = "钉钉" }
+about = { en = "A DingTalk enterprise bot in Stream Mode", zh = "使用 Stream 模式的钉钉企业机器人" }
+serve = ["--config", "{config}"]
+
+[[channel.fields]]
+id = "client_id"
+kind = "secret"
+env = "DINGTALK_CLIENT_ID"
+required = true
+label = { en = "Client ID", zh = "Client ID" }
+
+[[channel.fields]]
+id = "client_secret"
+kind = "secret"
+env = "DINGTALK_CLIENT_SECRET"
+required = true
+label = { en = "Client secret", zh = "Client Secret" }
+
+[[channel.fields]]
+id = "allowed_senders"
+kind = "text"
+label = { en = "Private sender IDs", zh = "私聊发送者 ID" }
+help = { en = "Comma-separated; * trusts the app’s entire visibility scope", zh = "逗号分隔；* 信任应用可见范围内的所有人" }
+
+[[channel.fields]]
+id = "allowed_groups"
+kind = "text"
+label = { en = "Group conversation IDs", zh = "群会话 ID" }
+help = { en = "Comma-separated; * enables mentions in all groups the bot is in", zh = "逗号分隔；* 接收机器人所在所有群的 @ 消息" }
+
+[channel.login]
+text = { en = "Enable Stream Mode for the bot in DingTalk Open Platform and publish the app.", zh = "在钉钉开放平台为机器人启用 Stream 模式，然后发布应用。" }
+online = "dingtalk.online"
+
+[channel.messages]
+event = "dingtalk.message"
+reply = "dingtalk.reply"

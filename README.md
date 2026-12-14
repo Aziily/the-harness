@@ -146,6 +146,7 @@ Capabilities outside the lightweight core ship as packages that install automati
 | [app](https://harness.lmms-lab.com/packages/app/) | The Harness app: the chats, the calendar and the settings of every identity, in a page of the session host |
 | [browser](https://harness.lmms-lab.com/packages/browser/) | Search and browse the web in a background browser |
 | [computer](https://harness.lmms-lab.com/packages/computer/) | Control a computer: its desktop, its applications in the background, displays of its own |
+| [dingtalk](https://harness.lmms-lab.com/packages/dingtalk/) | A DingTalk bot channel for private messages and group mentions in Stream Mode |
 | [discord](https://harness.lmms-lab.com/packages/discord/) | A Discord Bot channel with Gateway WebSocket events, owner binding, pairing and guild channel/thread policies |
 | [email](https://harness.lmms-lab.com/packages/email/) | An email space for IMAP notifications, mailbox actions, drafts and explicit SMTP sends |
 | [eval](https://harness.lmms-lab.com/packages/eval/) | Evaluate the agent: experiments over tasks and seeds, their suites, locks, run pages and self-improvement |
