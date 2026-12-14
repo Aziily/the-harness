@@ -32,7 +32,9 @@ const KINDS = [['task', '任务', 'Task'], ['reminder', '提醒', 'Reminder'], [
 
 let app = null
 let anchor = startOfDay(new Date()), view = prefs.get('calendar.view', 'week')
-let entries = [], loaded = false, broken = null, pausedOwn = false
+let entries = [], loaded = false, broken = null, pausedOwn = null, loadVersion = 0
+// identities whose change of autonomous mode is on its way; kept when the calendar opens again
+const savingOwn = new Set()
 let pop = null // the small box that is open: quick create, or an entry's card
 let chosen = null // the entry the keyboard acts on
 let undo = null // how to take the last change back
@@ -96,6 +98,7 @@ const stretch = () => { const [from, to] = range(); return { from: from.toISOStr
 // ── the frame ──
 export async function open(given) {
     app = given
+    ++loadVersion; pausedOwn = null
     loaded = false; broken = null; chosen = null; query = ''; found = null
     const host = $('.pc')
     host.innerHTML = `
@@ -104,7 +107,7 @@ export async function open(given) {
     <fieldset class="pc-cals"><legend>${tt('筛选', 'Filters')}</legend>
       ${[['owner', tt('计划任务', 'Scheduled')], ['own', tt('自主运行', 'Autonomous')], ['learn', tt('学习', 'Learning')], ['sleep', tt('暂停 / 休眠', 'Paused / Asleep')]]
         .map(([k, n]) => `<label class="${k}"><input type="checkbox" data-cal="${k}"${SHOW[k] ? ' checked' : ''}><i></i><span>${n}</span></label>`).join('')}</fieldset>
-    <div class="pc-own"><label><input type="checkbox" data-own><span>${tt('自主执行', 'Autonomous mode')}</span></label></div>
+    <div class="pc-own"><label><input type="checkbox" data-own disabled><span>${tt('自主执行', 'Autonomous mode')}</span></label></div>
     <div class="pc-budget"><b>${tt('今日自主预算', "Today's budget")}</b><div class="ubar"><i></i></div><small></small></div>
   </div>
   ${sashHtml('calendar')}
@@ -126,12 +129,23 @@ export async function open(given) {
             onChange: (val) => { view = val; prefs.set('calendar.view', view); load() },
         })
     }
-    host.querySelector('[data-own]').onchange = async (e) => {
-        const r = await post('/api/agent/calendar', { identity: app.identity.id, action: e.target.checked ? 'resume_own' : 'pause_own', ...stretch() })
-        if (!r.ok) { e.target.checked = !e.target.checked; return said(r) }
-        pausedOwn = !!r.data.paused_own
-        if (Array.isArray(r.data.entries)) { entries = r.data.entries; draw() }
-        toast(pausedOwn ? tt('已暂停自主运行；你的消息与 @ 提及仍正常响应。', 'Autonomous mode paused; direct messages and mentions continue.') : tt('已恢复自主运行。', 'Autonomous mode resumed.'))
+    const own = host.querySelector('[data-own]')
+    showOwn()
+    own.onchange = async () => {
+        const identity = app.identity.id
+        if (savingOwn.has(identity) || pausedOwn === null) return showOwn()
+        const on = own.checked
+        savingOwn.add(identity)
+        ++loadVersion
+        showOwn()
+        const r = await post('/api/agent/own', { identity, on })
+        savingOwn.delete(identity)
+        if (app.identity.id !== identity) return
+        if (r.ok) pausedOwn = r.data.paused_own
+        showOwn()
+        if (!r.ok) said(r)
+        else toast(pausedOwn ? tt('已暂停自主运行；你的消息与 @ 提及仍正常响应。', 'Autonomous mode paused; direct messages and mentions continue.') : tt('已恢复自主运行。', 'Autonomous mode resumed.'))
+        if (app.view === 'calendar') await load()
     }
     const find = host.querySelector('.pc-find')
     let asking = null
@@ -151,15 +165,27 @@ export async function open(given) {
 }
 
 export async function load(quiet = false) {
+    const version = ++loadVersion
+    const identity = app.identity.id
     const asked = `${view}/${anchor.getTime()}`
     const got = await get('/api/agent/calendar', { identity: app.identity.id, ...stretch() })
-    if (asked !== `${view}/${anchor.getTime()}` || app.view !== 'calendar') return
+    if (version !== loadVersion || identity !== app.identity.id || asked !== `${view}/${anchor.getTime()}` || app.view !== 'calendar') return
     if (!got) { if (!loaded || !quiet) { broken = failed.get('/api/agent/calendar'); draw() } return }
     broken = null; loaded = true
-    entries = got.entries || []; pausedOwn = !!got.paused_own
+    entries = got.entries || []
+    if (!savingOwn.has(identity)) pausedOwn = typeof got.paused_own === 'boolean' ? got.paused_own : null
     if (!quiet || (!dragging && !pop && !document.activeElement?.closest('.pc-group'))) draw()
 }
 export const refresh = () => load()
+
+// The switch of the calendar on screen, whichever opening drew it: off and waiting until the
+// mode is read, and while a change of it is on its way.
+function showOwn() {
+    const own = $('.pc [data-own]'); if (!own) return
+    own.indeterminate = pausedOwn === null
+    own.disabled = pausedOwn === null || savingOwn.has(app.identity.id)
+    own.checked = pausedOwn === false
+}
 
 // One change of the calendar: the host answers with the stretch after it and what it made of
 // the entry. `back`: how to take it back (said with "Undo", and done by z).
@@ -208,7 +234,7 @@ function draw() {
     $$('.pc-views button', host).forEach((b) => b.setAttribute('aria-checked', b.dataset.arg === view))
     const viewSel = host.querySelector('.pc-views-sel')
     if (viewSel) viewSel.value = view
-    host.querySelector('[data-own]').checked = !pausedOwn
+    showOwn()
     const body = host.querySelector('.pc-body')
     body.className = `pc-body v-${query ? 'find' : view}`
     if (broken) { body.innerHTML = problem(broken, { title: tt('日历加载失败', 'Calendar could not be loaded'), retry: 'cal-refresh' }); return }

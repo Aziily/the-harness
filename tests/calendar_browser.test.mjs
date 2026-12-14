@@ -89,11 +89,102 @@ try {
 } catch (err) { $('#result').textContent = 'FAIL: ' + err.message }
 </script>`
 
-test('calendar burst opens a navigable list and searchable details in Chromium', { skip: !chrome && 'Set HARNESS_TEST_CHROME to an installed Chromium executable' }, async () => {
+// The host answers each read and write only when the page says so, so the order is the test's.
+const autonomyFixture = `<!doctype html><html lang="en"><meta charset="utf-8">
+<link rel="stylesheet" href="/app.css">
+<div class="app" data-view="calendar"><div class="pc"></div></div><output id="result">RUNNING</output>
+<script type="module">
+import * as calendar from '/js/calendar.js'
+import { setLanguage } from '/js/i18n.js'
+const $ = (s) => document.querySelector(s)
+const check = (condition, message) => { if (!condition) throw new Error(message) }
+const settle = () => new Promise((resolve) => setTimeout(resolve, 50))
+const held = () => { let answer; const promise = new Promise((resolve) => { answer = resolve }); return { promise, answer } }
+const week = (paused) => ({ entries: [], paused_own: paused })
+try {
+    setLanguage('en')
+    const reads = [], writes = []
+    window.fetch = async (url, init = {}) => {
+        const path = new URL(url, location.href).pathname
+        if (path === '/api/agent/calendar') { const r = held(); reads.push(r); return Response.json(await r.promise) }
+        if (path === '/api/agent/own') { const w = held(); writes.push({ body: JSON.parse(init.body), ...w }); return Response.json(...await w.promise) }
+        return Response.json({})
+    }
+    const app = { view: 'calendar', identity: { id: 'fixture' } }
+    calendar.actions(app, { blocked: () => false })
+    let opening = calendar.open(app)
+    await settle()
+    let own = $('[data-own]')
+    check(own.disabled && own.indeterminate, 'switch waits for the first read')
+    reads.at(-1).answer(week(false))
+    await opening
+    check(!own.disabled && !own.indeterminate && own.checked, 'switch shows the mode it read')
+
+    calendar.refresh()
+    await settle()
+    const older = reads.at(-1)
+    own.click()
+    await settle()
+    check(writes.length === 1 && writes[0].body.on === false && writes[0].body.identity === 'fixture', 'one write asks to pause')
+    check(own.disabled, 'switch waits while the write is on its way')
+    older.answer(week(false))
+    await settle()
+    check(own.disabled, 'a read sent before the write does not end the wait')
+
+    opening = calendar.open(app)
+    await settle()
+    reads.at(-1).answer(week(false))
+    await opening
+    own = $('[data-own]')
+    check(own.disabled, 'switch still waits for the write after the calendar opens again')
+    own.click()
+    await settle()
+    check(writes.length === 1, 'no second write while the first is on its way')
+
+    writes[0].answer([{ paused_own: true }])
+    await settle()
+    own = $('[data-own]')
+    check(!own.disabled && !own.checked, 'switch shows the written mode in the reopened calendar')
+    reads.at(-1).answer(week(true))
+    await settle()
+    own = $('[data-own]')
+    check(!own.disabled && !own.checked, 'the read after the write agrees')
+
+    own.click()
+    await settle()
+    check(writes.length === 2 && writes[1].body.on === true && own.disabled, 'a second change writes once the first is done')
+    writes[1].answer([{ error: 'Host refused' }, { status: 500 }])
+    await settle()
+    own = $('[data-own]')
+    check(!own.disabled && !own.checked, 'a refused write leaves the mode it had')
+    check([...document.querySelectorAll('.toast.error')].some((t) => t.textContent.includes('Host refused')), 'a refused write says why')
+    reads.at(-1).answer(week(true))
+    await settle()
+
+    own.click()
+    await settle()
+    check(writes.length === 3 && writes[2].body.identity === 'fixture', 'the change is written for this identity')
+    app.identity = { id: 'other' }
+    opening = calendar.open(app)
+    await settle()
+    reads.at(-1).answer(week(true))
+    await opening
+    own = $('[data-own]')
+    check(!own.disabled && !own.checked, "another identity's switch does not wait for this one's write")
+    writes[2].answer([{ paused_own: false }])
+    await settle()
+    own = $('[data-own]')
+    check(!own.disabled && !own.checked, "this identity's answer leaves the other's switch as it was")
+    $('#result').textContent = 'PASS'
+} catch (err) { $('#result').textContent = 'FAIL: ' + err.message }
+</script>`
+
+// Serves `page` with the app's styles and modules and returns what it wrote into #result.
+async function inChromium(page) {
     const profile = await mkdtemp(join(tmpdir(), 'harness-calendar-'))
     const server = createServer(async (req, res) => {
         const path = new URL(req.url, 'http://localhost').pathname
-        if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(fixture)
+        if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
         if (path !== '/app.css' && !/^\/js\/[a-z0-9-]+\.js$/.test(path)) return res.writeHead(404).end()
         try {
             const data = await readFile(new URL(path.slice(1), staticRoot))
@@ -112,10 +203,21 @@ test('calendar burst opens a navigable list and searchable details in Chromium',
         })
         assert.equal(result.code, 0, result.stderr)
         const state = /<output id="result">(.*?)<\/output>/.exec(result.stdout)?.[1]
-        assert.equal(state, 'PASS', state === undefined ? result.stderr : undefined)
+        assert.notEqual(state, undefined, result.stderr)
+        return state
     } finally {
         server.closeAllConnections()
         await new Promise((resolve) => server.close(resolve))
         await rm(profile, { recursive: true, force: true, maxRetries: 3 })
     }
+}
+
+const skip = !chrome && 'Set HARNESS_TEST_CHROME to an installed Chromium executable'
+
+test('calendar burst opens a navigable list and searchable details in Chromium', { skip }, async () => {
+    assert.equal(await inChromium(fixture), 'PASS')
+})
+
+test('autonomous switch waits for its mode and for a change on its way, across reopening', { skip }, async () => {
+    assert.equal(await inChromium(autonomyFixture), 'PASS')
 })
