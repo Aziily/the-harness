@@ -566,10 +566,10 @@ class AffinityReservoirExampleTests(unittest.TestCase):
         self.assertEqual(len(model2.calls), 0)
 
     def test_05_real_github_watched_notification_payload_without_files(self):
-        """Real `packages/github` watched-repo notifications carry title/author/draft/labels/body
-        without `files` or `additions`/`deletions`. Verify correlated PRs coalesce via body paths,
-        domain terms, and `#ref` links while unrelated same-author PRs sharing PR-template
-        boilerplate stay isolated."""
+        """Real `packages/github` watched-repo notifications carry title/author/draft/labels/body,
+        never `additions`/`deletions`, and no `files` for issues or when a pull request's files
+        call is capped or fails. Verify correlated PRs coalesce via body paths, domain terms, and
+        `#ref` links while unrelated same-author PRs sharing PR-template boilerplate stay isolated."""
         ns = runpy.run_path(str(PROGRAM_PATH))
         evaluate_reservoir = ns["evaluate_reservoir"]
 

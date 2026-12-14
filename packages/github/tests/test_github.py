@@ -22,7 +22,8 @@ class FakeGh:
     def __init__(self):
         self.rows, self.calls, self.comments, self.read = [], [], [], []
         self.repo_issues: dict[str, list[dict]] = {}
-        self.pr_files: dict[tuple[str, int], list[dict]] = {}
+        self.pr_files: dict[tuple[str, int], Any] = {}         # a non-list stands for a body that is not JSON
+        self.files_failing: dict[tuple[str, int], tuple[str, str]] = {}
         self.pr_reviews: dict[tuple[str, int], list[dict]] = {}
         self.pr_review_comments: dict[tuple[str, int], list[dict]] = {}
         self.issue_comments: dict[tuple[str, int], list[dict]] = {}
@@ -137,11 +138,22 @@ class FakeGh:
             )
             return {}, found[(page - 1) * github.PAGE:page * github.PAGE]
         if first.startswith("repos/") and "/pulls/" in first and "/files" in first:
-            path_part = first.split("?", 1)[0]
+            path_part, _, qs = first.partition("?")
+            query = dict(urllib.parse.parse_qsl(qs))
             rest = path_part[len("repos/"):]
             repo, tail = rest.split("/pulls/", 1)
             number = int(tail.split("/", 1)[0])
-            return {}, list(self.pr_files.get((repo, number), ()))
+            if (repo, number) in self.files_failing:
+                raise github.GhError(*self.files_failing[(repo, number)])
+            found = self.pr_files.get((repo, number), [])
+            if not isinstance(found, list):
+                return {}, found
+            per_page, page = int(query.get("per_page", 30)), int(query.get("page", 1))
+            headers = {}
+            if len(found) > page * per_page:
+                headers["link"] = (f'<https://api.github.com/repositories/1/pulls/{number}/files?per_page={per_page}'
+                                   f'&page={page + 1}>; rel="next"')
+            return headers, list(found[(page - 1) * per_page:page * per_page])
         if first.startswith("repos/") and "/pulls/" in first and "/reviews" in first:
             path_part = first.split("?", 1)[0]
             rest = path_part[len("repos/"):]
@@ -253,6 +265,29 @@ class World:
 
 def run(coro):
     return asyncio.run(coro)
+
+
+class Polls:
+    """The space without a listener: `poll()` is one poll as run_notifications takes it, and
+    gives the `github.notification` payloads it recorded."""
+
+    def __init__(self, repos="acme/app", wake="pulls_and_issues"):
+        self.gh = FakeGh()
+        self.space = github.GitHubSpace(settings=github.Settings(None), wake=wake, repos=repos, gh=self.gh,
+                                        clock=lambda: datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc))
+        self.told = 0
+        self.poll()  # the first poll only marks where it starts
+
+    def poll(self) -> list[dict]:
+        rows, _ = self.space._take()
+        for row in rows:
+            self.space._record(row)
+        payloads = [e["data"] for e in self.space.space.store.read() if e["type"] == "github.notification"]
+        new, self.told = payloads[self.told:], len(payloads)
+        return new
+
+    def files_calls(self) -> list[str]:
+        return [args[0] for args, _ in self.gh.calls if "/files" in args[0]]
 
 
 class Arriving(unittest.TestCase):
@@ -417,7 +452,8 @@ class Arriving(unittest.TestCase):
                 self.assertEqual(len(read_out.result["body"]), len(long_body))
 
                 # Simultaneous /notifications + repos/{repo}/issues update in one poll emits once,
-                # preserves notification reason/thread, and merges watched metadata at zero extra API calls.
+                # preserves notification reason/thread, and merges watched metadata from the listing
+                # plus the pull request's one changed-files call.
                 calls_before = len(w.gh.calls)
                 w.gh.notify(
                     88, reason="review_requested", kind="PullRequest", title="Stacked follow-up",
@@ -437,7 +473,8 @@ class Arriving(unittest.TestCase):
                     (88, "review_requested", "carol", True, ["ui"], "Stacked on #87."),
                 )
                 new_calls = [c[0][0] for c in w.gh.calls[calls_before:]]
-                self.assertFalse(any("/pulls/88" in q or "/issues/88" in q for q in new_calls), new_calls)
+                self.assertEqual([q for q in new_calls if "/pulls/88" in q or "/issues/88" in q],
+                                 [f"repos/acme/app/pulls/88/files?per_page={github.EVENT_FILES_MAX}"], new_calls)
 
                 mr = await w.agent.act("github.mark_read", d3["message"])
                 self.assertIs(mr.end, End.DONE)
@@ -450,6 +487,98 @@ class Arriving(unittest.TestCase):
             cfg.write_text(json.dumps({"identity": "default", "repos": "acme/app"}), encoding="utf-8")
             space = github.GitHubSpace(settings=github.Settings(cfg), gh=FakeGh())
             self.assertEqual(space.repos, ("acme/app",))
+
+
+class ChangedFiles(unittest.TestCase):
+    FILES_CALL = f"files?per_page={github.EVENT_FILES_MAX}"
+
+    def test_a_watched_pull_request_carries_its_changed_paths_and_an_issue_makes_no_files_call(self):
+        async def go():
+            async with World(wake="pulls_and_issues", repos="acme/app") as w:
+                w.gh.open_item("acme/app", 42, kind="PullRequest", title="Stream parser",
+                               updated="2026-12-01T10:00:00Z", author="alice",
+                               files=[{"filename": "src/parser.py", "additions": 1200, "deletions": 300},
+                                      {"filename": "tests/test_parser.py", "additions": 40, "deletions": 0}])
+                w.gh.open_item("acme/app", 43, kind="Issue", title="Crash on empty input",
+                               updated="2026-12-01T10:01:00Z", author="bob")
+                by_num = {e["data"]["number"]: e["data"] for e in (await w.arrived(1), await w.arrived(2))}
+                pr, issue = by_num[42], by_num[43]
+                self.assertEqual(pr["files"], ["src/parser.py", "tests/test_parser.py"])
+                self.assertNotIn("files_truncated", pr)
+                for key in ("additions", "deletions"):
+                    self.assertNotIn(key, pr, "line counts are not on the event")
+                self.assertNotIn("files", issue)
+                queried = [args[0] for args, _ in w.gh.calls]
+                self.assertEqual([q for q in queried if "/files" in q], [f"repos/acme/app/pulls/42/{self.FILES_CALL}"])
+                self.assertFalse(any("/issues/43" in q or "/pulls/43" in q for q in queried), queried)
+        run(go())
+
+    def test_a_failing_files_call_still_tells_the_update_without_files(self):
+        p = Polls()
+        p.gh.open_item("acme/app", 51, title="Not JSON", updated="2026-12-01T10:00:00Z", files=[{"filename": "a.py"}])
+        p.gh.pr_files[("acme/app", 51)] = "<html>unicorn</html>"
+        p.gh.open_item("acme/app", 52, title="Gone", updated="2026-12-01T10:01:00Z", files=[{"filename": "b.py"}])
+        p.gh.files_failing[("acme/app", 52)] = ("gh.failed", "gh: Not Found (HTTP 404)")
+        p.gh.open_item("acme/app", 53, title="After it", updated="2026-12-01T10:02:00Z", files=[{"filename": "c.py"}])
+        told = p.poll()
+        self.assertEqual([e["number"] for e in told], [51, 52, 53], "no update is dropped")
+        self.assertEqual([e.get("files") for e in told], [None, None, None])
+        self.assertEqual(p.files_calls(), [f"repos/acme/app/pulls/51/{self.FILES_CALL}",
+                                           f"repos/acme/app/pulls/52/{self.FILES_CALL}"],
+                         "a failed call ends this poll's files calls")
+        p.gh.open_item("acme/app", 53, title="After it", updated="2026-12-01T10:05:00Z", files=[{"filename": "c.py"}])
+        self.assertEqual([e.get("files") for e in p.poll()], [["c.py"]], "the next poll calls again")
+
+    def test_changed_paths_are_bounded_and_files_calls_are_capped_per_poll(self):
+        p = Polls()
+        many = [{"filename": f"src/m{i:03d}.py"} for i in range(github.EVENT_FILES_MAX + 30)]
+        p.gh.open_item("acme/app", 60, title="Wide rename", updated="2026-12-01T10:00:00Z", files=many)
+        p.gh.open_item("acme/app", 61, title="Odd paths", updated="2026-12-01T10:01:00Z")
+        p.gh.pr_files[("acme/app", 61)] = [{"filename": "docs/a\x00b\x1b\x7f.md\n"},
+                                           {"filename": "src/" + "x" * 400 + ".py"},
+                                           {"filename": "\t"}, {"path": "no-filename.py"}, "not-a-dict.py"]
+        wide, odd = p.poll()
+        self.assertEqual(wide["files"], [f["filename"] for f in many[:github.EVENT_FILES_MAX]])
+        self.assertIs(wide["files_truncated"], True)
+        self.assertEqual((odd["files"], odd["files_truncated"]), (["docs/ab.md"], True))
+
+        burst = github.FILES_CALLS_PER_POLL + 3
+        for n in range(burst):
+            p.gh.open_item("acme/app", 100 + n, title=f"Change {n}", updated=f"2026-12-01T11:{n:02d}:00Z",
+                           files=[{"filename": f"src/f{n}.py"}])
+        calls_before = len(p.files_calls())
+        told = p.poll()
+        self.assertEqual([e["number"] for e in told], [100 + n for n in range(burst)], "past the cap they still arrive")
+        self.assertEqual(len(p.files_calls()) - calls_before, github.FILES_CALLS_PER_POLL)
+        self.assertEqual([e.get("files") for e in told],
+                         [[f"src/f{n}.py"] for n in range(github.FILES_CALLS_PER_POLL)] + [None] * 3)
+        p.gh.open_item("acme/app", 112, title="Change 12", updated="2026-12-01T12:00:00Z",
+                       files=[{"filename": "src/f12.py"}])
+        self.assertEqual([e.get("files") for e in p.poll()], [["src/f12.py"]], "each poll has its own budget")
+
+    def test_a_watched_pull_request_notification_carries_files_from_one_shared_call(self):
+        p = Polls()
+        p.gh.notify(88, reason="review_requested", title="Stacked follow-up", updated="2026-12-01T10:05:00Z")
+        p.gh.open_item("acme/app", 88, title="Stacked follow-up", updated="2026-12-01T10:05:00Z", author="carol",
+                       files=[{"filename": "src/auth.py"}])
+        p.gh.notify(90, reason="mention", title="Elsewhere", updated="2026-12-01T10:06:00Z", repo="other/lib")
+        told = p.poll()
+        self.assertEqual([(e["repo"], e["number"], e["reason"]) for e in told],
+                         [("acme/app", 88, "review_requested"), ("other/lib", 90, "mention")])
+        self.assertEqual((told[0]["author"], told[0]["files"]), ("carol", ["src/auth.py"]))
+        self.assertNotIn("files", told[1], "a pull request outside watched repositories makes no files call")
+        self.assertEqual(p.files_calls(), [f"repos/acme/app/pulls/88/{self.FILES_CALL}"])
+
+        # A notification and a later repository update of the same pull request in one poll: both
+        # are told, and both carry the paths of the one call.
+        p.gh.notify(88, reason="mention", title="Stacked follow-up", updated="2026-12-01T10:10:00Z")
+        p.gh.open_item("acme/app", 88, title="Stacked follow-up", updated="2026-12-01T10:12:00Z", author="carol",
+                       files=[{"filename": "src/auth.py"}, {"filename": "src/session.py"}])
+        told = p.poll()
+        self.assertEqual([(e["reason"], e["files"]) for e in told],
+                         [("mention", ["src/auth.py", "src/session.py"]),
+                          ("watched", ["src/auth.py", "src/session.py"])])
+        self.assertEqual(len(p.files_calls()), 2)
 
 
 class Acting(unittest.TestCase):

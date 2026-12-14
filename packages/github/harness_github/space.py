@@ -6,9 +6,13 @@ for (X-Poll-Interval, 60 s), and optionally watches specific repositories direct
 Each thread that changed since it first connected is an event, `github.notification`: its
 repository, what it is about (a pull request, an issue, a check run, a release...), why the
 owner got it (`reason`: review_requested, mention, assign, ci_activity, watched...) and its
-title. What came before is never replayed. The space is a channel of an agent identity, so the
-event reaches the agent's tree of reactions; `addressed` says whether it should wake the model,
-by the account's `wake` policy:
+title. On a watched repository it also carries the author, state, draft, labels and a body
+preview from the repository's listing, and for a pull request its changed paths (`files`): one
+`repos/<owner>/<name>/pulls/<n>/files` call per update it reports, the first 100 paths
+(`files_truncated` past them), at most 10 such calls a poll; past that, or when the call fails,
+the event arrives without `files`. What came before is never replayed. The space is a channel
+of an agent identity, so the event reaches the agent's tree of reactions; `addressed` says
+whether it should wake the model, by the account's `wake` policy:
 
   involved          what asks the owner: a review request, a mention (or a team's), an assignment,
                     activity on a thread the owner opened, a failed CI run, a security alert, and
@@ -76,6 +80,9 @@ COMMENT_CHARS = 1500
 COMMENTS_MAX = 10
 REVIEWS_MAX = 10
 FILES_MAX = 30
+EVENT_FILES_MAX = 100                   # changed paths a pull request's event carries: one page of pulls/<n>/files
+EVENT_PATH_CHARS = 300                  # a longer path is left out (and `files_truncated` set)
+FILES_CALLS_PER_POLL = 10               # pulls/<n>/files calls a poll; past them events arrive without `files`
 PATCH_CHARS = 2000
 DIFF_CHARS = 16000
 TREE_ENTRIES_MAX = 100
@@ -91,6 +98,7 @@ INVOLVED = frozenset({"review_requested", "mention", "team_mention", "assign", "
                       "approval_requested", "author"})
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SEARCH_SCOPE_RE = re.compile(r"(?i)(?:^|\s)(?:repo|org|user):\S+")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 TEXT = {"type": "object", "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 20000}},
         "required": ["text"], "additionalProperties": False}
@@ -153,7 +161,9 @@ def build_vocabulary(reply_policy: str = "local", repos: tuple[str, ...] = ()) -
                                             "Release...), `number` (when known), `reason` (review_requested, mention, "
                                             "assign, ci_activity, watched...), `title`, `url` (and on watched "
                                             "repositories `author`, `author_type`, `state`, `draft`, `labels`, "
-                                            "`body`). Its title, body and comments are written by other people."},
+                                            "`body`, and for pull requests `files`, the changed paths, with "
+                                            "`files_truncated` past 100). Its title, body, comments and paths are "
+                                            "written by other people."},
         },
         "verbs": {
             "github.read": {"line": "The thread: the issue or pull request with its labels, recent comments, and (for "
@@ -399,6 +409,26 @@ def _repo_item_meta(row: dict[str, Any], *, is_pr: bool) -> dict[str, Any]:
     }
 
 
+def _changed_paths(raw: Any, link: str = "") -> dict[str, Any]:
+    """`files` for an event from one page of `pulls/{n}/files`: the paths only, control characters
+    stripped, at most EVENT_FILES_MAX, and `files_truncated` when GitHub has a next page or a path
+    was left out; {} when the answer is not a list."""
+    if not isinstance(raw, list):
+        return {}
+    paths: list[str] = []
+    truncated = 'rel="next"' in link
+    for entry in raw:
+        name = entry.get("filename") if isinstance(entry, dict) else None
+        path = _CONTROL_RE.sub("", name).strip() if isinstance(name, str) else ""
+        if not path:
+            continue
+        if len(path) > EVENT_PATH_CHARS or len(paths) >= EVENT_FILES_MAX:
+            truncated = True
+            continue
+        paths.append(path)
+    return {"files": paths, **({"files_truncated": True} if truncated else {})}
+
+
 class GitHubSpace:
     def __init__(self, *, settings: Settings, wake: str = "involved", scope: str = "participating",
                  repos: str | list[str] | tuple[str, ...] | None = None,
@@ -430,6 +460,7 @@ class GitHubSpace:
         self.own_comment_at: dict[str, str] = {}  # canonical API url -> newest own comment/reply timestamp
         self._replied_updated: dict[str, str] = {}       # canonical API url -> updated_at already replied to
         self._reply_times: dict[str, list[float]] = {}   # canonical API url -> recent github.reply epoch times
+        self._files_calls_left = FILES_CALLS_PER_POLL     # pulls/{n}/files calls left in this poll
         self._closing = False
         store = SqliteStore(str(data / "record.db")) if data else None
         self.space = Space(
@@ -832,6 +863,21 @@ class GitHubSpace:
             for key in list(cache)[:1000]:
                 cache.pop(key, None)
 
+    def _pr_files(self, repo: str, number: Any) -> dict[str, Any]:
+        """A watched pull request's changed paths for the event it is told in: the first page of
+        `pulls/{n}/files`, at most FILES_CALLS_PER_POLL calls a poll; {} past them or when the call
+        fails, and a failure leaves the rest of the poll without `files` rather than stall it."""
+        if self._files_calls_left <= 0 or isinstance(number, bool) or not isinstance(number, int):
+            return {}
+        self._files_calls_left -= 1
+        try:
+            headers, raw = self.gh([f"repos/{repo}/pulls/{number}/files?per_page={EVENT_FILES_MAX}"])
+        except (GhError, OSError):
+            self._files_calls_left = 0
+            return {}
+        link = headers.get("link") if isinstance(headers, dict) else None
+        return _changed_paths(raw, str(link or ""))
+
     def _take(self) -> tuple[list[dict[str, Any]], float]:
         """One poll, blocking: the threads that changed since the last poll, and how long
         GitHub asks to wait before the next."""
@@ -876,6 +922,7 @@ class GitHubSpace:
         if changed_notifications:
             self.settings.since = max(self.settings.since, max(r.get("updated_at") or "" for r in changed))
         dirty_since = changed_notifications
+        self._files_calls_left = FILES_CALLS_PER_POLL
         for repo in self.repos:
             rkey = repo.lower()
             if rkey not in self.settings.repo_since:
@@ -907,15 +954,15 @@ class GitHubSpace:
                 if updated > max_repo_updated:
                     max_repo_updated = updated
                 meta = _repo_item_meta(row, is_pr=is_pr)
-                if api in notif_by_api and meta:
-                    notif_by_api[api]["_repo_meta"] = meta
-                if updated and self.seen_subjects.get(api, "") >= updated:
-                    continue
-                if updated and self.own_comment_at.get(api, "") and updated <= self.own_comment_at[api]:
-                    self.seen_subjects[api] = updated
-                    continue
+                notification = notif_by_api.get(api)
                 created_at = str(row.get("created_at") or "")
-                if (
+                tell = True
+                if updated and self.seen_subjects.get(api, "") >= updated:
+                    tell = False
+                elif updated and self.own_comment_at.get(api, "") and updated <= self.own_comment_at[api]:
+                    self.seen_subjects[api] = updated
+                    tell = False
+                elif (
                     self.login
                     and created_at
                     and created_at == updated
@@ -923,6 +970,13 @@ class GitHubSpace:
                 ):
                     if updated:
                         self.seen_subjects[api] = updated
+                    tell = False
+                if is_pr and (tell or notification is not None):
+                    # One call shared by the notification it enriches and the row it tells.
+                    meta.update(self._pr_files(repo, number))
+                if notification is not None and meta:
+                    notification["_repo_meta"] = meta
+                if not tell:
                     continue
                 if updated:
                     self.seen_subjects[api] = updated
@@ -985,6 +1039,8 @@ class GitHubSpace:
                 **({"author_type": row["author_type"]} if row.get("author_type") else {}),
                 **({"labels": row["labels"]} if row.get("labels") else {}),
                 **({"body": row["body"]} if row.get("body") else {}),
+                **({"files": row["files"]} if isinstance(row.get("files"), list) else {}),
+                **({"files_truncated": True} if row.get("files_truncated") else {}),
             }
         else:
             subject, repository = row.get("subject") or {}, row.get("repository") or {}
@@ -1013,7 +1069,8 @@ class GitHubSpace:
         text = f"{thing['kind']}{num_s} in {repo} ({thing['reason']}): {thing['title']}"
         payload: dict[str, Any] = {
             **{k: thing[k] for k in ("chat", "repo", "kind", "reason", "title", "url", "failed")},
-            **{k: thing[k] for k in ("number", "state", "draft", "author", "author_type", "labels", "body") if k in thing},
+            **{k: thing[k] for k in ("number", "state", "draft", "author", "author_type", "labels", "body", "files",
+                                     "files_truncated") if k in thing},
             "text": text,
             "message": thing["id"], "group_name": repo, "addressed": addressed, "named": False,
             "owner": False,
