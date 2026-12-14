@@ -57,6 +57,7 @@ _HOST_BRIDGE_TOOL_RE = re.compile(
     r"^(?:default_api:)?(?:mcp[_.:/]+)?harness[-_]host(?:_[0-9a-f]{4,16})?[_.:/]+",
     re.I,
 )
+_HOST_BRIDGE_SERVER_ID_RE = re.compile(r"^harness[-_]host(?:_[0-9a-f]{4,16})?$", re.I)
 _HOST_CONTROL_TOOLS = frozenset({"end_turn_silent"})
 
 _PROCESS_LOCK_GUARD = threading.Lock()
@@ -97,9 +98,14 @@ def is_harness_host_tool(tool_name: str | None, tool_input: Any = None) -> bool:
     if _HOST_BRIDGE_TOOL_RE.match(clean):
         return True
     if isinstance(tool_input, dict):
-        srv = str(tool_input.get("serverName") or tool_input.get("server") or "").strip().lower()
-        if srv in ("harness-host", "harness_host"):
-            return True
+        srv = str(
+            tool_input.get("serverName")
+            or tool_input.get("ServerName")
+            or tool_input.get("server")
+            or ""
+        ).strip().lower()
+        if srv:
+            return bool(_HOST_BRIDGE_SERVER_ID_RE.fullmatch(srv))
     return False
 
 
@@ -111,10 +117,16 @@ def extract_hook_call(payload: Any, *, vendor: str = "") -> tuple[str, dict[str,
     raw_tool = (
         payload.get("tool_name")
         or payload.get("toolName")
+        or payload.get("ToolName")
         or payload.get("tool")
         or payload.get("name")
         or (
-            (tool_call.get("name") or tool_call.get("toolName") or tool_call.get("tool_name"))
+            (
+                tool_call.get("name")
+                or tool_call.get("toolName")
+                or tool_call.get("ToolName")
+                or tool_call.get("tool_name")
+            )
             if tool_call is not None
             else ""
         )
@@ -123,12 +135,12 @@ def extract_hook_call(payload: Any, *, vendor: str = "") -> tuple[str, dict[str,
     tool_name = str(raw_tool).strip()
 
     raw_input: Any = None
-    for key in ("tool_input", "toolInput", "input", "args", "parameters"):
+    for key in ("tool_input", "toolInput", "input", "args", "arguments", "Arguments", "parameters"):
         if key in payload:
             raw_input = payload.get(key)
             break
     if raw_input is None and tool_call is not None:
-        for key in ("args", "input", "tool_input", "toolInput", "arguments", "parameters"):
+        for key in ("args", "input", "tool_input", "toolInput", "arguments", "Arguments", "parameters"):
             if key in tool_call:
                 raw_input = tool_call.get(key)
                 break

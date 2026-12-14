@@ -248,7 +248,7 @@ _LOCAL_PAYLOAD_KEYS = frozenset({
 })
 _LOCAL_FILE_TOOL_KINDS = frozenset({"edit", "write", "write_file", "edit_file", "delete", "read", "read_file"})
 _JSON_TAIL_RE = re.compile(r"\s*[—–-]\s*\{.*$", re.S)
-_GENERIC_VERBS = frozenset({"", "other", "tool", "action", "task step", "acp tool", "mcp"})
+_GENERIC_VERBS = frozenset({"", "other", "tool", "action", "task step", "acp tool", "mcp", "call_mcp_tool", "mcp_tool"})
 
 _GIT_GLOBAL_OPTS = (
     r"(?:\s+(?:"
@@ -408,7 +408,7 @@ _NON_MCP_COLON_PREFIXES = frozenset({
     "grep",
     "think",
 })
-_MCP_SERVER_KEYS = ("server", "serverName", "providerIdentifier", "serverIdentifier")
+_MCP_SERVER_KEYS = ("server", "serverName", "ServerName", "providerIdentifier", "serverIdentifier")
 
 
 def _match_mcp_prefixed_server(text: str) -> str | None:
@@ -443,8 +443,9 @@ def _match_mcp_colon_server(text: str) -> str | None:
 
 def _raw_input_mcp_server(raw_in: dict, *, has_external_tool_name: bool) -> str | None:
     """Extract an ACP wrapper server identifier from `rawInput` (Cursor `providerIdentifier` /
-    Codex `server`/`serverName` envelopes) without trusting arbitrary tool arguments."""
-    if not isinstance(raw_in, dict) or raw_in.get("command"):
+    Codex `server`/`serverName` / Antigravity `ServerName`/`ToolName`/`Arguments` envelopes)
+    without trusting arbitrary tool arguments."""
+    if not isinstance(raw_in, dict) or raw_in.get("command") or raw_in.get("CommandLine"):
         return None
     for key in ("providerIdentifier", "serverIdentifier"):
         val = raw_in.get(key)
@@ -452,11 +453,14 @@ def _raw_input_mcp_server(raw_in: dict, *, has_external_tool_name: bool) -> str 
             return val.strip().lower()
     if has_external_tool_name:
         return None
-    # Codex ACP puts server/serverName in rawInput for generic MCP wrappers (with tool/description)
-    is_codex_envelope = any(k in raw_in for k in ("tool", "toolName", "arguments", "description"))
-    if not is_codex_envelope:
+    # Codex ACP (`server`/`serverName` + `tool`/`toolName`/`arguments`) and Antigravity ACP
+    # (`ServerName` + `ToolName`/`Arguments`) put MCP wrapper fields in `rawInput`.
+    is_mcp_wrapper_envelope = any(
+        k in raw_in for k in ("tool", "toolName", "ToolName", "arguments", "Arguments", "description")
+    )
+    if not is_mcp_wrapper_envelope:
         return None
-    for key in ("server", "serverName"):
+    for key in ("server", "serverName", "ServerName"):
         val = raw_in.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip().lower()

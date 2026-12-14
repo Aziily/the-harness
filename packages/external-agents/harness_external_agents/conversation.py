@@ -35,7 +35,7 @@ from typing import Any
 
 from harness.sdk import Trace, approval, atomic_write, may_be_silent_done_prefix, parse_silent_done, strip_clock_header
 
-from .acp import AcpError, format_acp_notice
+from .acp import AcpError, explicit_acp_mcp_server, format_acp_notice, is_acp_host_bridge_tool
 from .acp_runtime import (
     PEERS,
     SharedAcpPeer,
@@ -179,7 +179,7 @@ def _extract_canonical_input(raw: dict) -> dict:
     """Normalize common ACP / vendor tool-input keys onto canonical Harness skill fields."""
     out = dict(raw)
     sources = [raw]
-    for nested_key in ("arguments", "args", "input", "parameters"):
+    for nested_key in ("arguments", "Arguments", "args", "input", "parameters"):
         nested = raw.get(nested_key)
         if isinstance(nested, dict):
             sources.append(nested)
@@ -782,8 +782,10 @@ class AcpConversationRun:
                         "name",
                         "tool",
                         "toolName",
+                        "ToolName",
                         "server",
                         "serverName",
+                        "ServerName",
                         "providerIdentifier",
                         "serverIdentifier",
                         "kind",
@@ -868,7 +870,7 @@ class AcpConversationRun:
         call_id = str(params.get("toolCallId") or "").strip()
         if call_id:
             elicitation_tool["toolCallId"] = call_id
-        for key in ("server", "serverName", "tool", "name"):
+        for key in ("server", "serverName", "ServerName", "tool", "toolName", "ToolName", "name"):
             val = params.get(key) or meta.get(key)
             if isinstance(val, str) and val.strip():
                 elicitation_tool[key] = val.strip()
@@ -926,14 +928,14 @@ class AcpConversationRun:
     @staticmethod
     def _host_tool_candidates(tool: dict) -> str:
         parts: list[str] = []
-        for k in ("title", "name", "tool", "toolName"):
+        for k in ("title", "name", "tool", "toolName", "ToolName"):
             v = tool.get(k)
             if isinstance(v, str) and v.strip():
                 parts.append(v.strip())
         for nested_key in ("rawInput", "input", "args"):
             nested = tool.get(nested_key)
             if isinstance(nested, dict):
-                for k in ("tool", "toolName", "name", "title"):
+                for k in ("tool", "toolName", "ToolName", "name", "title"):
                     v = nested.get(k)
                     if isinstance(v, str) and v.strip():
                         parts.append(v.strip())
@@ -965,10 +967,10 @@ class AcpConversationRun:
         a redundant outer ACP permission card."""
         if approval.is_builtin_local_tool(tool):
             return False
-        explicit_server = approval.explicit_mcp_server(tool)
+        explicit_server = explicit_acp_mcp_server(tool)
         if explicit_server is not None:
             return approval.is_host_bridge_server(explicit_server)
-        if approval.is_host_bridge_tool(tool):
+        if is_acp_host_bridge_tool(tool):
             return True
         server = self._tool_server
         if server is None:
@@ -977,20 +979,31 @@ class AcpConversationRun:
         if not registered:
             return False
         tokens: list[str] = []
-        for k in ("title", "name", "tool", "toolName"):
+        for k in ("title", "name", "tool", "toolName", "ToolName"):
             v = tool.get(k)
             if isinstance(v, str) and v.strip():
                 tokens.append(v.strip())
         for nested_key in ("rawInput", "input", "args"):
             nested = tool.get(nested_key)
             if isinstance(nested, dict):
-                for k in ("tool", "toolName", "name", "title"):
+                for k in ("tool", "toolName", "ToolName", "name", "title"):
                     v = nested.get(k)
                     if isinstance(v, str) and v.strip():
                         tokens.append(v.strip())
         for raw in tokens:
             cleaned = raw
-            for prefix in ("Run ", "run ", "Call ", "call ", "Tool ", "tool "):
+            for prefix in (
+                "Run MCP Tool ",
+                "run mcp tool ",
+                "MCP Tool ",
+                "mcp tool ",
+                "Run ",
+                "run ",
+                "Call ",
+                "call ",
+                "Tool ",
+                "tool ",
+            ):
                 if cleaned.startswith(prefix):
                     cleaned = cleaned[len(prefix):].strip()
                     break

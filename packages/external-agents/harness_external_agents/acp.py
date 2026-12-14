@@ -39,6 +39,78 @@ def client_capabilities() -> dict:
     }
 
 
+_ACP_GENERIC_MCP_WRAPPERS = frozenset({
+    "",
+    "other",
+    "tool",
+    "action",
+    "task step",
+    "acp tool",
+    "mcp",
+    "call_mcp_tool",
+    "mcp_tool",
+    "end_turn_silent",
+})
+
+
+def explicit_acp_mcp_server(tool_or_request) -> str | None:
+    """Resolve an explicit MCP server name from an ACP tool payload, delegating to core
+    `approval.explicit_mcp_server()` and also recognizing PascalCase `ServerName` /
+    `ToolName` / `Arguments` envelopes (Antigravity ACP) fail-closed even against older
+    core runtimes."""
+    srv = approval.explicit_mcp_server(tool_or_request)
+    if srv is not None:
+        return srv
+    if not isinstance(tool_or_request, dict) or approval.is_builtin_local_tool(tool_or_request):
+        return None
+    found: list[str] = []
+    top_srv = tool_or_request.get("ServerName")
+    if isinstance(top_srv, str) and top_srv.strip():
+        found.append(top_srv.strip().lower())
+    nested = tool_or_request.get("toolCall")
+    if isinstance(nested, dict):
+        nested_srv = explicit_acp_mcp_server(nested)
+        if nested_srv:
+            found.append(nested_srv)
+    has_external_tool = False
+    for key in ("tool", "name"):
+        val = tool_or_request.get(key)
+        if isinstance(val, str) and val.strip():
+            low = val.strip().lower()
+            if low.startswith("default_api:"):
+                low = low[len("default_api:"):]
+            if low not in _ACP_GENERIC_MCP_WRAPPERS and not approval.is_host_bridge_tool(val):
+                has_external_tool = True
+    raw_in = tool_or_request.get("rawInput")
+    if (
+        isinstance(raw_in, dict)
+        and not raw_in.get("command")
+        and not raw_in.get("CommandLine")
+        and not has_external_tool
+        and any(k in raw_in for k in ("tool", "toolName", "ToolName", "arguments", "Arguments", "description"))
+    ):
+        for key in ("ServerName", "serverName", "server"):
+            val = raw_in.get(key)
+            if isinstance(val, str) and val.strip():
+                found.append(val.strip().lower())
+    if not found:
+        return None
+    for candidate in found:
+        if not approval.is_host_bridge_server(candidate):
+            return candidate
+    return found[0]
+
+
+def is_acp_host_bridge_tool(tool_or_request) -> bool:
+    """True when an ACP tool payload targets Harness's own `harness-host` MCP bridge."""
+    if isinstance(tool_or_request, dict) and approval.is_builtin_local_tool(tool_or_request):
+        return False
+    srv = explicit_acp_mcp_server(tool_or_request)
+    if srv is not None:
+        return approval.is_host_bridge_server(srv)
+    return approval.is_host_bridge_tool(tool_or_request)
+
+
 def format_acp_notice(update: dict) -> dict:
     """Normalize an ACP `sessionUpdate == 'notice'` payload for `external_notice` trace events."""
     severity = str(update.get("severity") or "info").strip() or "info"
@@ -532,7 +604,7 @@ class AcpSession(Session):
         if not options:
             reply(None)
             return
-        if self.host_tools and "allow_once" in options and approval.is_host_bridge_tool(tool):
+        if self.host_tools and "allow_once" in options and is_acp_host_bridge_tool(tool):
             reply(options["allow_once"])  # the tool itself asks for what needs the user
             return
         if callable(self.action_guard):

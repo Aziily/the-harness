@@ -90,6 +90,8 @@ FILE_CHARS = 12000
 SEARCH_MAX = 10
 REPLY_WINDOW_SECONDS = 3600.0
 REPLY_BURST_MAX = 3
+PERSISTED_SEEN_MAX = 500
+SELF_ACTIVITY_CHECKS_PER_POLL = 10
 RECENT = 30
 WAKES = ("involved", "pulls_and_issues", "pulls", "issues", "all", "off")
 SCOPES = ("participating", "all")
@@ -284,9 +286,22 @@ def run_gh(args: list[str], *, body: dict | None = None, timeout: float = CALL_S
     return headers, parsed
 
 
+def _str_map(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if k and v}
+
+
+def _tail_map(mapping: dict[str, str], limit: int = PERSISTED_SEEN_MAX) -> dict[str, str]:
+    if len(mapping) <= limit:
+        return dict(mapping)
+    return dict(list(mapping.items())[-limit:])
+
+
 class Settings:
     """The account's configuration and where it left off: identity, `since` (the newest
-    notification time it took, ISO 8601), optional `repos`, and `repo_since` per watched repo."""
+    notification time it took, ISO 8601), optional `repos`, `repo_since` per watched repo,
+    and bounded deduplication / reply watermarks persisted across restarts."""
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -302,6 +317,13 @@ class Settings:
             if isinstance(raw_repo_since, dict)
             else {}
         )
+        self.has_persisted_seen: bool = (
+            isinstance(data.get("seen"), dict) or isinstance(data.get("seen_subjects"), dict)
+        )
+        self.seen: dict[str, str] = _str_map(data.get("seen"))
+        self.seen_subjects: dict[str, str] = _str_map(data.get("seen_subjects"))
+        self.own_comment_at: dict[str, str] = _str_map(data.get("own_comment_at"))
+        self.replied_updated: dict[str, str] = _str_map(data.get("replied_updated"))
 
     def save(self) -> None:
         if not self.path:
@@ -312,6 +334,18 @@ class Settings:
             current["repo_since"] = dict(self.repo_since)
         else:
             current.pop("repo_since", None)
+        if self.since is not None:
+            current["seen"] = _tail_map(self.seen)
+            current["seen_subjects"] = _tail_map(self.seen_subjects)
+            self.has_persisted_seen = True
+        if self.own_comment_at:
+            current["own_comment_at"] = _tail_map(self.own_comment_at)
+        else:
+            current.pop("own_comment_at", None)
+        if self.replied_updated:
+            current["replied_updated"] = _tail_map(self.replied_updated)
+        else:
+            current.pop("replied_updated", None)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -454,13 +488,15 @@ class GitHubSpace:
         self.reason: str | None = None
         self.threads: dict[str, dict[str, Any]] = {}
         self.order: deque[str] = deque(maxlen=RECENT * 10)
-        self.seen: dict[str, str] = {}            # notification thread id -> updated_at last told
-        self.seen_subjects: dict[str, str] = {}   # canonical API url -> newest updated_at last told
-        self.thread_by_api: dict[str, str] = {}   # canonical API url -> notification thread id
-        self.own_comment_at: dict[str, str] = {}  # canonical API url -> newest own comment/reply timestamp
-        self._replied_updated: dict[str, str] = {}       # canonical API url -> updated_at already replied to
-        self._reply_times: dict[str, list[float]] = {}   # canonical API url -> recent github.reply epoch times
-        self._files_calls_left = FILES_CALLS_PER_POLL     # pulls/{n}/files calls left in this poll
+        self.seen: dict[str, str] = dict(settings.seen)                  # notification thread id -> updated_at last told
+        self.seen_subjects: dict[str, str] = dict(settings.seen_subjects) # canonical API url -> newest updated_at last told
+        self.thread_by_api: dict[str, str] = {}                           # canonical API url -> notification thread id
+        self.own_comment_at: dict[str, str] = dict(settings.own_comment_at) # canonical API url -> newest own comment/reply timestamp
+        self._replied_updated: dict[str, str] = dict(settings.replied_updated) # canonical API url -> updated_at already replied to
+        self._reply_times: dict[str, list[float]] = {}                    # canonical API url -> recent github.reply epoch times
+        self._files_calls_left = FILES_CALLS_PER_POLL                     # pulls/{n}/files calls left in this poll
+        self._legacy_boundary_poll: bool = bool(settings.since is not None and not settings.has_persisted_seen)
+        self._self_checks_left: int = SELF_ACTIVITY_CHECKS_PER_POLL
         self._closing = False
         store = SqliteStore(str(data / "record.db")) if data else None
         self.space = Space(
@@ -792,6 +828,8 @@ class GitHubSpace:
             if ts and api:
                 self.own_comment_at[api] = max(self.own_comment_at.get(api, ""), ts)
                 self.seen_subjects[api] = max(self.seen_subjects.get(api, ""), ts)
+                self._sync_settings_caches()
+                self.settings.save()
         link = (made or {}).get("html_url") if isinstance(made, dict) else None
         ctx.emit("github.commented", {"notification": thread["id"], "repo": thread["repo"], "url": link},
                  things=[thread["id"]])
@@ -818,6 +856,8 @@ class GitHubSpace:
         out = await self._post_comment(ctx, thread, ctx.args["text"])
         if updated:
             self._replied_updated[api] = updated
+            self._sync_settings_caches()
+            self.settings.save()
         recent.append(now_ts)
         self._reply_times[api] = recent
         return out
@@ -878,6 +918,84 @@ class GitHubSpace:
         link = headers.get("link") if isinstance(headers, dict) else None
         return _changed_paths(raw, str(link or ""))
 
+    def _sync_settings_caches(self) -> None:
+        self.settings.seen = dict(self.seen)
+        self.settings.seen_subjects = dict(self.seen_subjects)
+        self.settings.own_comment_at = dict(self.own_comment_at)
+        self.settings.replied_updated = dict(self._replied_updated)
+
+    def _latest_external_activity(
+        self,
+        repo: str,
+        *,
+        is_pr: bool,
+        number: Any,
+        row: dict[str, Any],
+        baseline: str,
+    ) -> dict[str, str] | None:
+        """Check whether someone other than `self.login` commented or reviewed a self-authored
+        watched-repository thread after `baseline`. Returns `{actor, actor_type}` or None."""
+        if (
+            self._self_checks_left <= 0
+            or not self.login
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+        ):
+            return None
+        self._self_checks_left -= 1
+        me = self.login.lower()
+        candidates: list[tuple[str, dict[str, Any]]] = []
+
+        def _consider(ts: str, user: Any) -> None:
+            if not isinstance(user, dict):
+                return
+            login = str(user.get("login") or "").strip()
+            if not login or login.lower() == me:
+                return
+            if baseline and ts and ts <= baseline:
+                return
+            candidates.append((ts, user))
+
+        try:
+            comments_count = row.get("comments")
+            if comments_count is None or int(comments_count or 0) > 0:
+                q = f"repos/{repo}/issues/{number}/comments?per_page=30" + (f"&since={baseline}" if baseline else "")
+                _, raw_comments = self.gh([q])
+                if isinstance(raw_comments, list):
+                    for c in raw_comments:
+                        if not isinstance(c, dict) or c.get("body") is None:
+                            continue
+                        ts = str(c.get("updated_at") or c.get("created_at") or "")
+                        _consider(ts, c.get("user"))
+            if is_pr:
+                _, raw_reviews = self.gh([f"repos/{repo}/pulls/{number}/reviews?per_page=20"])
+                if isinstance(raw_reviews, list):
+                    for r in raw_reviews:
+                        if not isinstance(r, dict):
+                            continue
+                        state_u = str(r.get("state") or "").upper()
+                        body_s = str(r.get("body") or "").strip()
+                        if not body_s and state_u not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                            continue
+                        ts = str(r.get("submitted_at") or r.get("updated_at") or "")
+                        _consider(ts, r.get("user"))
+                q_rc = f"repos/{repo}/pulls/{number}/comments?per_page=30" + (f"&since={baseline}" if baseline else "")
+                _, raw_rc = self.gh([q_rc])
+                if isinstance(raw_rc, list):
+                    for c in raw_rc:
+                        if not isinstance(c, dict) or c.get("body") is None:
+                            continue
+                        ts = str(c.get("updated_at") or c.get("created_at") or "")
+                        _consider(ts, c.get("user"))
+        except (GhError, OSError, ValueError, TypeError):
+            self._self_checks_left = 0
+            return None
+
+        if not candidates:
+            return None
+        _, latest_user = max(candidates, key=lambda pair: pair[0])
+        return _user_fields(latest_user, key="actor") or None
+
     def _take(self) -> tuple[list[dict[str, Any]], float]:
         """One poll, blocking: the threads that changed since the last poll, and how long
         GitHub asks to wait before the next."""
@@ -890,8 +1008,12 @@ class GitHubSpace:
             self.settings.since = now_iso
             for repo in self.repos:
                 self.settings.repo_since.setdefault(repo.lower(), now_iso)
+            self._sync_settings_caches()
             self.settings.save()
             return [], self.poll
+        legacy_boundary = self._legacy_boundary_poll
+        self._legacy_boundary_poll = False
+        self._self_checks_left = SELF_ACTIVITY_CHECKS_PER_POLL
         rows, headers = [], {}
         for page in range(1, PAGES + 1):
             query = f"notifications?since={self.settings.since}&per_page={PAGE}&page={page}" + \
@@ -904,13 +1026,21 @@ class GitHubSpace:
         changed: list[dict[str, Any]] = []
         notif_by_api: dict[str, dict[str, Any]] = {}
         changed_notifications = False
+        dirty_since = legacy_boundary
         for row in sorted(rows, key=lambda r: r.get("updated_at") or ""):
             thread, updated = str(row.get("id")), str(row.get("updated_at") or "")
             if self.seen.get(thread) == updated:
                 continue
-            self.seen[thread] = updated
             subject = row.get("subject") or {}
             api = subject.get("url")
+            if legacy_boundary and self.settings.since and updated and updated <= self.settings.since:
+                self.seen[thread] = updated
+                if api:
+                    self.seen_subjects[api] = max(self.seen_subjects.get(api, ""), updated)
+                    self.thread_by_api[api] = thread
+                dirty_since = True
+                continue
+            self.seen[thread] = updated
             if api and updated:
                 self.seen_subjects[api] = max(self.seen_subjects.get(api, ""), updated)
                 self.thread_by_api[api] = thread
@@ -921,7 +1051,7 @@ class GitHubSpace:
             changed_notifications = True
         if changed_notifications:
             self.settings.since = max(self.settings.since, max(r.get("updated_at") or "" for r in changed))
-        dirty_since = changed_notifications
+            dirty_since = True
         self._files_calls_left = FILES_CALLS_PER_POLL
         for repo in self.repos:
             rkey = repo.lower()
@@ -955,22 +1085,45 @@ class GitHubSpace:
                     max_repo_updated = updated
                 meta = _repo_item_meta(row, is_pr=is_pr)
                 notification = notif_by_api.get(api)
+                prev_seen = self.seen_subjects.get(api, "")
                 created_at = str(row.get("created_at") or "")
+                extra_fields: dict[str, Any] = {}
                 tell = True
-                if updated and self.seen_subjects.get(api, "") >= updated:
+                if legacy_boundary and updated and updated <= since_ts:
+                    self.seen_subjects[api] = max(prev_seen, updated)
+                    dirty_since = True
+                    tell = False
+                elif updated and prev_seen >= updated:
                     tell = False
                 elif updated and self.own_comment_at.get(api, "") and updated <= self.own_comment_at[api]:
                     self.seen_subjects[api] = updated
+                    dirty_since = True
                     tell = False
                 elif (
                     self.login
-                    and created_at
-                    and created_at == updated
                     and str(meta.get("author") or "").lower() == self.login.lower()
+                    and notification is None
                 ):
-                    if updated:
-                        self.seen_subjects[api] = updated
-                    tell = False
+                    if created_at and created_at == updated:
+                        if updated:
+                            self.seen_subjects[api] = updated
+                            dirty_since = True
+                        tell = False
+                    else:
+                        actor_meta = self._latest_external_activity(
+                            repo,
+                            is_pr=is_pr,
+                            number=number,
+                            row=row,
+                            baseline=prev_seen or created_at,
+                        )
+                        if not actor_meta:
+                            if updated:
+                                self.seen_subjects[api] = updated
+                                dirty_since = True
+                            tell = False
+                        else:
+                            extra_fields = {"_reason": "author", **actor_meta}
                 if is_pr and (tell or notification is not None):
                     # One call shared by the notification it enriches and the row it tells.
                     meta.update(self._pr_files(repo, number))
@@ -980,6 +1133,7 @@ class GitHubSpace:
                     continue
                 if updated:
                     self.seen_subjects[api] = updated
+                    dirty_since = True
                 changed.append({
                     "_repo_watch": True,
                     "repo": repo,
@@ -990,11 +1144,13 @@ class GitHubSpace:
                     "title": row.get("title"),
                     "html_url": row.get("html_url"),
                     **meta,
+                    **extra_fields,
                 })
             if max_repo_updated > since_ts:
                 self.settings.repo_since[rkey] = max_repo_updated
                 dirty_since = True
         if dirty_since:
+            self._sync_settings_caches()
             self.settings.save()
         for cache in (
             self.seen,
@@ -1024,7 +1180,7 @@ class GitHubSpace:
                 "thread": self.thread_by_api.get(api or ""),
                 "repo": repo,
                 "kind": str(row.get("kind") or ""),
-                "reason": "watched",
+                "reason": str(row.get("_reason") or "watched"),
                 "title": str(row.get("title") or "")[:300],
                 "url": str(row.get("html_url") or html_url(api, f"https://github.com/{repo}")),
                 "api": api,
@@ -1037,6 +1193,8 @@ class GitHubSpace:
                 **({"draft": row["draft"]} if "draft" in row else {}),
                 **({"author": row["author"]} if row.get("author") else {}),
                 **({"author_type": row["author_type"]} if row.get("author_type") else {}),
+                **({"actor": row["actor"]} if row.get("actor") else {}),
+                **({"actor_type": row["actor_type"]} if row.get("actor_type") else {}),
                 **({"labels": row["labels"]} if row.get("labels") else {}),
                 **({"body": row["body"]} if row.get("body") else {}),
                 **({"files": row["files"]} if isinstance(row.get("files"), list) else {}),
@@ -1069,8 +1227,10 @@ class GitHubSpace:
         text = f"{thing['kind']}{num_s} in {repo} ({thing['reason']}): {thing['title']}"
         payload: dict[str, Any] = {
             **{k: thing[k] for k in ("chat", "repo", "kind", "reason", "title", "url", "failed")},
-            **{k: thing[k] for k in ("number", "state", "draft", "author", "author_type", "labels", "body", "files",
-                                     "files_truncated") if k in thing},
+            **{k: thing[k] for k in (
+                "number", "state", "draft", "author", "author_type", "actor", "actor_type",
+                "labels", "body", "files", "files_truncated",
+            ) if k in thing},
             "text": text,
             "message": thing["id"], "group_name": repo, "addressed": addressed, "named": False,
             "owner": False,

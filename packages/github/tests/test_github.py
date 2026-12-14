@@ -882,6 +882,179 @@ class RepliesAndContext(unittest.TestCase):
                         self.assertEqual((res.end, res.reason.code), (End.REFUSED, "github.rate_limited"))
         run(go())
 
+    def test_restart_does_not_replay_boundary_notifications_or_watched_repo_items_and_persists_reply_guard(self):
+        async def go():
+            with tempfile.TemporaryDirectory() as folder:
+                cfg = Path(folder) / "github.json"
+                cfg.write_text(json.dumps({"identity": "default"}), encoding="utf-8")
+                gh = FakeGh()
+                gh.poll = "0"
+                now_dt = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+
+                async def run_session(expect_initial: int = 0):
+                    space = github.GitHubSpace(
+                        settings=github.Settings(cfg),
+                        wake="pulls_and_issues",
+                        repos="acme/app",
+                        reply_policy="auto",
+                        poll=0.05,
+                        gh=gh,
+                        clock=lambda: now_dt,
+                    )
+                    ready = asyncio.Event()
+                    holder: dict[str, str] = {}
+
+                    def on_ready(addr: str) -> None:
+                        holder["addr"] = addr
+                        ready.set()
+
+                    task = asyncio.get_running_loop().create_task(space.serve("ws://127.0.0.1:0", on_ready))
+                    await asyncio.wait_for(ready.wait(), 10)
+                    agent = await Participant.connect(holder["addr"], key=generate_key())
+                    await agent.join("member")
+                    events: list[dict] = []
+                    agent.on("event", events.append)
+                    await agent.subscribe()
+                    for _ in range(200):
+                        if space.online and space.settings.since:
+                            break
+                        await asyncio.sleep(0.02)
+                    return space, agent, task, events
+
+                # Session 1: emit one notification and one watched-repo PR, reply once, then stop.
+                s1, a1, t1, e1 = await run_session()
+                try:
+                    gh.notify(5, reason="mention", kind="Issue", title="Ping", updated="2026-12-01T10:00:00Z", repo="other/lib")
+                    gh.open_item("acme/app", 30, kind="PullRequest", title="Feat X", updated="2026-12-01T10:01:00Z", author="alice")
+                    for _ in range(200):
+                        if len([e for e in e1 if e["type"] == "github.notification"]) >= 2:
+                            break
+                        await asyncio.sleep(0.02)
+                    notifs1 = [e for e in e1 if e["type"] == "github.notification"]
+                    self.assertEqual(len(notifs1), 2)
+                    pr_msg = next(e["data"]["message"] for e in notifs1 if e["data"]["repo"] == "acme/app")
+                    gh.comment_timestamp = "2026-12-01T10:01:30Z"
+                    replied = await a1.act("github.reply", pr_msg, {"text": "Looks good"})
+                    self.assertIs(replied.end, End.DONE)
+                finally:
+                    await a1.close()
+                    await s1.space.close()
+                    await asyncio.wait_for(t1, 10)
+
+                saved = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertIn("seen", saved)
+                self.assertIn("seen_subjects", saved)
+                self.assertIn("replied_updated", saved)
+
+                # Session 2 (restart with same github.json): boundary items must NOT replay, new item arrives.
+                s2, a2, t2, e2 = await run_session()
+                try:
+                    await asyncio.sleep(0.2)
+                    self.assertEqual([e for e in e2 if e["type"] == "github.notification"], [],
+                                     "restart must not replay items at saved boundary timestamps")
+                    # Re-checking persisted reply guard directly on the restarted space.
+                    api_30 = "https://api.github.com/repos/acme/app/pulls/30"
+                    self.assertEqual(s2._replied_updated.get(api_30), "2026-12-01T10:01:00Z")
+
+                    # A genuinely newer update after restart still arrives.
+                    gh.open_item("acme/app", 31, kind="PullRequest", title="Feat Y", updated="2026-12-01T10:05:00Z", author="bob")
+                    for _ in range(200):
+                        if [e for e in e2 if e["type"] == "github.notification"]:
+                            break
+                        await asyncio.sleep(0.02)
+                    notifs2 = [e for e in e2 if e["type"] == "github.notification"]
+                    self.assertEqual(len(notifs2), 1)
+                    self.assertEqual(notifs2[0]["data"]["number"], 31)
+                finally:
+                    await a2.close()
+                    await s2.space.close()
+                    await asyncio.wait_for(t2, 10)
+
+                # Session 3 (legacy github.json upgrade without seen/seen_subjects): boundary item does not replay.
+                cfg.write_text(json.dumps({
+                    "identity": "default",
+                    "repos": "acme/app",
+                    "since": "2026-12-01T10:00:00Z",
+                    "repo_since": {"acme/app": "2026-12-01T10:05:00Z"},
+                }), encoding="utf-8")
+                s3, a3, t3, e3 = await run_session()
+                try:
+                    await asyncio.sleep(0.2)
+                    self.assertEqual([e for e in e3 if e["type"] == "github.notification"], [],
+                                     "legacy upgrade must not replay items at <= since / repo_since")
+                    gh.open_item("acme/app", 32, kind="PullRequest", title="Feat Z", updated="2026-12-01T10:06:00Z", author="carol")
+                    for _ in range(200):
+                        if [e for e in e3 if e["type"] == "github.notification"]:
+                            break
+                        await asyncio.sleep(0.02)
+                    notifs3 = [e for e in e3 if e["type"] == "github.notification"]
+                    self.assertEqual([e["data"]["number"] for e in notifs3], [32])
+                finally:
+                    await a3.close()
+                    await s3.space.close()
+                    await asyncio.wait_for(t3, 10)
+        run(go())
+
+    def test_self_authored_watched_items_skip_own_updates_and_emit_external_comments_or_reviews(self):
+        async def go():
+            async with World(wake="pulls_and_issues", repos="acme/app") as w:
+                # 1. Self-authored PR at exact creation timestamp -> skipped.
+                w.gh.open_item(
+                    "acme/app", 70, kind="PullRequest", title="My own PR",
+                    created="2026-12-01T10:00:00Z", updated="2026-12-01T10:00:00Z", author="octo",
+                )
+                # 2. Self-authored PR whose updated_at bumped (e.g. own push/edit/body update, 0 external comments/reviews) -> skipped.
+                w.gh.open_item(
+                    "acme/app", 71, kind="PullRequest", title="My pushed PR",
+                    created="2026-12-01T10:00:00Z", updated="2026-12-01T10:00:05Z", author="octo",
+                    comments=[{"user": {"login": "octo", "type": "User"}, "body": "self note", "created_at": "2026-12-01T10:00:04Z"}],
+                )
+                await asyncio.sleep(0.2)
+                self.assertEqual(w.notifications(), [], "own PR create/push/self-comment must not emit")
+
+                # 3. External human review on self-authored PR -> emits with reason='author' and actor metadata.
+                w.gh.open_item(
+                    "acme/app", 71, kind="PullRequest", title="My pushed PR",
+                    created="2026-12-01T10:00:00Z", updated="2026-12-01T10:02:00Z", author="octo",
+                    reviews=[{
+                        "user": {"login": "alice", "type": "User"},
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Please add a unit test.",
+                        "submitted_at": "2026-12-01T10:02:00Z",
+                    }],
+                )
+                ev1 = await w.arrived(1)
+                d1 = ev1["data"]
+                self.assertEqual(
+                    (d1["number"], d1["reason"], d1["author"], d1["actor"], d1["actor_type"]),
+                    (71, "author", "octo", "alice", "User"),
+                )
+                self.assertTrue(d1["addressed"])
+
+                # 4. External bot comment on self-authored PR -> emits with actor_type='Bot' so BT can absorb it.
+                w.gh.open_item(
+                    "acme/app", 71, kind="PullRequest", title="My pushed PR",
+                    created="2026-12-01T10:00:00Z", updated="2026-12-01T10:04:00Z", author="octo",
+                    comments=[{
+                        "user": {"login": "codecov[bot]", "type": "Bot"},
+                        "body": "Coverage 95%",
+                        "created_at": "2026-12-01T10:04:00Z",
+                    }],
+                    reviews=[{
+                        "user": {"login": "alice", "type": "User"},
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Please add a unit test.",
+                        "submitted_at": "2026-12-01T10:02:00Z",
+                    }],
+                )
+                ev2 = await w.arrived(2)
+                d2 = ev2["data"]
+                self.assertEqual(
+                    (d2["number"], d2["reason"], d2["author"], d2["actor"], d2["actor_type"]),
+                    (71, "author", "octo", "codecov[bot]", "Bot"),
+                )
+        run(go())
+
 
 if __name__ == "__main__":
     unittest.main()

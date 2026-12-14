@@ -141,6 +141,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_digest_skill_example",
     "test_chats_sqlite_lock_resilience",
     "test_github_bt_repo_responder",
+    "test_antigravity_acp_host_bridge",
 )
 
 WINDOWS_CORE_TESTS: tuple[str, ...] = (
@@ -180,6 +181,7 @@ WINDOWS_CORE_TESTS: tuple[str, ...] = (
     "test_chats_sqlite_lock_resilience",
     "test_ui_plugin_hooks",
     "test_error_traceback_and_none_content",
+    "test_antigravity_acp_host_bridge",
 )
 
 AGENT_PYTHONPATH_PARTS: tuple[str, ...] = (
