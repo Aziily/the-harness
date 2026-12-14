@@ -29,6 +29,7 @@ import * as thread from './thread.js'
 import { reconcilePending, collectPreviewHandoff, mergeChatRecords, inspectErrorTurn, formatErrorCopy } from './chat.js'
 import { attachmentUrl } from './attachments.js'
 import * as composer from './composer.js'
+import { chatBarState } from './chat-state.js'
 import * as statusbar from './statusbar.js'
 import * as panel from './panel.js'
 import * as settings from './settings.js'
@@ -305,9 +306,10 @@ function drawBar() {
     const stopping = app.isStopping(app.chat)
     const wait = app.approvals.some((a) => a.chat === app.chat)
     const presence = (app.life && app.life.presence && typeof app.life.presence.text === 'string') ? app.life.presence.text.trim() : ''
-    s.className = 'state' + (wait ? ' wait' : stopping ? ' stopping' : busy ? ' busy' : presence ? ' presence' : '')
-    s.textContent = app.life.paused ? tt('‖ 已暂停', '‖ paused') : wait ? tt('● 待批准', '● needs approval') : stopping ? tt('● 正在停止…', '● stopping…') : busy ? tt('● 运行中', '● running') : presence
-    s.title = (!app.life.paused && !wait && !busy && presence) ? presence : ''
+    const { text, kind } = chatBarState({ paused: app.life.paused, wait, stopping, busy, presence })
+    s.className = kind ? `state ${kind}` : 'state'
+    s.textContent = text
+    s.title = kind === 'presence' ? presence : ''
 }
 function drawChat(opts = {}) {
     if (app.view !== 'chat') return
