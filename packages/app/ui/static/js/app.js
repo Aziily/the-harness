@@ -1132,7 +1132,11 @@ async function slow({ skipIdentities = false } = {}) {
     if (app.view === 'chat') { drawBar(); composer.draw(app); statusbar.draw(app) }
     else if (app.view === 'commons') { commons.refresh(app) }
 }
-app.refresh = async () => { await Promise.all([refreshList(), slow()]); if (app.view === 'chat') await app.kick() }
+app.refresh = async () => {
+    await Promise.all([refreshList(), slow()])
+    if (app.view === 'chat') await app.kick()
+    else if (app.view === 'calendar') await calendar.load(true)
+}
 app.refreshList = refreshList
 app.redrawChat = () => drawChat()
 

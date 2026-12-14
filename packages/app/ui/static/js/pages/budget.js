@@ -1,7 +1,7 @@
 // Settings › Budget & Autonomy (Identity): daily budget, reserve, unpriced call cap,
 // autonomous mode, pause toggle, and connected workspaces with per-workspace autonomy.
 import { esc, tt } from '../i18n.js'
-import { post } from '../api.js'
+import { get, post } from '../api.js'
 import { on, dialog, closeDialog, press, confirm, said, toast, toggle, flash, row, mark, act, empty, lock } from '../ui.js'
 
 export const identity = true
@@ -12,10 +12,14 @@ const kind = (k) => (KIND[k] ? tt(KIND[k][0], KIND[k][1]) : k)
 export async function draw(ctx) {
     c = ctx
     const [life, got] = await Promise.all([
-        ctx.get('/api/agent/life', { identity: ctx.id }),
+        get('/api/agent/life', { identity: ctx.id }),
         ctx.get('/api/agent/places', { identity: ctx.id }),
     ])
-    const paused = !!(life && life.paused)
+    const control = (attr, label, checked) => {
+        const value = typeof checked === 'boolean' ? toggle(checked, label)
+            : mark(tt('状态未知', 'Unknown'), 'none') + act(tt('重试', 'Retry'), 'settings', 'budget')
+        return `<div class="sr" ${attr}><div><b>${label}</b></div><div class="ctl">${value}</div></div>`
+    }
     const places = ((got && got.places) || []).filter((p) => KIND[p.kind])
     const whoRow = ((ctx.app && ctx.app.identities) || []).find((i) => i.id === ctx.id)
     const budgetAvailable = life && typeof life.budget_available === 'boolean'
@@ -31,7 +35,9 @@ export async function draw(ctx) {
     return ``
         + limitsSection
         + `<div class="lg">${tt('自主运行', 'Autonomous mode')}</div>`
-        + `<div class="sr" data-life><div><b>${tt('暂停自主运行', 'Paused')}</b></div><div class="ctl">${toggle(paused, tt('暂停自主运行', 'Paused'))}</div></div>`
+        + control('data-own-mode', tt('自主执行', 'Autonomous mode'),
+            typeof life?.paused_own === 'boolean' ? !life.paused_own : null)
+        + control('data-life', tt('暂停此身份', 'Pause this identity'), life?.paused)
         + ctx.setting('agent.proactive')
         + ctx.setting('agent.stale_hours')
         + `<div class="lg">${tt('已连接的工作区', 'Connected workspaces')}</div>`
@@ -60,17 +66,25 @@ function connect(what) {
 }
 
 export function wire(ctx, pane) {
-    const t = pane.querySelector('[data-life] .tog')
-    if (!t) return
-    t.onclick = () => {
-        if (t.getAttribute('aria-busy') === 'true') return
-        const pause = !t.classList.contains('on')
-        lock(t, post(pause ? '/api/agent/pause' : '/api/agent/resume', { identity: ctx.id }).then((r) => {
-            if (!r.ok) return flash(t.parentElement, r.error || tt('修改失败', 'Failed to update'), { error: true, fix: r.fix || '' })
-            t.classList.toggle('on', !!r.data.paused); t.setAttribute('aria-checked', r.data.paused ? 'true' : 'false')
-            flash(t.parentElement, tt('已保存', 'Saved'))
-            ctx.app.refresh()
-        }))
+    for (const t of pane.querySelectorAll('[data-own-mode] .tog, [data-life] .tog')) {
+        const autonomous = !!t.closest('[data-own-mode]')
+        t.onclick = () => {
+            if (t.getAttribute('aria-busy') === 'true') return
+            const on = t.getAttribute('aria-checked') !== 'true'
+            return lock(t, (async () => {
+                if (!autonomous && on && !await confirm({ title: tt('暂停此身份？', 'Pause this identity?'),
+                    text: tt('此身份的计划任务也将暂停。', 'Scheduled tasks for this identity will also pause.'),
+                    yes: tt('暂停', 'Pause') })) return
+                const r = autonomous ? await post('/api/agent/own', { identity: ctx.id, on })
+                    : await post(on ? '/api/agent/pause' : '/api/agent/resume', { identity: ctx.id })
+                if (!r.ok) return flash(t.parentElement, r.error || tt('修改失败', 'Failed to update'), { error: true, fix: r.fix || '' })
+                const checked = autonomous ? !r.data.paused_own : r.data.paused
+                t.classList.toggle('on', checked)
+                t.setAttribute('aria-checked', String(checked))
+                flash(t.parentElement, tt('已保存', 'Saved'))
+                ctx.app.refresh()
+            })())
+        }
     }
 }
 
