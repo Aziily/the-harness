@@ -4424,6 +4424,7 @@ class Life(
                             {
                                 "name": s["name"],
                                 "description": str(s.get("description") or "")[:200],
+                                "uses": int(s.get("uses") or 0),
                                 **({"achieves": str(s["achieves"]).strip()[:120]} if s.get("achieves") else {}),
                                 **({"check_needs_repair": True} if s.get("check_needs_repair") else {}),
                                 "context": self.tree.context_of(s["name"]),
@@ -4486,7 +4487,8 @@ class Life(
                                     "`always_hot` entries are in every prompt and only an explicit recall counts as a use, so "
                                     "judge them by `chars` and whether they still belong in every prompt, not by `uses`. "
                                     "(1) keep `global`/`project` hot memories strictly to concise declarative facts, "
-                                    "merging duplicates and removing superseded keys (`life__remember` / `life__forget`); "
+                                    "merging duplicates and archiving or removing superseded keys, completed one-off "
+                                    "task results, and transient environment/network notes (`life__remember` / `life__forget`); "
                                     "if `hot_worst_view` shows another chat's `chat`-scoped memories pushing hot pressure high, "
                                     "clean or move them directly via `life__forget(key=..., scope='chat', chat=...)` or "
                                     "`life__remember(op='move', key='chat:<chat>:<key>', scope='scoped')`; "
@@ -4494,12 +4496,16 @@ class Life(
                                     "gotchas into a concise fact + general behavior (`life__learn_skill`, code optional) + "
                                     "cold `scope='scoped'` memory + Behavior Tree `inject` branches; "
                                     "(3) unify narrow per-project behaviors into one general behavior (`life__learn_skill` "
-                                    "with `supersedes=[...]`), split mixed `scoped` memories into universal vs per-place/time "
+                                    "with `supersedes=[...]`), retire narrow single-task zero-use behaviors via "
+                                    "`life__forget_skill` (removing any referencing tree nodes in the same `batch`), "
+                                    "split mixed `scoped` memories into universal vs per-place/time "
                                     "layers, inspect near-limit `scoped_memories` (`chars >= 1600`) and proactively split or "
                                     "tighten them so future updates stay well under the 2,000-character limit, and refactor flat "
                                     "sibling `inject` leaves into clean nested `Parallel[collect]` + `Selector` subtrees "
                                     "via `life__tree_evolve(op='batch', ops=[...])`; also inspect `topology_audit` under "
-                                    "the two-phase Growing Behavior Tree protocol — lift repeated sibling rules "
+                                    "the two-phase Growing Behavior Tree protocol: inspect `unconditional_context_inject` "
+                                    "(add a concrete `action`/`chat_place` guard or remove always-on custom `inject` nodes "
+                                    "under `context_assembly`), lift repeated sibling rules "
                                     "(`lift_candidates`) up their shared `lca` ancestor chain, collapse degenerate "
                                     "`single_child_wrappers`, prune `shadowed_siblings`, group `flat_sprawl`, "
                                     "group `same_goal_scattered` leaves into a shared `Selector` or consolidate them, "
@@ -4507,14 +4513,14 @@ class Life(
                                     "and inspect `check_health_warnings` (`check_needs_repair`: repair the faulty `check` "
                                     "rather than demoting the skill) in one atomic `batch` commit; "
                                     "(4) distill genuinely missing repeated manual workflows into reusable behaviors/skills or "
-                                    "objective reactions — never recreate or replace existing exact `hot_memories`/`scoped_memories` "
+                                    "objective reactions; never recreate or replace existing exact `hot_memories`/`scoped_memories` "
                                     "or BT links from truncated turn titles; "
                                     "(5) `skills` lists what you learned and the tree nodes that bring context when it runs "
                                     "(`context`): where one has none and your work on it left rules, styles or places worth "
                                     "having at hand, keep them as `scoped` memory and mount them on its action; many skills "
                                     "need none. If `life__remember` rejects an entry for exceeding the 2,000-character limit, "
-                                    "NEVER ignore the error or claim it was saved — immediately compress or split into a focused "
-                                    "new key and retry until the write succeeds — then end silently."
+                                    "NEVER ignore the error or claim it was saved: immediately compress or split into a focused "
+                                    "new key and retry until the write succeeds, then end silently."
                                 ),
                                 "skills": shown_skills,
                                 "hot_memories": shown_hot,
@@ -4585,19 +4591,23 @@ class Life(
                             **({"transcript_snapshot": transcript_snapshot} if isinstance(transcript_snapshot, dict) else {}),
                             "instructions": (
                                 "Silent background learning review of your recent work in this chat. "
-                                "Do not send a user-facing reply — keep hot memory (`scope='global'/'project'`) "
-                                "strictly to concise declarative facts; learn reusable general behaviors or "
-                                "verified skills (`life__learn_skill` / `life.learn_skill`, code optional); "
-                                "mount situation-specific rules/gotchas via `scope='scoped'` memory + "
-                                "`life__tree_evolve` `inject` branches (composable across `action`, `chat_place`, "
-                                "`hour`/`weekday`, `chat_others` via Parallel/Selector); or add objective "
-                                "recurring reactions (new dispatch rules anchor on `last_matched_leaf` along "
-                                "`last_matched_path`, narrowing conditions on fallback anchors) and practice intentions. "
-                                "Inspect `topology_audit` if present for `same_goal_scattered`, `effect_conflict`, "
-                                "or `check_health_warnings` (`check_needs_repair`). "
+                                "Do not send a user-facing reply. Skip one-off task logs and transient sandbox, "
+                                "network, or timeout glitches when nothing genuinely generalizes. Keep hot memory "
+                                "(`scope='global'/'project'`) strictly to concise declarative facts; learn reusable "
+                                "general behaviors or verified skills (`life__learn_skill` / `life.learn_skill`, "
+                                "code optional) and avoid creating narrow single-task skills; mount situation-specific "
+                                "rules/gotchas via `scope='scoped'` memory + `life__tree_evolve` `inject` branches "
+                                "(with concrete guards across `action`, `chat_place`, `hour`/`weekday`, `chat_others` "
+                                "via Parallel/Selector, never unconditional `when: {\"always\": true}` custom "
+                                "`context_assembly` injects); or add objective recurring reactions (new dispatch rules "
+                                "anchor on `last_matched_leaf` along `last_matched_path`, narrowing conditions on "
+                                "fallback anchors) and practice intentions. "
+                                "Inspect `topology_audit` if present for `unconditional_context_inject`, "
+                                "`same_goal_scattered`, `effect_conflict`, or `check_health_warnings` "
+                                "(`check_needs_repair`). "
                                 "If `life__remember` / `remember` "
                                 "rejects an entry for exceeding the 2,000-character limit, NEVER ignore the error "
-                                "or claim it was saved — immediately compress or split into a focused new `scoped` "
+                                "or claim it was saved: immediately compress or split into a focused new `scoped` "
                                 "key and retry until the write succeeds. Never recreate or replace exact "
                                 "existing `scoped_memories` or BT links from truncated log excerpts; then end silently."
                             ),

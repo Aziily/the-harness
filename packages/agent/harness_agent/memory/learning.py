@@ -160,12 +160,14 @@ may be a single object or a list of objects):
   "practice": {"what":"what you did badly and want to practise","minutes":20}
 }
 Omit any axis that has nothing genuinely reusable (or return {"propose":"nothing","why":"..."}).
+One-off task results, single-problem worklogs, and transient sandbox, network, or timeout incidents are not reusable; return {"propose":"nothing"} when nothing genuinely generalizes.
 Keep `memory` with `scope:"global"` or `scope:"project"` STRICTLY to concise declarative facts (who/where/what).
-When you learned a reusable task/workflow, author a general cross-project behavior in `skill` (code optional).
+When you learned a reusable task/workflow, author a general cross-project behavior in `skill` (code optional). Do not create a new `skill` for a single-task procedure; keep skills to general cross-task behaviors or self-tested reusable programs.
 Put situation-specific style rules, playbooks, or gotchas in `memory` with `scope:"scoped"` (0 tokens until
 mounted) and attach them via `tree_evolve` `inject` leaves/subtrees (`do: {"inject": {"memory": ["<key>"]}}` or
 `{"inject": {"text": "..."}}`), composing dimensions freely across `action` (learned behavior name), `chat_place`,
 `hour`/`weekday`, and `chat_others` using `Parallel` (superposition) and `Selector` (specific overrides general).
+Custom `inject` branches under `context_assembly` should carry a concrete guard (`action`, `chat_place`, `hour`/`weekday`, `chat_others`, etc.) rather than firing unconditionally (`when: {"always": true}`) on every unrelated turn.
 Also use `tree_evolve` for objective recurring reactions using ONLY facts, places, event kinds, and skills from
 `you_know`. Do not duplicate existing skills, tree nodes, or memories; reuse an existing memory key to update.
 Keep every memory entry under the 2,000-character limit; if updating an entry would exceed 2,000 characters,
@@ -182,9 +184,9 @@ nothing genuinely new and complete is missing, return {"propose":"nothing"}."""
 MEMORY_CONSOLIDATE = """I am consolidating my active memory entries during quiet maintenance.
 Given active entries grouped by scope/place/chat (and `you_know.memory_store` whole-store capacity), identify:
 1. Exact/semantic duplicates to merge (`merge`);
-2. Superseded/obsolete entries to archive (`archive`) — prioritize freeing space when `memory_store.ratio >= 0.85`;
+2. Superseded, obsolete, or completed one-off task results and transient environment/network observations to archive (`archive`) so hot `global`/`project` memory stays strictly concise durable facts (prioritize freeing space when `memory_store.ratio >= 0.85`);
 3. Hot entries (`private`/`project`/`chat`) that mix declarative facts with long situational rules, style guides,
-   checklists, or gotchas (`extract_context`) — split each into:
+   checklists, or gotchas (`extract_context`): split each into:
    - a concise declarative fact kept in hot memory (`fact_key`, `fact_text`),
    - an optional general reusable behavior (`skill`: `{name, description, body}`),
    - one or more cold `scoped` memory entries (`scoped_memories`: `[{key, text}]`, 0 tokens until mounted),
@@ -202,16 +204,19 @@ TOPOLOGY_CONSOLIDATE = """I am auditing my learned behaviors, `scoped` memories,
 during quiet consolidation (`memory_store` shows whole-store capacity; `scoped_memories` lists `why_loaded`, `mounted_by`,
 `idle_days`, and `uses`, coldest/unmounted first).
 Check whether my context topology can be factored more cleanly WITHOUT inventing any new facts or rules:
-1. **Unify narrow behaviors**: If multiple learned behaviors are really project-specific variants of the same
+1. **Unify or retire narrow behaviors**: If multiple learned behaviors are really project-specific variants of the same
    general task/intent, merge them into one stable project-agnostic behavior (`skills`: `[{name, description, body, supersedes:[...]}]`).
+   For narrow, single-task, zero-use behaviors that do not generalize, retire them via `"retire_skills": ["skill_name", ...]`
+   and remove any referencing tree nodes in `tree_ops` in the same batch.
 2. **Factor orthogonal dimensions, near-limit entries & obsolete scoped memories**: If a `scoped` memory mixes universal
    cross-project rules with place-specific, time-specific, or audience-specific rules, OR approaches the 2,000-character
    cap (`chars >= 1600`), proactively split or tighten it into focused `scoped_memories` (`[{key, text}]`) so universal
    rules apply across all projects, place/time overrides stay isolated, and future updates do not hit the 2,000-char limit
-   (`archive_scoped` lists replaced or obsolete/unmounted stale keys — pure `archive_scoped` cleanup is valid even with
+   (`archive_scoped` lists replaced or obsolete/unmounted stale keys; pure `archive_scoped` cleanup is valid even with
    no `tree_ops` or `scoped_memories`, especially when `memory_store.ratio >= 0.85`).
 3. **Refactor flat sibling leaves into nested Standard BT subtrees & align the two-phase Growing Behavior Tree protocol**:
    At birth, new exceptions wrap locally around the narrowest matched leaf (and fallback skill rules with `achieves` group with same-goal siblings); during dreaming/consolidation, inspect `topology_audit` and use `tree_ops` (applied atomically as one `tree_evolve` `op:"batch"` commit; each op is `add|wrap|edit|move|remove`) to:
+   - inspect `topology_audit.unconditional_context_inject`: add a concrete `action`/`chat_place` guard or remove always-on custom `inject` nodes under `context_assembly`;
    - lift repeated sibling rules (`lift_candidates`) up their shared `lca` ancestor chain;
    - collapse degenerate `single_child_wrappers`, prune `shadowed_siblings`, and group `flat_sprawl`;
    - group `same_goal_scattered` leaves (skills sharing the same `achieves` across branches) into a shared `Selector` or consolidate them;
@@ -227,6 +232,7 @@ Check whether my context topology can be factored more cleanly WITHOUT inventing
 Return ONE JSON object:
 {"noop": false,
  "skills": [{"name":"general_behavior","description":"...","body":"...","supersedes":["old_narrow_1","old_narrow_2"]}],
+ "retire_skills": ["narrow_zero_use_behavior"],
  "scoped_memories": [{"key":"universal_rules","text":"..."},{"key":"place_a_rules","text":"..."}],
  "archive_scoped": ["old_mixed_key"],
  "tree_ops": [
@@ -3020,19 +3026,21 @@ class Learning:
         """Refactor flat sibling `inject` leaves, overlapping narrow behaviors, and mixed `scoped`
         memories into clean nested Standard BT subtrees (`Parallel[collect]` + `Selector`) via
         one atomic `tree_evolve(op='batch')` commit. Zero domain priors."""
-        empty = {"refactored": False, "skills": [], "scoped_updated": [], "scoped_archived": [], "tree_ops": []}
+        empty = {"refactored": False, "skills": [], "skills_retired": [], "scoped_updated": [], "scoped_archived": [], "tree_ops": []}
         if self.mode() not in ("on", "review_first", "replay_always") or not self.life.proactive_allows("learn"):
             return empty
         if self._uses_acp_backend():
             return empty
         all_skills = self.skills()
         skills_map = {s["name"]: s for s in all_skills}
+        has_context_of = hasattr(self.life.tree, "context_of")
         behaviors = [
             {
                 "name": s["name"],
                 "description": s.get("description") or "",
                 "kind": s.get("kind") or ("behavior" if s.get("instructions_only") else "program"),
                 "uses": int(s.get("uses") or 0),
+                "context_nodes": len(self.life.tree.context_of(s["name"])) if has_context_of else 0,
                 **({"achieves": str(s["achieves"]).strip()[:120]} if s.get("achieves") else {}),
                 **({"check_needs_repair": True} if s.get("check_needs_repair") else {}),
             }
@@ -3116,10 +3124,12 @@ class Learning:
         skill_specs = [s for s in (plan.get("skills") or []) if isinstance(s, dict) and s.get("name")]
         scoped_specs = [m for m in (plan.get("scoped_memories") or []) if isinstance(m, dict) and m.get("key") and m.get("text")]
         archive_scoped = [str(k).strip() for k in (plan.get("archive_scoped") or []) if str(k or "").strip()]
-        if not tree_ops and not skill_specs and not scoped_specs and not archive_scoped:
+        retire_skills = [str(s).strip() for s in (plan.get("retire_skills") or []) if str(s or "").strip()]
+        if not tree_ops and not skill_specs and not scoped_specs and not archive_scoped and not retire_skills:
             return empty
 
         learned_skills: list[str] = []
+        retired_skills: list[str] = []
         updated_scoped: list[str] = []
         archived_scoped: list[str] = []
         applied_ops: list[str] = []
@@ -3227,7 +3237,8 @@ class Learning:
                 self._record_diagnostic("topology_consolidate", "batch", str(error))
                 _rollback_topology_memory()
 
-        # 4. Archive superseded/obsolete scoped memories only if tree refactoring succeeded cleanly.
+        # 4. Archive superseded/obsolete scoped memories and retire narrow obsolete skills
+        #    only if tree refactoring succeeded cleanly.
         if tree_ok:
             keep_keys = set(updated_scoped)
             archived_scoped.extend(k for k, _ in pre_archived)
@@ -3246,10 +3257,31 @@ class Learning:
                     already_archived.add(akey)
                 except ValueError:
                     pass
+            # 4b. Retire narrow/obsolete learned skills (skip builtin* and newly admitted skills).
+            keep_skills = {str(n) for n in learned_skills} | {_slug(n) for n in learned_skills}
+            already_retired: set[str] = set()
+            for sname in retire_skills[:12]:
+                slug = _slug(sname)
+                if (
+                    sname.lower().startswith("builtin")
+                    or slug.startswith("builtin")
+                    or sname in keep_skills
+                    or slug in keep_skills
+                    or slug in already_retired
+                ):
+                    continue
+                try:
+                    res = self.forget_skill(MAIN, sname)
+                    if isinstance(res, dict) and res.get("ok"):
+                        retired_skills.append(str(res.get("removed") or slug))
+                        already_retired.add(slug)
+                except Exception:
+                    pass
 
         return {
-            "refactored": bool(learned_skills or updated_scoped or applied_ops or archived_scoped),
+            "refactored": bool(learned_skills or retired_skills or updated_scoped or applied_ops or archived_scoped),
             "skills": learned_skills,
+            "skills_retired": retired_skills,
             "scoped_updated": updated_scoped,
             "scoped_archived": archived_scoped,
             "tree_ops": applied_ops,
@@ -3259,7 +3291,7 @@ class Learning:
         if self.mode() in ("frozen", "off"):
             return {"frozen": True, "merged": [], "archived": [], "promoted": [],
                     "tree_audit": {"promoted": [], "demoted": []}, "memory": {"merged": [], "archived": []},
-                    "topology": {"refactored": False, "skills": [], "scoped_updated": [], "scoped_archived": [], "tree_ops": []}}
+                    "topology": {"refactored": False, "skills": [], "skills_retired": [], "scoped_updated": [], "scoped_archived": [], "tree_ops": []}}
         now = self.life.clock()
         pending_reconciled = (
             self.life.reconcile_pending_checks(now=now)
@@ -3490,6 +3522,7 @@ class Learning:
             lines.append(
                 f"- Topology consolidated: ops={', '.join(topo_result.get('tree_ops') or ()) or 'none'}"
                 + (f"; skills={', '.join(topo_result['skills'])}" if topo_result.get("skills") else "")
+                + (f"; skills_retired={', '.join(topo_result['skills_retired'])}" if topo_result.get("skills_retired") else "")
                 + (f"; scoped_archived={', '.join(topo_result['scoped_archived'])}" if topo_result.get("scoped_archived") else "")
             )
         if result.get("acp_dream_scheduled"):

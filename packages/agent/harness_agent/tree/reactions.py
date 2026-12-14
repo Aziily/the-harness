@@ -1623,6 +1623,45 @@ def _extract_ordered_skill_steps_sequences(steps_spec: Any) -> list[list[dict[st
     return [ordered] if len(ordered) >= 2 else []
 
 
+def _when_is_always_false(cond: Any, _depth: int = 0) -> bool:
+    """True when a BT node condition is statically always false under `holds()`."""
+    if _depth > 16 or not isinstance(cond, dict) or not cond:
+        return False
+    if set(cond) == {"always"}:
+        return not bool(cond["always"])
+    if set(cond) == {"all"} and isinstance(cond["all"], list):
+        return any(_when_is_always_false(part, _depth + 1) for part in cond["all"])
+    if set(cond) == {"any"} and isinstance(cond["any"], list):
+        return all(_when_is_always_false(part, _depth + 1) for part in cond["any"])
+    if set(cond) == {"not"}:
+        inner = cond["not"]
+        return isinstance(inner, dict) and bool(inner) and _when_is_unconditional(inner, _depth + 1)
+    return False
+
+
+def _when_is_unconditional(cond: Any, _depth: int = 0) -> bool:
+    """True when a BT node condition imposes no concrete guard under `holds()`
+    (`None`, `{}`, `{"always": True}`, `all` of unconditional parts, `any` with
+    any unconditional branch, or `not` of an always-false condition)."""
+    if _depth > 16:
+        return False
+    if cond is None:
+        return True
+    if not isinstance(cond, dict):
+        return False
+    if not cond:
+        return True
+    if set(cond) == {"always"}:
+        return bool(cond["always"])
+    if set(cond) == {"all"} and isinstance(cond["all"], list):
+        return all(_when_is_unconditional(part, _depth + 1) for part in cond["all"])
+    if set(cond) == {"any"} and isinstance(cond["any"], list):
+        return any(_when_is_unconditional(part, _depth + 1) for part in cond["any"])
+    if set(cond) == {"not"}:
+        return _when_is_always_false(cond["not"], _depth + 1)
+    return False
+
+
 def audit_nodes_topology(
     nodes: dict[str, dict[str, Any]],
     *,
@@ -1942,6 +1981,43 @@ def audit_nodes_topology(
             key=lambda item: (-item["check_disputed"], -item["dispute_ratio"], item["skill"])
         )
 
+    # 9. unconditional_context_inject: non-seed, enabled, active, non-owner soft `inject` leaves
+    #    reachable from `root` whose entire ancestor path strictly below `root` down to the leaf
+    #    has zero concrete guard (covers both `root -> context_assembly -> ...` and `root -> ...`).
+    unconditional_context_inject: list[dict[str, Any]] = []
+    for name, node in sorted(nodes.items()):
+        if name in SEED_NODE_NAMES or node.get("invariant") != "soft":
+            continue
+        if (node.get("origin") or {}).get("by") == "owner":
+            continue
+        if str(node.get("stage") or "active").strip().lower() in ("proposed", "shadow"):
+            continue
+        if not _eff_enabled(name):
+            continue
+        if _infer_kind(node, bool(children_map.get(name))) != "leaf":
+            continue
+        do = node.get("do")
+        if not isinstance(do, dict) or "inject" not in do or do.get("inject") is None:
+            continue
+        inj = do.get("inject")
+        if not isinstance(inj, (dict, str)):
+            continue
+        path = path_of_in_map(nodes, name)
+        if not path or path[0] != "root":
+            continue
+        sub_path = path[1:]
+        if not sub_path:
+            continue
+        if all(_when_is_unconditional((nodes.get(anc) or {}).get("when")) for anc in sub_path):
+            inject_memories = list(inj.get("memory") or ()) if isinstance(inj, dict) else []
+            unconditional_context_inject.append({
+                "node": name,
+                "parent": node.get("parent"),
+                "ancestor_chain": path,
+                "inject_memories": inject_memories,
+                "recommendation": "add_concrete_guard_or_remove",
+            })
+
     return {
         "lift_candidates": lift_candidates,
         "shadowed_siblings": shadowed_siblings,
@@ -1951,6 +2027,7 @@ def audit_nodes_topology(
         "same_goal_scattered": same_goal_scattered,
         "effect_conflict": effect_conflict,
         "check_health_warnings": check_health_warnings,
+        "unconditional_context_inject": unconditional_context_inject,
         "has_findings": bool(
             lift_candidates
             or shadowed_siblings
@@ -1959,6 +2036,7 @@ def audit_nodes_topology(
             or same_goal_scattered
             or effect_conflict
             or check_health_warnings
+            or unconditional_context_inject
         ),
     }
 
@@ -3007,7 +3085,8 @@ class Tree:
     ) -> dict[str, Any]:
         """Pure read-only Growing Behavior Tree topology & CDL health audit (lift candidates,
         shadowed siblings, single-child wrappers, flat sprawl, persisted trace anchors,
-        `same_goal_scattered`, `effect_conflict`, and `check_health_warnings`)."""
+        `same_goal_scattered`, `effect_conflict`, `check_health_warnings`, and
+        `unconditional_context_inject`)."""
         with self._lock:
             return audit_nodes_topology(
                 self._raw_nodes_map(),
