@@ -11,6 +11,8 @@ export function setLanguage(choice) {
 export const language = () => lang
 export const tt = (zh, en) => (lang === 'zh' ? zh : en)
 
+export const pauseOwnLabel = () => tt('暂停自主运行', 'Pause autonomous work')
+
 export const GLOBAL_SECTIONS = [
     ['general', '通用', 'General'],
     ['model', '模型与提供方', 'Models & Providers'],

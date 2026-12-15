@@ -1206,8 +1206,8 @@ body.sashing iframe, body.sashing webview, body.sashing-y iframe, body.sashing-y
 .sr .ro { font: 400 12px var(--ar-mono); color: var(--ar-muted); text-align: right; overflow-wrap: anywhere; }
 .tog { width: 36px; height: 20px; border-radius: var(--r-pill, 999px); background: var(--ar-line); position: relative; flex: none; transition: background .15s ease; }
 .tog::after { content: ''; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--ar-bg); transition: transform .15s ease; box-shadow: 0 1px 2px rgba(0,0,0,.22); }
-.tog.on { background: var(--ar-accent); }
-.tog.on::after { transform: translateX(16px); }
+.tog.on, .tog:checked { background: var(--ar-accent); }
+.tog.on::after, .tog:checked::after { transform: translateX(16px); }
 
 /* the tree of reactions browsed like folders: the path on top, this level's nodes in order */
 .tv .crumbs { display: flex; align-items: center; gap: 6px; padding: 6px 8px; font: 500 12px var(--ar-mono); color: var(--ar-muted); border-bottom: 1px solid var(--ar-raise); flex-wrap: wrap; }
@@ -1355,7 +1355,11 @@ body.sashing iframe, body.sashing webview, body.sashing-y iframe, body.sashing-y
 .pc-cals .own i { border-color: var(--ar-who-own); color: var(--ar-who-own); }
 .pc-cals .learn i { background: var(--ar-who-learn); }
 .pc-cals .sleep i { background: repeating-linear-gradient(135deg, var(--ar-muted) 0 2.5px, transparent 2.5px 5.5px); border-color: var(--ar-line); } .pc-cals .sleep input:checked + i::before { content: ''; }
-.pc-own label { display: flex; align-items: center; gap: 8px; cursor: pointer; } .pc-own input { width: 15px; height: 15px; margin: 0; accent-color: var(--ar-accent); }
+.pc-own { border-top: 1px solid var(--ar-line); padding-top: 14px; }
+.pc-own label { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
+.pc-own input { appearance: none; margin: 0; cursor: inherit; }
+.pc-own input:disabled { opacity: .55; cursor: default; }
+.pc-own input:indeterminate::after { transform: translateX(8px); }
 .pc-budget .ubar { height: 8px; background: var(--ar-raise); margin: 4px 0 6px; } .pc-budget .ubar i { display: block; height: 100%; width: 0; max-width: 100%; background: var(--ar-accent); }
 .pc-budget small { color: var(--ar-muted); font: 400 11.5px/1.5 var(--ar-mono); display: block; }
 .pc-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }

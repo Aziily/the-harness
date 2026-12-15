@@ -13,7 +13,7 @@
 // at a time already past was never due: it is "missed", drawn and worded as that. A calendar
 // with nothing on it is an ordinary empty calendar.
 import { sashHtml } from './sash.js'
-import { esc, tt, outcome, usd } from './i18n.js'
+import { esc, tt, pauseOwnLabel, outcome, usd } from './i18n.js'
 import { get, post, failed } from './api.js'
 import { $, $$, el, on, dialog, closeDialog, dialogOpen, menuOpen, press, toast, said, ask, loading, problem, ic, selectTriggerHtml, wireSelect } from './ui.js'
 import { icon } from './icons.js'
@@ -157,7 +157,7 @@ export async function open(given) {
     <fieldset class="pc-cals"><legend>${tt('筛选', 'Filters')}</legend>
       ${[['owner', tt('计划任务', 'Scheduled')], ['own', tt('自主运行', 'Autonomous')], ['learn', tt('学习', 'Learning')], ['sleep', tt('暂停 / 休眠', 'Paused / Asleep')]]
         .map(([k, n]) => `<label class="${k}"><input type="checkbox" data-cal="${k}"${SHOW[k] ? ' checked' : ''}><i></i><span>${n}</span></label>`).join('')}</fieldset>
-    <div class="pc-own"><label><input type="checkbox" data-own disabled><span>${tt('自主执行', 'Autonomous mode')}</span></label></div>
+    <div class="pc-own"><label><span>${pauseOwnLabel()}</span><input class="tog" type="checkbox" role="switch" data-own disabled></label></div>
     <div class="pc-budget"><b>${tt('今日自主预算', "Today's budget")}</b><div class="ubar"><i></i></div><small></small></div>
   </div>
   ${sashHtml('calendar')}
@@ -190,7 +190,7 @@ export async function open(given) {
     own.onchange = async () => {
         const identity = app.identity.id
         if (readOnly() || savingOwn.has(identity) || pausedOwn === null) return showOwn()
-        const on = own.checked
+        const on = !own.checked
         savingOwn.add(identity)
         ++loadVersion
         showOwn()
@@ -200,7 +200,7 @@ export async function open(given) {
         if (r.ok) pausedOwn = r.data.paused_own
         showOwn()
         if (!r.ok) said(r)
-        else toast(pausedOwn ? tt('已暂停自主运行；你的消息与 @ 提及仍正常响应。', 'Autonomous mode paused; direct messages and mentions continue.') : tt('已恢复自主运行。', 'Autonomous mode resumed.'))
+        else toast(pausedOwn ? tt('已暂停自主运行', 'Autonomous work paused') : tt('已解除自主运行暂停', 'Autonomous work unpaused'))
         if (app.view === 'calendar') await load()
     }
     const find = host.querySelector('.pc-find')
@@ -242,7 +242,7 @@ function showOwn() {
     const own = $('.pc [data-own]'); if (!own) return
     own.indeterminate = pausedOwn === null
     own.disabled = readOnly() || pausedOwn === null || savingOwn.has(app.identity.id)
-    own.checked = pausedOwn === false
+    own.checked = pausedOwn === true
 }
 
 // One change of the calendar: the host answers with the stretch after it and what it made of

@@ -115,10 +115,12 @@ try {
     let opening = calendar.open(app)
     await settle()
     let own = $('[data-own]')
+    check(own.matches('[role="switch"]') && !own.closest('.pc-cals'), 'pause is a switch outside the filters')
+    check(own.labels[0].textContent.trim() === 'Pause autonomous work', 'calendar names the pause action')
     check(own.disabled && own.indeterminate, 'switch waits for the first read')
     reads.at(-1).answer(week(false))
     await opening
-    check(!own.disabled && !own.indeterminate && own.checked, 'switch shows the mode it read')
+    check(!own.disabled && !own.indeterminate && !own.checked, 'switch shows the mode it read')
 
     calendar.refresh()
     await settle()
@@ -144,11 +146,11 @@ try {
     writes[0].answer([{ paused_own: true }])
     await settle()
     own = $('[data-own]')
-    check(!own.disabled && !own.checked, 'switch shows the written mode in the reopened calendar')
+    check(!own.disabled && own.checked, 'switch shows the written mode in the reopened calendar')
     reads.at(-1).answer(week(true))
     await settle()
     own = $('[data-own]')
-    check(!own.disabled && !own.checked, 'the read after the write agrees')
+    check(!own.disabled && own.checked, 'the read after the write agrees')
 
     own.click()
     await settle()
@@ -156,7 +158,7 @@ try {
     writes[1].answer([{ error: 'Host refused' }, { status: 500 }])
     await settle()
     own = $('[data-own]')
-    check(!own.disabled && !own.checked, 'a refused write leaves the mode it had')
+    check(!own.disabled && own.checked, 'a refused write leaves the mode it had')
     check([...document.querySelectorAll('.toast.error')].some((t) => t.textContent.includes('Host refused')), 'a refused write says why')
     reads.at(-1).answer(week(true))
     await settle()
@@ -170,11 +172,11 @@ try {
     reads.at(-1).answer(week(true))
     await opening
     own = $('[data-own]')
-    check(!own.disabled && !own.checked, "another identity's switch does not wait for this one's write")
+    check(!own.disabled && own.checked, "another identity's switch does not wait for this one's write")
     writes[2].answer([{ paused_own: false }])
     await settle()
     own = $('[data-own]')
-    check(!own.disabled && !own.checked, "this identity's answer leaves the other's switch as it was")
+    check(!own.disabled && own.checked, "this identity's answer leaves the other's switch as it was")
     $('#result').textContent = 'PASS'
 } catch (err) { $('#result').textContent = 'FAIL: ' + err.message }
 </script>`
@@ -233,6 +235,7 @@ try {
     await schedules()
     check($('[data-sched-edit]') && $('[data-sched-del]'), 'default calendar is editable')
     await select('All identities')
+    check($('[data-own]').disabled, 'pause switch is disabled across all identities')
     const titles = () => $$('.sched-main b').map((b) => b.textContent)
     check(titles().length === 2 && ['Alpha', 'Beta'].every((s) => titles().some((t) => t.includes(s))), 'two labeled schedules survive matching ids and times')
     check(!reads.includes('c'), 'retired calendars are never read')
@@ -307,6 +310,7 @@ test('calendar filters overlapping schedules by identity without switching or wr
         await schedules()
         await select('Beta')
         check(titles().length === 1 && titles()[0].includes('Beta') && !$('[data-sched-edit], [data-sched-del]'), 'filter to another calendar without enabling edits')
+        check($('[data-own]').disabled, 'pause switch is disabled on another identity')
         delayBeta = true
         const stale = calendar.refresh()
         await settle()
@@ -315,6 +319,8 @@ test('calendar filters overlapping schedules by identity without switching or wr
         await stale
         await settle()
         check(titles().length === 1 && $('[data-sched-edit]') && $('[data-sched-del]'), 'active calendar is editable again')
+        const pause = $('[data-own]')
+        check(!pause.disabled && !pause.indeterminate && !pause.checked, 'returning to unpaused Alpha restores an unchecked pause switch')
         check($('.sched-row').textContent.includes('notes for a'), 'a late response cannot overwrite the active entry')
     `)
     assert.equal(await inChromium(page), 'PASS')

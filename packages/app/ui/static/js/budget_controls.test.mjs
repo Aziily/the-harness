@@ -23,11 +23,23 @@ function control(row, checked) {
 const switchIn = (html, row) => new RegExp(`${row}[^>]*>[\\s\\S]*?aria-checked="(\\w+)"`).exec(html)?.[1]
 
 test('autonomous mode and identity pause show their own values', async () => {
-    for (const [paused, pausedOwn] of [[true, false], [false, true]]) {
+    for (const [paused, pausedOwn] of [[true, false], [false, true], [false, false], [true, true]]) {
         globalThis.fetch = async () => new Response(JSON.stringify({ paused, paused_own: pausedOwn }))
         const html = await draw(ctx)
-        assert.equal(switchIn(html, 'data-own-mode'), String(!pausedOwn))
+        assert.equal(switchIn(html, 'data-own-mode'), String(pausedOwn))
         assert.equal(switchIn(html, 'data-life'), String(paused))
+    }
+})
+test('the pause switch has its own label in both languages', async () => {
+    const { setLanguage } = await import('./i18n.js')
+    globalThis.fetch = async () => Response.json({ paused: false, paused_own: false })
+    try {
+        for (const [lang, label] of [['en', 'Pause autonomous work'], ['zh', '暂停自主运行']]) {
+            setLanguage(lang)
+            assert.ok((await draw(ctx)).includes(`aria-label="${label}"`))
+        }
+    } finally {
+        setLanguage('system')
     }
 })
 test('each switch writes its own state and shows the answer', async () => {
@@ -37,11 +49,11 @@ test('each switch writes its own state and shows the answer', async () => {
         return new Response(JSON.stringify({ paused: false, paused_own: true }))
     }
     let refreshed = 0
-    const own = control('data-own-mode', true), life = control('data-life', true)
+    const own = control('data-own-mode', false), life = control('data-life', true)
     wire({ id: 'default', app: { refresh: () => { refreshed++ } } }, { querySelectorAll: () => [own, life] })
     await own.onclick()
     assert.deepEqual(writes, [['/api/agent/own', { identity: 'default', on: false }]])
-    assert.equal(own.getAttribute('aria-checked'), 'false')
+    assert.equal(own.getAttribute('aria-checked'), 'true')
     await life.onclick()
     assert.deepEqual(writes[1], ['/api/agent/resume', { identity: 'default' }])
     assert.equal(life.getAttribute('aria-checked'), 'false')
