@@ -350,6 +350,7 @@ export function projectSkillTree(rawNodes, opts = {}) {
     const collapsed = opts.collapsed instanceof Set ? opts.collapsed : new Set()
     const expandedCore = opts.expandedCore instanceof Set ? opts.expandedCore : new Set()
     const forceVisible = opts.forceVisible instanceof Set ? opts.forceVisible : new Set()
+    const keepVisible = opts.keepVisible instanceof Set ? opts.keepVisible : new Set()
     const query = String(opts.query || '').trim().toLowerCase()
 
     const stats = analyzeSubtrees(roots)
@@ -378,6 +379,10 @@ export function projectSkillTree(rawNodes, opts = {}) {
     for (const name of forceVisible) {
         for (const anc of ancestorSetOf(roots, name)) forceReveal.add(anc)
     }
+    const keepReveal = new Set(keepVisible)
+    for (const name of keepVisible) {
+        for (const anc of ancestorSetOf(roots, name)) keepReveal.add(anc)
+    }
 
     const projectNode = (node, depth) => {
         const rawKids = Array.isArray(node.children) ? node.children : []
@@ -390,7 +395,7 @@ export function projectSkillTree(rawNodes, opts = {}) {
             keptKids = []
             for (const c of rawKids) {
                 const cst = stats.get(c.name)
-                const keep = !!(cst?.hasCustom || forceReveal.has(c.name) || queryReveal.has(c.name))
+                const keep = !!(cst?.hasCustom || forceReveal.has(c.name) || keepReveal.has(c.name) || queryReveal.has(c.name))
                 if (keep) keptKids.push(c)
                 else hiddenCoreCount += 1 + (cst ? cst.descTotal : 0)
             }
@@ -932,6 +937,13 @@ export function renderSkillTreeSvg(layout, state = {}) {
     const simHalted = !!state.simHalted
     const simActive = simPathSet.size > 0 || !!simHitName || simCtxSet.size > 0
 
+    // Optional live impact overlay for Share / Import (in-place alternating light/dim anchored on selected node/subtree)
+    const impact = state.impact && typeof state.impact === 'object' ? state.impact : null
+    const impMode = impact ? String(impact.mode || '') : ''
+    const impPhase = impact ? String(impact.phase || (impMode === 'share' ? 'scope' : 'after')) : ''
+    const impAnchor = impact && impact.anchorName ? String(impact.anchorName) : ''
+    const shareSet = impact && impact.shareSet instanceof Set ? impact.shareSet : new Set()
+
     const matchSet = new Set()
     if (query) {
         for (const item of layout.nodes) {
@@ -941,6 +953,13 @@ export function renderSkillTreeSvg(layout, state = {}) {
                 matchSet.add(item.name)
             }
         }
+    }
+
+    const VALID_MERGE_STATUS = new Set(['add', 'conflict', 'rename', 'excluded', 'protected', 'same'])
+    const pillWidth = (txt, pad = 12, min = 42) => {
+        let px = 0
+        for (const ch of String(txt || '')) px += ch.charCodeAt(0) > 127 ? 10.5 : 6.6
+        return Math.max(min, Math.round(px + pad))
     }
 
     const edgesHtml = layout.edges.map((edge) => {
@@ -953,6 +972,15 @@ export function renderSkillTreeSvg(layout, state = {}) {
         const queryHit = !queryActive || matchSet.has(edge.from) || matchSet.has(edge.to)
         const simDim = simActive && !onSimPath
         const isNewEdge = Boolean(toItem?.node?.preview_new)
+        const rawToMs = toItem?.node?.merge_status
+        const toMs = impMode === 'import' && VALID_MERGE_STATUS.has(rawToMs) ? rawToMs : ''
+        const toSkipConflict = toMs === 'conflict' && toItem?.node?.merge_strategy === 'skip'
+        const toMergeStatus = toMs
+            ? (toSkipConflict
+                ? (toItem?.node?.merge_is_existing ? '' : 'st-imp-conflict st-imp-skip')
+                : `st-imp-${toMs}`)
+            : ''
+        const shareEdgeCls = impMode === 'share' ? (shareSet.has(edge.to) ? 'st-share-in' : 'st-share-out') : ''
         const cls = [
             'st-edge',
             edge.isSkeleton ? 'skeleton' : '',
@@ -962,6 +990,8 @@ export function renderSkillTreeSvg(layout, state = {}) {
             simDim ? 'sim-dim' : '',
             queryActive && !queryHit ? 'muted' : '',
             isNewEdge ? 'st-new-edge' : '',
+            toMergeStatus,
+            shareEdgeCls,
         ].filter(Boolean).join(' ')
         const ordHtml = edge.order !== null
             ? `<text class="st-ord${simDim ? ' sim-dim' : ''}" x="${edge.orderX}" y="${edge.orderY}" text-anchor="middle">${edge.order}</text>`
@@ -980,6 +1010,22 @@ export function renderSkillTreeSvg(layout, state = {}) {
         const isQueryMatch = query.length > 0 && matchSet.has(item.name)
         const isMuted = query.length > 0 && !isQueryMatch && !isSelected
         const isNewPreview = Boolean(item.node?.preview_new)
+        const rawMs = item.node?.merge_status
+        const ms = impMode === 'import' && VALID_MERGE_STATUS.has(rawMs) ? rawMs : ''
+        const mStrat = item.node?.merge_strategy || ''
+        const mIsExisting = Boolean(item.node?.merge_is_existing)
+        const mReason = item.node?.merge_conflict_reason || ''
+        const isConflictSkip = ms === 'conflict' && mStrat === 'skip'
+        const isConflictOverwrite = ms === 'conflict' && mStrat === 'theirs'
+        const isShareIn = impMode === 'share' && shareSet.has(item.name)
+        const isShareRoot = impMode === 'share' && impAnchor && item.name === impAnchor
+        const isImpAnchor = impMode === 'import' && impAnchor && item.name === impAnchor
+
+        const msNodeCls = !ms
+            ? (isImpAnchor ? 'st-imp-anchor' : '')
+            : isConflictSkip
+                ? `st-imp-conflict st-imp-skip${mIsExisting ? ' is-existing-keep' : ' is-ghost-skip'}`
+                : `st-imp-${ms}`
 
         const cls = [
             'st-node',
@@ -1002,6 +1048,8 @@ export function renderSkillTreeSvg(layout, state = {}) {
             isQueryMatch ? 'q-hit' : '',
             isMuted && !changedNodes.has(item.name) ? 'muted' : '',
             isNewPreview ? 'st-new-preview' : '',
+            msNodeCls,
+            impMode === 'share' ? (isShareRoot ? 'st-share-in st-share-root' : (isShareIn ? 'st-share-in' : 'st-share-out')) : '',
         ].filter(Boolean).join(' ')
 
         const shortLabel = truncateLabel(item.label, 18)
@@ -1071,17 +1119,47 @@ export function renderSkillTreeSvg(layout, state = {}) {
                 <rect x="${(-bw / 2).toFixed(1)}" y="-7" width="${bw}" height="14" rx="7" />
                 <text x="0" y="3" text-anchor="middle">${esc(txt)}</text>
             </g>`
+        } else if (ms && ms !== 'same') {
+            const pillCls = isConflictSkip ? 'is-conflict-skip' : `is-${ms}`
+            const txt = ms === 'add' ? tt('✓ 新增', '✓ ADD')
+                : isConflictSkip ? (mIsExisting ? tt('保留原项', 'KEEP') : tt('冲突·跳过', 'SKIP·DIFF'))
+                : isConflictOverwrite ? tt('↻ 覆盖', '↻ OVERWRITE')
+                : ms === 'conflict' ? tt('~冲突', '~DIFF')
+                : ms === 'rename' ? (mReason && mReason !== 'name' ? tt('✓ 并存', '✓ BOTH') : tt('✓ 重命名', '✓ RENAME'))
+                : ms === 'excluded' ? tt('✕ 不导入', '✕ SKIP')
+                : 'L4'
+            const bw = pillWidth(txt, 14, 44)
+            const pillTx = item.childrenCount > 0
+                ? `0, ${(-item.r - 14).toFixed(1)}`
+                : `${(item.r + bw / 2 + 3).toFixed(1)}, ${(-item.r + 2).toFixed(1)}`
+            newBadge = `<g class="st-imp-pill ${esc(pillCls)}" transform="translate(${pillTx})">
+                <rect x="${(-bw / 2).toFixed(1)}" y="-7" width="${bw}" height="14" rx="7" />
+                <text x="0" y="3" text-anchor="middle">${esc(txt)}</text>
+            </g>`
+        } else if (isImpAnchor && impact?.customMount) {
+            const txt = tt('↳ 挂载点', '↳ MOUNT')
+            const bw = pillWidth(txt, 16, 52)
+            newBadge = `<g class="st-imp-pill is-mount" transform="translate(0, ${(-item.r - 14).toFixed(1)})">
+                <rect x="${(-bw / 2).toFixed(1)}" y="-7.5" width="${bw}" height="15" rx="7.5" />
+                <text x="0" y="3" text-anchor="middle">${esc(txt)}</text>
+            </g>`
         }
 
         const customDot = item.isCustom && !simActive && !isNewPreview
             ? `<circle class="st-custom-dot" cx="0" cy="${(-item.r - 5.5).toFixed(1)}" r="2.3" />`
             : ''
 
+        const toggleHint = isConflictSkip
+            ? tt('· 默认跳过冲突，点击可改重命名/并存/覆盖', '· Skipped by default; click to resolve')
+            : (ms && ['add', 'conflict', 'rename', 'excluded'].includes(ms)
+                ? tt('· 点击切换导入/不导入', '· Click to toggle import')
+                : '')
         const titleParts = [
             item.label,
             item.name !== item.label ? `(${item.name})` : '',
             item.node?.about || '',
             item.uses ? `· ${item.uses}` : '',
+            toggleHint,
         ].filter(Boolean).join(' ')
 
         const selAttrs = isNewPreview
@@ -1091,6 +1169,8 @@ export function renderSkillTreeSvg(layout, state = {}) {
         return `<g class="${cls}" transform="translate(${item.x}, ${item.y})"${selAttrs}>
             <title>${esc(titleParts)}</title>
             ${changedNodes.has(item.name) ? `<circle class="st-history-ring" r="${item.r + 5}" aria-hidden="true" />` : ''}
+            ${isShareRoot ? `<circle class="st-impact-anchor share" r="${item.r + 7}" aria-hidden="true" />` : ''}
+            ${isImpAnchor ? `<circle class="st-impact-anchor import" r="${item.r + 7}" aria-hidden="true" />` : ''}
             ${atomShapeSvg(item)}
             ${ATOM_ICONS[item.atom] || ATOM_ICONS.nothing}
             ${gateSvg}
@@ -1104,7 +1184,8 @@ export function renderSkillTreeSvg(layout, state = {}) {
         </g>`
     }).join('')
 
-    return `<svg class="st-svg" data-layout-w="${layout.width}" data-layout-h="${layout.height}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(tt('生长行为树', 'Growing Behavior Tree'))}">
+    const impAttrs = impMode ? ` data-st-impact="${esc(impMode)}" data-st-phase="${esc(impPhase)}"` : ''
+    return `<svg class="st-svg" data-layout-w="${layout.width}" data-layout-h="${layout.height}"${impAttrs} xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(tt('生长行为树', 'Growing Behavior Tree'))}">
         <g class="st-vp" data-st-viewport>
             <g class="st-edges">${edgesHtml}</g>
             <g class="st-nodes">${nodesHtml}</g>
