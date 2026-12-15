@@ -28,6 +28,7 @@ const state = new Map() // "identity/chat" -> {files: [attachment], editing: que
 const key = (app) => `${app.identity.id}/${app.chat}`
 const of = (app) => { if (!state.has(key(app))) state.set(key(app), { files: [], editing: null }); return state.get(key(app)) }
 
+let mountedApp = null
 let shown = null // the chat whose draft the textarea holds
 let queueOpen = true // the list of waiting messages is shown, not only its heading
 let recall = null // browsing sent messages: {at, kept (what was in the composer before)}
@@ -35,18 +36,23 @@ let saving = null
 let sources = { status: null, models: [], found: null, read: false } // what the model picker lists
 
 export function frameHtml() {
-    return `<div class="pg-queue" hidden></div><div class="pg-approval-bar" hidden></div><div class="pg-notice" hidden></div>
+    return `<div class="pg-queue" hidden></div><div class="pg-approval-bar" hidden></div>
     <form class="pg-compose"><div class="pg-atts" hidden></div><div class="pg-ac" hidden role="listbox"></div><textarea rows="1" placeholder="${tt('输入消息，@ 引用上下文，/ 调起命令…', 'Ask anything, @ to mention, / for actions…')}" aria-label="${tt('消息', 'Message')}"></textarea>
       <div class="pg-tools">${ic('plus', tt('添加文件', 'Attach files'), { act: 'attach' })}<input type="file" multiple hidden tabindex="-1" aria-hidden="true">`
         + `<button type="button" class="pick model" data-act="model-pick" data-tip="${tt('模型', 'Model')}"></button><button type="button" class="pick effort" data-act="effort-pick" data-tip="${tt('思考强度', 'Reasoning effort')}" hidden></button>`
         + `<span class="grow"></span>`
         + `<button type="button" class="pick mode" data-act="mode-pick" data-tip="${tt('权限模式', 'Permission mode')}"></button>`
         + `<button type="button" class="stop" data-act="turn-stop" aria-label="${tt('停止', 'Stop')}" data-tip="${tt('停止', 'Stop')}" data-keys="Esc" hidden>${icon('stop')}</button>`
-        + `<button type="submit" class="send" aria-label="${tt('发送', 'Send')}" data-tip="${tt('发送', 'Send')}" data-keys="${label('enter')}">${icon('send')}</button></div></form>`
+        + `<button type="submit" class="send" disabled aria-label="${tt('发送', 'Send')}" data-tip="${tt('发送', 'Send')}" data-keys="${label('enter')}">${icon('send')}</button></div></form>`
 }
 
 const area = () => $('.pg-compose textarea')
-function grow() { const a = area(); a.style.height = 'auto'; a.style.height = Math.min(180, a.scrollHeight) + 'px' }
+function inputChanged() {
+    const a = area()
+    a.style.height = 'auto'
+    a.style.height = Math.min(180, a.scrollHeight) + 'px'
+    if (mountedApp) drawSend(mountedApp)
+}
 export function focus() { const a = area(); if (a && !a.disabled) a.focus() }
 export function insertText(text) {
     const a = area(); if (!a || a.disabled) return
@@ -55,9 +61,9 @@ export function insertText(text) {
     const pad = before && !/\s$/.test(before) ? ' ' : ''
     a.value = before + pad + text + after
     const pos = before.length + pad.length + text.length
-    grow(); a.focus(); a.setSelectionRange(pos, pos)
+    inputChanged(); a.focus(); a.setSelectionRange(pos, pos)
 }
-function setText(text) { const a = area(); a.value = text; grow(); a.setSelectionRange(text.length, text.length) }
+function setText(text) { const a = area(); a.value = text; inputChanged(); a.setSelectionRange(text.length, text.length) }
 
 export function loadText(text) { setText(String(text || '')); focus() }
 
@@ -461,7 +467,7 @@ function applyAc(app, idx, { insertOnly = false } = {}) {
         const rep = item.drill
         a.value = val.slice(0, ac.start) + rep + val.slice(ac.end)
         const pos = ac.start + rep.length
-        grow(); a.focus(); a.setSelectionRange(pos, pos)
+        inputChanged(); a.focus(); a.setSelectionRange(pos, pos)
         updateAc(app)
         return
     }
@@ -469,11 +475,11 @@ function applyAc(app, idx, { insertOnly = false } = {}) {
     closeAc()
     if (item.run && !insertOnly) {
         if (kind === 'slash') {
-            a.value = ''; grow(); drafts.set(app, '')
+            a.value = ''; inputChanged(); drafts.set(app, '')
         } else {
             const val = a.value
             a.value = (val.slice(0, start) + val.slice(end)).replace(/\s{2,}/g, ' ')
-            grow(); drafts.set(app, a.value)
+            inputChanged(); drafts.set(app, a.value)
         }
         item.run()
         return
@@ -483,7 +489,7 @@ function applyAc(app, idx, { insertOnly = false } = {}) {
     a.value = val.slice(0, start) + rep + val.slice(end)
     const pos = start + rep.length
     drafts.set(app, a.value)
-    grow(); a.focus(); a.setSelectionRange(pos, pos)
+    inputChanged(); a.focus(); a.setSelectionRange(pos, pos)
 }
 
 async function loadScopedMention(app, scope, q, mySeq) {
@@ -714,9 +720,10 @@ function updateAc(app) {
 }
 
 export function mount(app) {
+    mountedApp = app
     const a = area(), form = $('.pg-compose')
     a.addEventListener('input', () => {
-        grow(); recall = null
+        inputChanged(); recall = null
         clearTimeout(saving)
         const mine = key(app)
         saving = setTimeout(() => { if (key(app) === mine) drafts.set(app, a.value) }, 250)
@@ -797,7 +804,7 @@ export function show(app) {
     recall = null
     shown = key(app)
     a.value = drafts.get(app, '')
-    grow()
+    inputChanged()
     drawFiles(app)
     loadSlashCommands(app, { force: true })
 }
@@ -834,13 +841,14 @@ export async function send(app, given, opts = null) {
     const files = explicitFiles ? opts.files.slice() : mine.files.slice()
     if (sending.has(originKey) || (!text && !files.length)) return
     const typed = typeof given !== 'string'
+    if (typed && a.disabled) return
     if (typed && shown === null) shown = originKey
     if (!skipSlash && !files.length && text.startsWith('/')) {
         const handled = await tryRunTypedSlash(app, text)
         if (handled) {
             if (typed) {
                 if (key(app) === originKey && shown === originKey) {
-                    if (a.value.trim() === text) { clearTimeout(saving); a.value = ''; grow(); drafts.set(origin, '') }
+                    if (a.value.trim() === text) { clearTimeout(saving); a.value = ''; inputChanged(); drafts.set(origin, '') }
                 } else if (drafts.get(origin, '').trim() === text) {
                     drafts.set(origin, '')
                 }
@@ -848,6 +856,8 @@ export async function send(app, given, opts = null) {
             return
         }
     }
+    // Enter bypasses the submit button. Local actions like /settings still work without a model.
+    if (typed && !ready(app)) return
     if (files.some((f) => f.state === 'failed')) return toast(tt('部分附件上传失败，请移除或重试后再发送。', 'An attachment failed to upload. Remove or retry it before sending.'), { error: true })
     if (files.some((f) => f.state === 'uploading')) return toast(tt('附件上传中，请稍候。', 'Attachments are still uploading.'))
     sending.add(originKey)
@@ -872,7 +882,7 @@ export async function send(app, given, opts = null) {
         if (key(app) === originKey && shown === originKey) {
             clearTimeout(saving)
             a.value = ''
-            grow()
+            inputChanged()
             drafts.set(origin, '')
         } else if (drafts.get(origin, '').trim() === text) {
             drafts.set(origin, '')
@@ -963,6 +973,7 @@ export async function send(app, given, opts = null) {
         })
     } finally {
         sending.delete(originKey)
+        if (key(app) === originKey) drawSend(app)
     }
     if (!r.ok) {
         // not sent: remove optimistic bubble and restore words + attachments
@@ -1070,6 +1081,7 @@ function drawFiles(app) {
     const box = $('.pg-atts'), files = of(app).files
     box.hidden = !files.length
     box.innerHTML = renderAttachments(files, 'composer', { identity: app.identity.id, chat: app.chat })
+    drawSend(app)
 }
 export function attachRemove(app, index) {
     const files = of(app).files, [gone] = files.splice(index, 1)
@@ -1236,11 +1248,12 @@ const identityModelId = (app) => (app && app.identity && app.identity.model) || 
 const defaultEntry = (app) => models.resolveDefaultEntry(sources.models, sources.status, identityModelId(app))
 // A model by its own name; its source is said beside it, never in its place (models.js).
 const shownName = (m) => models.modelLabel(m)
-const ready = (app) => {
-    const idMod = identityModelId(app)
-    if (idMod && (entry(idMod) || sources.models.find((m) => m.model === idMod))) return true
+const ready = (app, model = current(app)) => {
+    if (!sources.read) return true
+    if (!model || model.enabled === false) return false
     const llm = (sources.status || {}).llm
-    return !llm || llm.ready !== false
+    // The host reports readiness of its global model, not a different chat or identity override.
+    return !llm || llm.ready !== false || !!(model.id && model.id !== llm.id)
 }
 const current = (app) => models.resolveChatModel(sources.models, sources.status, {
     chatModel: chatRow(app).model || '',
@@ -1283,6 +1296,7 @@ const effortChoiceToSend = (app, row, m, lvl) => {
 // Model picker aligned with Cursor / Zed ACP / OpenCode / T3 — delegates directly to
 // the shared SSOT `models.openModelConfigPopover()` also used by Settings › Models & Profile.
 export async function pickModel(app, anchor) {
+    if (!sources.models.length && !ready(app)) return onboarding.modelDialog(app, { after: () => app.refresh() })
     const btn = anchor && document.contains(anchor) ? anchor : $('.pick.model')
     if (sources.read) loadSources({ found: true })
     else if (!(await loadSources({ found: true }))) return said(failed.get('/api/app/models'), tt('无法加载模型列表', 'Failed to load models'))
@@ -2019,6 +2033,12 @@ export async function openFolder(app, { then } = {}) {
 }
 
 // ── what the composer shows of the chat's state ──
+function drawSend(app, usable = ready(app)) {
+    const a = area(), button = $('.pg-compose .send'), files = of(app).files
+    button.disabled = a.disabled || sending.has(key(app)) || !usable || (!a.value.trim() && !files.length)
+        || files.some((f) => f.state === 'uploading' || f.state === 'failed')
+}
+
 export function draw(app) {
     const row = chatRow(app), a = area()
     if (!a) return
@@ -2092,7 +2112,8 @@ export function draw(app) {
     sendButton.dataset.tip = busy ? tt('排队发送', 'Queue message') : tt('发送', 'Send')
     sendButton.setAttribute('aria-label', sendButton.dataset.tip)
     // until the models were read once, nothing is said about them (a host that does not answer is not "no model")
-    const model = $('.pick.model'), m = current(app), usable = !sources.read || (ready(app) && !!m)
+    const model = $('.pick.model'), m = current(app), usable = ready(app, m)
+    drawSend(app, usable)
     if (!sources.read) {
         model._html = ''
         model.textContent = tt('模型', 'Model')
@@ -2127,11 +2148,6 @@ export function draw(app) {
     const effort = $('.pick.effort')
     // Unified Cursor-style model menu hosts Effort / Context / Fast inside `.pick.model`
     effort.hidden = true
-    // beside the composer: what is still missing before it can answer
-    const notice = $('.pg-notice')
-    notice.hidden = usable
-    const html = usable ? '' : `${icon('alert', 14)}<span>${esc(tt('暂无可用模型', 'No available models'))}</span><button type="button" class="b" data-act="model-choose">${esc(tt('选择模型', 'Select model'))}</button>`
-    if (notice._html !== html) { notice.innerHTML = html; notice._html = html }
     const abar = $('.pg-approval-bar')
     if (abar) {
         const pendingHere = (app.approvals || []).filter((x) => (x.chat || 'main') === app.chat)

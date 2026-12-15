@@ -18,7 +18,8 @@ import { get, post, failed } from './api.js'
 import { $, $$, el, on, dialog, closeDialog, dialogOpen, menuOpen, press, toast, said, ask, loading, problem, ic, selectTriggerHtml, wireSelect } from './ui.js'
 import { icon } from './icons.js'
 import { prefs } from './prefs.js'
-import { meant, keysOf } from './keys.js'
+import { pageHeader } from './page-header.js'
+import { meant } from './keys.js'
 import { laneCapacity, layoutTimed } from './calendar-layout.js'
 import { calendarSources, readCalendars } from './calendar-sources.js'
 
@@ -151,7 +152,15 @@ export async function open(given) {
     app = given
     ++loadVersion; query = ''
     const host = $('.pc')
-    host.innerHTML = `
+    host.innerHTML = frameHtml()
+    wireFrame(host)
+    await load()
+    budget()
+}
+
+export function frameHtml() {
+    return `${pageHeader(tt('日历', 'Calendar'))}
+<div class="pc-main">
   <div class="pc-left"><button type="button" class="pc-create" data-act="cal-create" data-tip="${tt('新建', 'Create')}" data-keys="C">${icon('plus', 14)}<span>${tt('创建', 'Create')}</span></button>
     <div class="pc-mini"></div>
     <fieldset class="pc-cals"><legend>${tt('筛选', 'Filters')}</legend>
@@ -161,15 +170,19 @@ export async function open(given) {
     <div class="pc-budget"><b>${tt('今日自主预算', "Today's budget")}</b><div class="ubar"><i></i></div><small></small></div>
   </div>
   ${sashHtml('calendar')}
-  <div class="pc-main">
-    <div class="pc-head">${ic('sidebar', tt('展开左栏', 'Show sidebar'), { act: 'side-toggle', keys: keysOf('sidebar'), cls: 'show-side' })}
+  <div class="pc-content">
+    <div class="pc-head">
       <button type="button" class="pc-today" data-act="cal-today" data-tip="${tt('回到今天', 'Go to today')}" data-keys="T">${tt('今天', 'Today')}</button>${ic('left', tt('上一段', 'Previous'), { act: 'cal-step', keys: 'K', cls: 'prev', attrs: 'data-arg="-1"' })}${ic('right', tt('下一段', 'Next'), { act: 'cal-step', keys: 'J', cls: 'next', attrs: 'data-arg="1"' })}<h2></h2>
       <input type="search" class="pc-find" placeholder="${tt('搜索日历', 'Search calendar')}" aria-label="${tt('搜索日历', 'Search calendar')}" data-tip="${tt('搜索', 'Search')}" data-keys="/">
       ${selectTriggerHtml({ cls: 'pc-source', attrs: `aria-label="${tt('日历身份', 'Calendar identity')}"` })}
       <span class="pc-views seg" role="radiogroup" aria-label="${tt('视图', 'View')}">${VIEWS.map(([k, z, e, key]) => `<button type="button" role="radio" aria-checked="${k === view}" data-act="cal-view" data-arg="${k}" data-tip="${tt(z + '视图', e + ' view')}" data-keys="${key.toUpperCase()}">${tt(z, e)}</button>`).join('')}</span>
       ${selectTriggerHtml({ cls: 'pc-views-sel', value: view, label: (() => { const cur = VIEWS.find(([k]) => k === view) || VIEWS[0]; return tt(cur[1], cur[2]) })(), attrs: `aria-label="${esc(tt('切换视图', 'Switch view'))}"` })}</div>
     <div class="pc-body">${loading()}</div>
-  </div>`
+  </div>
+</div>`
+}
+
+function wireFrame(host) {
     $$('[data-cal]', host).forEach((box) => { box.onchange = () => { SHOW[box.dataset.cal] = box.checked; draw() } })
     selectSource(app.identity.id)
     picker = wireSelect(host.querySelector('.pc-source'), {
@@ -216,8 +229,6 @@ export async function open(given) {
     resizing.observe(body)
     clearInterval(clock); clock = setInterval(() => { if (app.view === 'calendar') nowLine(); else clearInterval(clock) }, 30000)
     clearInterval(reloading); reloading = setInterval(() => { if (app.view !== 'calendar') return clearInterval(reloading); if (!pop && !dragging && !dialogOpen() && !document.hidden) load(true) }, 30000)
-    await load()
-    budget()
 }
 
 export async function load(quiet = false) {

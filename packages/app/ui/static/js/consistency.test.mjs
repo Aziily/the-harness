@@ -255,6 +255,14 @@ test('filterCatalogModels supports multi-keyword search, relevance ranking, exac
     assert.deepEqual(descHit.items.map((m) => m.id), ['anthropic/claude-opus-4.6'])
 })
 
+test('the composer starts with one model control and Send disabled', async () => {
+    const { frameHtml } = await import('./composer.js')
+    const html = frameHtml()
+    assert.match(html, /data-act="model-pick"/)
+    assert.doesNotMatch(html, /pg-notice|model-choose/)
+    assert.match(html, /class="send"[^>]*disabled/)
+})
+
 test('composer resolves chat model with 3-tier SSOT: chat override -> identity default -> global default', () => {
     const modelsList = [
         { id: 'm-dpsk', provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },

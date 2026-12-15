@@ -21,9 +21,9 @@ desktop shell (`shell/`, a Tauri window) is installed, it opens the shell's wind
 | Chat | Title bar, conversation stream (messages, place events, Behavior Tree reactions, tool actions with 5 outcomes `✓ ⊘ ✕ ■ ?`, inline artifacts and sandboxed HTML widgets, approval cards), composer (workspace, model, effort), and context inspector status bar |
 | Right panel & terminal | Floating Overview card or resizable Split Work Pane (`Overview`, `Timeline`, `Review / Changes`, `Files`, `Browser`) plus independent bottom `Terminal` drawer (`Ctrl+\``) |
 | Calendar | Day, week, month, year, and schedule views of agent activity, refusals, sleep windows, and scheduled events |
-| Commons | Local multi-agent rooms and shared files (`Commons`), passive creations (`Showcase`), and RSS/Atom/JSON/webpage subscriptions (`Feeds`) |
+| Commons | Local multi-agent rooms and shared files (`Rooms`), passive creations (`Showcase`), and RSS/Atom/JSON/webpage subscriptions (`Feeds`) |
 | Customizations | Two-pane workbench for `Skills`, `Rules`, `Memory`, `Behavior Tree` (with 0-LLM dry-run simulator), `MCP & Connectors`, and `Packages` |
-| Settings | SSOT `CATALOG_PAGES` split into **Global** (`General`, `Models`, `Safety & Permissions`, `Integrations`, `About`) and **Ghost Bot** (`Profile & Persona`, `Budget & Autonomy`, `Usage`, `Channels & Sources`, `Learning & Memory`), with live cross-page search |
+| Settings | SSOT `CATALOG_PAGES` split into **Global** (`General`, `Models & Providers`, `Safety & Defaults`, `Integrations`, `Data & About`) and **Ghost Bot** (`Profile & Persona`, `Budget & Autonomy`, `Usage`, `Channels & Sources`, `Learning & Memory`), with live cross-page search |
 | Ghost Bot wizard | Switch, import from OpenClaw or Hermes, or create/onboard via the 3-step progressive-disclosure wizard (identity & limits, model provider, channels) |
 
 The desktop shell raises system notifications from `/api/agent/notifications` (approvals, the

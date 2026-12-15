@@ -1455,7 +1455,6 @@ function actions() {
     on('msg-fork', (n) => app.forkChat(app.chat, { seq: n.dataset.arg }))
     on('msg-rewind', (n) => rewindTo(n.dataset.arg))
     on('msg-regen', (n) => regenerate(n.dataset.arg))
-    on('model-choose', () => onboarding.modelDialog(app, { first: false, after: () => app.refresh() }))
     on('model-pick', (n) => composer.pickModel(app, n))
     on('effort-pick', (n) => composer.pickEffort(app, n))
     on('mode-pick', (n) => composer.pickMode(app, n))

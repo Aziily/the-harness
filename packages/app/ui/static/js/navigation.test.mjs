@@ -87,6 +87,7 @@ const appBody = new MiniEl('div')
 appBody.className = 'app-body'
 const doc = {
     body: new MiniEl('body'),
+    documentElement: new MiniEl('html'),
     activeElement: null,
     createElement: (tag) => new MiniEl(tag),
     querySelector: (sel) => (sel === '.app-body' ? appBody : null),
@@ -104,7 +105,7 @@ const settings = await import('./settings.js')
 
 test('commons.js and customizations.js export unified SSOT TABS catalogs and Commons header aligns with sidebar', () => {
     assert.deepEqual(commons.TABS, [
-        ['commons', '公共空间', 'Commons', 'chat'],
+        ['commons', '房间', 'Rooms', 'chat'],
         ['showcase', '作品橱窗', 'Showcase', 'model'],
         ['feeds', '世界订阅', 'Feeds', 'browser'],
     ])
@@ -115,10 +116,70 @@ test('commons.js and customizations.js export unified SSOT TABS catalogs and Com
         assert.equal(tuple.length, 4)
         assert.ok(tuple[1] && tuple[2] && tuple[3])
     }
+})
 
-    const commonsSrc = read('js/commons.js')
-    assert.match(commonsSrc, /<h2>\$\{esc\(tt\('公共空间',\s*'Commons'\)\)\}<\/h2>/, 'Commons header must match sidebar label Commons / 公共空间')
-    assert.doesNotMatch(commonsSrc, /<h2>\$\{esc\(tt\('空间',\s*'Spaces'\)\)\}<\/h2>/, 'Commons header must not diverge to Spaces / 空间')
+test('Commons names the page once and keeps the rooms route in both languages', async (t) => {
+    const { setLanguage } = await import('./i18n.js')
+    const root = new MiniEl()
+    t.mock.method(doc, 'querySelector', (sel) => sel === '.pg-commons' ? root : null)
+    t.after(() => setLanguage('en'))
+    for (const [locale, title, rooms] of [['en', 'Commons', 'Rooms'], ['zh', '公共空间', '房间']]) {
+        setLanguage(locale)
+        commons.draw({ identity: { id: 'default' } }, { force: true })
+        const head = root.innerHTML.split('</header>')[0]
+        assert.ok(head.includes(`<h2>${title}</h2>`))
+        assert.equal(head.split(`>${title}<`).length - 1, 1)
+        assert.match(head, /data-act="commons-tab" data-arg="commons"/)
+        assert.ok(head.includes(`<span>${rooms}</span>`))
+        assert.doesNotMatch(head, /commons-refresh/)
+    }
+})
+
+test('Calendar has one sidebar toggle in the shared title bar above the whole stage', async (t) => {
+    const { frameHtml } = await import('./calendar.js')
+    const { setLanguage } = await import('./i18n.js')
+    t.after(() => setLanguage('en'))
+    for (const [locale, title] of [['en', 'Calendar'], ['zh', '日历']]) {
+        setLanguage(locale)
+        const [head, stage] = frameHtml().split('</header>')
+        assert.match(head, /<header class="cu-head">/)
+        assert.match(head, /data-act="side-toggle"/)
+        assert.ok(head.includes(`<h2>${title}</h2>`))
+        assert.match(stage, /class="pc-main"[\s\S]*data-act="cal-create"[\s\S]*class="pc-head"/)
+        assert.doesNotMatch(stage, /data-act="side-toggle"/)
+    }
+})
+
+test('Profile shows distinct identity IDs and file status without repeating names', async (t) => {
+    const profile = await import('./pages/profile.js')
+    t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({}) }))
+    const files = [
+        { name: 'IDENTITY.md', text: '# Identity\nName' },
+        { name: 'SOUL.md', text: '# Soul' },
+        { name: 'USER.md', text: '' },
+    ]
+    const draw = (name) => profile.draw({
+        id: 'default', name, app: { identity: { id: 'default' } },
+        get: async (path) => path === '/api/app/persona' ? { files } : {},
+        setting: () => '', value: () => '',
+    })
+    const html = await draw('default')
+    assert.doesNotMatch(html, /<small>(?:default|Identity|Soul|Empty)<\/small>/)
+    assert.match(html, /<b>IDENTITY\.md<\/b>[\s\S]*>2 lines</)
+    assert.match(html, /<b>USER\.md<\/b>[\s\S]*>empty</)
+    assert.match(html, /data-ws-pick/)
+    assert.match(html, /class="lb av-up"/)
+    assert.match(await draw('Nova'), /<small>default<\/small>/)
+})
+
+test('App README lists the current settings page titles and Commons tabs', async () => {
+    const { SECTIONS } = await import('./i18n.js')
+    const readme = read('../../README.md')
+    for (const [page, entries] of [['Settings', SECTIONS], ['Commons', commons.TABS]]) {
+        const row = readme.split('\n').find((line) => line.startsWith(`| ${page} |`))
+        assert.ok(row, page)
+        for (const [, , title] of entries) assert.ok(row.includes('`' + title + '`'), title)
+    }
 })
 
 test('palette.buildViewCommands covers Calendar, Commons (+ sub-tabs), Customizations (+ all 6 sub-tabs), and Settings', () => {

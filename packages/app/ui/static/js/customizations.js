@@ -8,10 +8,10 @@
 //   - Packages: real settings context wired to /api/app/settings & /api/agent/settings
 import { esc, tt, evidence, when, treeNodeLabel } from './i18n.js'
 import { get, post, failed } from './api.js'
-import { $, $$, ic, on, loading, empty, problem, toast, said, confirm, dialog, closeDialog, mark, selectTriggerHtml, wireSelect } from './ui.js'
+import { $, $$, on, loading, empty, problem, toast, said, confirm, dialog, closeDialog, mark, selectTriggerHtml, wireSelect } from './ui.js'
 import { icon } from './icons.js'
 import { prefs } from './prefs.js'
-import { keysOf } from './keys.js'
+import { pageHeader } from './page-header.js'
 import { settingRow, wireSettings } from './fields.js'
 import { rulesDialog } from './rules.js'
 import { sashHtml } from './sash.js'
@@ -194,14 +194,9 @@ export async function render(app) {
     const host = $('.pg-custom')
     if (!host) return
     editorDirty = false
-    host.innerHTML = `<header class="cu-head">
-        ${ic('sidebar', tt('展开左栏', 'Show sidebar'), { act: 'side-toggle', keys: keysOf('sidebar'), cls: 'show-side' })}
-        <h2>${tt('自定义', 'Customizations')}</h2>
-        <nav class="cu-tabs" role="tablist" aria-label="${tt('自定义分类', 'Customization tabs')}">
-            ${TABS.map(([id, zh, en, icName]) => `<button type="button" role="tab" aria-selected="${tab === id}" class="${tab === id ? 'on' : ''}" data-cu-tab="${id}">${icon(icName, 14)}<span>${tt(zh, en)}</span></button>`).join('')}
-        </nav>
-    </header>
-    <div class="cu-body">${loading()}</div>`
+    const tabs = TABS.map(([id, zh, en, icName]) => `<button type="button" role="tab" aria-selected="${tab === id}" class="${tab === id ? 'on' : ''}" data-cu-tab="${id}">${icon(icName, 14)}<span>${tt(zh, en)}</span></button>`).join('')
+    host.innerHTML = pageHeader(tt('自定义', 'Customizations'), { tabs, tabLabel: tt('自定义分类', 'Customization tabs') })
+        + `<div class="cu-body">${loading()}</div>`
     host.querySelectorAll('[data-cu-tab]').forEach((b) => {
         b.onclick = async () => {
             if (b.dataset.cuTab === tab) return

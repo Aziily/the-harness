@@ -29,10 +29,12 @@ const fixture = `<!doctype html><html lang="zh-CN" data-theme="light"><meta char
       <div class="pg-composer-dock"></div>
     </div>
   </main>
+  <div class="pg-layer"></div>
 </div>
 <output id="result">RUNNING</output>
 <script type="module">
 import * as composer from '/js/composer.js'
+import * as onboarding from '/js/onboarding.js'
 import * as chat from '/js/chat.js'
 import { setLanguage } from '/js/i18n.js'
 import { on, wireActions } from '/js/ui.js'
@@ -40,6 +42,7 @@ import { on, wireActions } from '/js/ui.js'
 const $ = (s) => document.querySelector(s)
 const check = (cond, msg) => { if (!cond) throw new Error(msg) }
 const nextFrame = () => new Promise((r) => setTimeout(r, 25))
+const visible = (el) => el?.checkVisibility({ visibilityProperty: true })
 
 try {
     setLanguage('zh')
@@ -50,6 +53,7 @@ try {
     const stopRequests = []
     window.fetch = async (url, opts) => {
         const u = new URL(url, location.href)
+        if (u.pathname === '/api/app/found') return Response.json({ needed: true })
         if (u.pathname === '/api/agent/stop' && opts && opts.method === 'POST') {
             const body = JSON.parse(opts.body || '{}')
             stopRequests.push(body)
@@ -99,6 +103,8 @@ try {
 
     on('turn-stop', () => composer.stop(app))
     wireActions(document.body)
+
+    await composer.loadSources()
 
     const verifyTheme = async (theme) => {
         document.documentElement.dataset.theme = theme
@@ -160,6 +166,15 @@ try {
         await nextFrame()
         check(btn.hidden === true, theme + ': stop button hides once idle')
         check(stateEl.textContent === '', theme + ': header clears once idle')
+
+        // With no configured model, the wizard and composer take turns offering setup.
+        const pick = $('.pg-compose [data-act="model-pick"]')
+        await onboarding.start(app)
+        const later = $('[data-later]')
+        check(visible(later) && !visible(pick), theme + ': only the wizard prompts for a model')
+        later.click()
+        check(!visible(later) && visible(pick), theme + ': deferring setup restores the model picker')
+        check($('.pg-compose .send').disabled, theme + ': Send remains disabled without a model')
     }
 
     await verifyTheme('light')
@@ -230,7 +245,7 @@ test('reconcilePending drops pending message when job settles via interrupted be
     assert.deepEqual(left, [])
 })
 
-test('real Chromium verifies Stop -> Stopping… -> Force stop -> Idle in light and dark themes', { skip: !chrome }, async () => {
+test('real Chromium verifies Stop, Force stop and model setup in light and dark themes', { skip: !chrome }, async () => {
     const server = createServer(async (req, res) => {
         const url = new URL(req.url || '/', 'http://127.0.0.1')
         if (url.pathname === '/fixture.html') {

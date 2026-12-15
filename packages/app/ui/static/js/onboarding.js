@@ -115,6 +115,7 @@ ${first && (f.elsewhere || []).length ? `<button type="button" class="imp" data-
 <div class="row"><span class="res" role="status"></span>${first ? `<button type="button" class="btn quiet" data-later>${tt('稍后再选模型', 'Choose a model later')}</button>` : `<button type="button" class="btn quiet" data-cancel>${tt('取消', 'Cancel')}</button>`}<button type="button" class="btn" data-try data-default>${tt('测试连接', 'Test connection')}</button></div>`, {
         onClose: () => { cleanupExtra(); cleanupKept() },
     })
+    d.classList.add('model-setup')
     let chosen = start, directory = null
     let extraState = null
     let keptCb = null

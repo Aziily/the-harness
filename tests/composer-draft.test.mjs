@@ -23,6 +23,7 @@ class MockElement {
         this.selectionEnd = 0
         this.style = {}
         this.attrs = new Map()
+        this.dataset = {}
         this.children = []
         this.parentElement = null
         this.listeners = new Map()
@@ -32,6 +33,7 @@ class MockElement {
             add: (...names) => { for (const n of names) this._classes.add(n) },
             remove: (...names) => { for (const n of names) this._classes.delete(n) },
             contains: (n) => this._classes.has(n),
+            toggle: (n, on) => on ? this._classes.add(n) : this._classes.delete(n),
         }
     }
     setAttribute(k, v) { this.attrs.set(k, String(v)) }
@@ -71,6 +73,8 @@ const acBox = new MockElement('div')
 const attsBox = new MockElement('div')
 const chatArea = new MockElement('section')
 const queueBox = new MockElement('div')
+const buttons = new Map(['.pg-compose .send', '.pg-compose .stop', '.pick.model', '.pick.effort', '.pick.where']
+    .map((sel) => [sel, new MockElement('button')]))
 const body = new MockElement('body')
 const storage = new MockStorage()
 
@@ -95,6 +99,7 @@ globalThis.document = {
     body,
     createElement(tag) { return new MockElement(tag) },
     querySelector(sel) {
+        if (buttons.has(sel)) return buttons.get(sel)
         if (sel === '.pg-compose textarea') return textarea
         if (sel === '.pg-compose') return form
         if (sel === '.pg-ac') return acBox
@@ -140,8 +145,13 @@ const attachCalls = []
 const deletedChats = []
 let nextCreatedChatId = 0
 let attachHandler = null
+let modelStatus = null
 globalThis.fetch = (url, opts = {}) => {
     const u = String(url)
+    if (modelStatus && u.startsWith('/api/app')) {
+        const data = u === '/api/app' ? { llm: modelStatus.llm } : u === '/api/app/models' ? { models: modelStatus.models } : {}
+        return Promise.resolve({ ok: true, json: async () => data })
+    }
     if (u.startsWith('/api/agent/commands')) {
         return Promise.resolve({
             ok: true,
@@ -519,7 +529,7 @@ test('draft chat send with image attachment preserves previewUrl, updates adopte
     assert.match(initialPending.files[0].previewUrl, /^blob:test-/)
 
     // Wait for newChat + uploadFileToChat + adoptDraft + say request
-    for (let i = 0; i < 20 && pendingSays.length === 0; i++) await new Promise((r) => setTimeout(r, 1))
+    for (let i = 0; i < 20 && pendingSays.length === 0; i++) await new Promise((r) => realSetTimeout(r, 1))
     assert.equal(attachCalls.length, 1)
     assert.equal(adoptedCalls.length, 1)
     const realChat = adoptedCalls[0].realChat
@@ -583,7 +593,7 @@ test('draft chat partial multi-attachment upload failure deletes temp chat and r
     // Retrying now must re-upload BOTH files to the newly created chat (not reuse stale id from deleted chat)
     const beforeRetryCount = attachCalls.length
     const retrySend = composer.send(app)
-    for (let i = 0; i < 20 && pendingSays.length === 0; i++) await new Promise((r) => setTimeout(r, 1))
+    for (let i = 0; i < 20 && pendingSays.length === 0; i++) await new Promise((r) => realSetTimeout(r, 1))
     assert.equal(attachCalls.length - beforeRetryCount, 2, 'both files must be re-uploaded to the new chat')
     assert.equal(pendingSays.length, 1)
     assert.deepStrictEqual(pendingSays[0].payload.files, ['att-retry-3', 'att-retry-4'])
@@ -630,7 +640,7 @@ test('dropping files onto the chat area attaches them and drops outside the chat
     chatArea.dispatch('drop', dropEv)
     assert.equal(dropEv.defaultPrevented, true)
     assert.equal(chatArea.classList.contains('dropping'), false)
-    for (let i = 0; i < 20 && attachCalls.length === 0; i++) await new Promise((r) => setTimeout(r, 1))
+    for (let i = 0; i < 20 && attachCalls.length === 0; i++) await new Promise((r) => realSetTimeout(r, 1))
     assert.equal(attachCalls.length, 1)
     assert.equal(attachCalls[0].name, 'notes.txt')
 
@@ -643,4 +653,70 @@ test('dropping files onto the chat area attaches them and drops outside the chat
     const outsideDrop = makeDragEvent('drop', [file])
     globalThis.window.dispatch('drop', outsideDrop)
     assert.equal(outsideDrop.defaultPrevented, true)
+})
+
+test('Send follows model availability, draft edits, attachments and read-only chats without disabling Stop', async () => {
+    resetHarness()
+    const app = makeApp({ chat: 'chat-send' })
+    const send = buttons.get('.pg-compose .send'), stop = buttons.get('.pg-compose .stop')
+    const model = { id: 'local', model: 'local-model', provider: 'ollama', efforts: ['low'] }
+    app.busy = () => true
+    composer.mount(app)
+    composer.show(app)
+    modelStatus = { llm: { ready: false, model: 'unconfigured' }, models: [] }
+    await composer.loadSources()
+    composer.draw(app)
+    assert.equal(send.disabled, true)
+    assert.equal(stop.hidden, false)
+    assert.equal(stop.disabled, false)
+    textarea.value = 'save this draft'
+    textarea.dispatch('input')
+    assert.equal(send.disabled, true)
+    textarea.dispatch('keydown', { key: 'Enter', preventDefault() {} })
+    assert.equal(pendingSays.length, 0)
+    assert.equal(textarea.value, 'save this draft')
+    let opened
+    app.openSettings = (page) => { opened = page }
+    composer.loadText('/settings')
+    await composer.send(app)
+    assert.equal(opened, 'general', 'local slash actions work without a model')
+
+    // A chat or identity can have a working model with no global default.
+    modelStatus.models = [model]
+    await composer.loadSources()
+    app.row = () => ({ kind: 'new', model: model.id })
+    composer.draw(app)
+    assert.equal(send.disabled, true)
+    composer.insertText('follow-up')
+    assert.equal(send.disabled, false)
+    const sent = composer.send(app)
+    assert.equal(send.disabled, true)
+    pendingSays[0].succeed()
+    await sent
+    app.row = () => ({ kind: 'new' })
+    app.identity.model = model.id
+    composer.draw(app)
+    composer.loadText('   ')
+    assert.equal(send.disabled, true)
+    app.isDraft = () => true
+    fileInput.files = [{ name: 'notes.txt', type: 'text/plain', size: 12 }]
+    fileInput.dispatch('change')
+    assert.equal(send.disabled, false, 'a local draft attachment can be sent alone')
+    composer.attachRemove(app, 0)
+    assert.equal(send.disabled, true)
+    textarea.value = 'message'
+    textarea.dispatch('input')
+    assert.equal(send.disabled, false)
+    app.identity.model = ''
+    modelStatus.llm = { ...model, ready: false }
+    await composer.loadSources()
+    composer.draw(app)
+    assert.equal(send.disabled, true, 'a listed default can still be unavailable')
+    modelStatus.llm.ready = true
+    await composer.loadSources()
+    composer.draw(app)
+    assert.equal(send.disabled, false, 'a ready default enables the current draft')
+    app.row = () => ({ kind: 'earlier' })
+    composer.draw(app)
+    assert.equal(send.disabled, true)
 })

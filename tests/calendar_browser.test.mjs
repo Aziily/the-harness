@@ -12,6 +12,8 @@ const chrome = process.env.HARNESS_TEST_CHROME
 const chromeFlags = process.env.HARNESS_TEST_CHROME_OUTER_SANDBOX === '1' ? ['--no-sandbox', '--disable-breakpad'] : []
 const staticRoot = new URL('../packages/app/ui/static/', import.meta.url)
 const fixture = `<!doctype html><html lang="en"><meta charset="utf-8">
+<link rel="stylesheet" href="/archive/archive.css">
+<link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/app.css">
 <div class="app" data-view="calendar"><div class="pc"></div></div><output id="result">RUNNING</output>
 <script type="module">
@@ -45,6 +47,13 @@ try {
     keys.start({ blocked: () => false })
     wireActions(document.body)
     await calendar.open(app)
+    for (const theme of ['light', 'dark']) {
+        document.documentElement.dataset.theme = theme
+        const title = $('.pc header').getBoundingClientRect()
+        const stage = $('.pc-main').getBoundingClientRect()
+        check(title.height > 0 && stage.height > 0 && stage.top === title.bottom,
+            theme + ': calendar stage starts directly below its title bar')
+    }
     const block = await waitFor('.pc-group')
     check($$('.pc-group').length === 1, 'one block for the burst')
     check(block.getBoundingClientRect().height >= 24, 'block has a usable click target')
@@ -261,10 +270,13 @@ async function inChromium(page) {
     const server = createServer(async (req, res) => {
         const path = new URL(req.url, 'http://localhost').pathname
         if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
-        if (path !== '/app.css' && !/^\/js\/[a-z0-9-]+\.js$/.test(path)) return res.writeHead(404).end()
+        const type = ['/app.css', '/tokens.css', '/archive/archive.css'].includes(path) ? 'text/css'
+            : /^\/archive\/fonts\/[a-z0-9-]+\.ttf$/.test(path) ? 'font/ttf'
+            : /^\/js\/[a-z0-9-]+\.js$/.test(path) ? 'text/javascript' : null
+        if (!type) return res.writeHead(404).end()
         try {
             const data = await readFile(new URL(path.slice(1), staticRoot))
-            res.writeHead(200, { 'Content-Type': path.endsWith('.css') ? 'text/css' : 'text/javascript' }).end(data)
+            res.writeHead(200, { 'Content-Type': type }).end(data)
         } catch { res.writeHead(404).end() }
     })
     try {

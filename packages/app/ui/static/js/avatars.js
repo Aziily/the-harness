@@ -139,8 +139,8 @@ export function renderAvatarPickerHtml({ preset = 'ghost-cyan', previewDataUrl =
         + `<span class="av-plus" aria-hidden="true">+</span></label>`
         + `</div>`
         + `<div class="av-acts">`
-        + `<label class="btn quiet av-up"><span>${tt('上传头像', 'Upload image')}</span><input type="file" accept="image/*" data-av-file hidden></label>`
-        + `<button type="button" class="btn quiet av-reset" data-av-reset${hasCustomImg ? '' : ' hidden'}>${tt('恢复鬼魂头像', 'Use ghost avatar')}</button>`
+        + `<label class="lb av-up"><span>${tt('上传头像', 'Upload image')}</span><input type="file" accept="image/*" data-av-file hidden></label>`
+        + `<button type="button" class="lb av-reset" data-av-reset${hasCustomImg ? '' : ' hidden'}>${tt('恢复鬼魂头像', 'Use ghost avatar')}</button>`
         + `</div></div></div>`
 }
 

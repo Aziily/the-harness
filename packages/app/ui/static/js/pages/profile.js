@@ -63,7 +63,7 @@ export async function draw(ctx) {
         : ''
     const overview = `<div class="lg">${tt('身份信息', 'Identity')}</div>`
         + `<div class="sr" data-avatar-row><div><b>${tt('头像', 'Avatar')}</b><small data-av-status role="status"></small></div><div class="ctl">${renderAvatarPickerHtml({ preset: avPreset, existingIdentity: avIdent })}</div></div>`
-        + `<div class="sr" data-rename><div><b id="sr-rename">${tt('显示名', 'Display name')}</b><small>${esc(ctx.id)}</small></div><div class="ctl"><input type="text" aria-labelledby="sr-rename" value="${esc(ctx.name)}"></div></div>`
+        + `<div class="sr" data-rename><div><b id="sr-rename">${tt('显示名', 'Display name')}</b><small${ctx.name === ctx.id ? ' hidden' : ''}>${esc(ctx.id)}</small></div><div class="ctl"><input type="text" aria-labelledby="sr-rename" value="${esc(ctx.name)}"></div></div>`
         + `<div class="sr" data-own-model-row><div><b id="sr-own-model">${tt('默认模型', 'Default model')}</b></div><div class="ctl">${models.modelTriggerHtml({ html: triggerHtml, attrs: `aria-labelledby="sr-own-model" data-own-model data-value="${esc(mine)}"` })}</div></div>`
         + `<div class="sr" data-ws-path-row><div><b id="sr-ws-path">${tt('个人空间目录', 'Personal space folder')}</b>${wsSub ? `<small data-ws-sub>${esc(wsSub)}</small>` : ''}</div><div class="ctl bw-path-row"><input type="text" aria-labelledby="sr-ws-path" data-ws-path value="${esc(wsPathVal)}" placeholder="${tt('默认', 'Default')}" spellcheck="false"><button type="button" class="btn quiet" data-ws-pick>${tt('浏览', 'Browse')}</button></div></div>`
         + ctx.setting('agent.workspace_quota_mb', { step: 128, resettable: true })
@@ -79,13 +79,11 @@ export async function draw(ctx) {
                 ? personaFiles.map((f) => {
                     const raw = (f.text || '').trim()
                     const lines = raw ? raw.split(/\r?\n/).length : 0
-                    const firstLine = raw ? (raw.split(/\r?\n/).find((l) => l.trim()) || '').replace(/^#+\s*/, '').slice(0, 72) : ''
                     const action = isCurrentActive
                         ? `<button type="button" class="lb" data-act="customizations-jump" data-arg="rules" data-rule="${esc(`persona:${f.name}`)}">${tt('编辑…', 'Edit…')}</button>`
                         : `<button type="button" class="lb" data-act="persona-modal-edit" data-arg="${esc(f.name)}">${tt('编辑…', 'Edit…')}</button>`
                     return row({
                         title: esc(f.name),
-                        sub: esc(firstLine || tt('空', 'Empty')),
                         marks: raw ? `<span class="fv">${tt(`${lines} 行`, `${lines} line${lines === 1 ? '' : 's'}`)}</span>` : mark(tt('空', 'empty'), 'off'),
                         actions: action,
                     })
@@ -138,10 +136,12 @@ export function wire(ctx, pane) {
     })
     const name = pane.querySelector('[data-rename] input')
     if (name) {
+        const id = pane.querySelector('[data-rename] small')
         name.dataset.was = name.value
         name.onchange = () => lock(name, post('/api/agent/identity', { action: 'rename', id: ctx.id, name: name.value }).then((r) => {
             if (!r.ok) { name.value = name.dataset.was; return flash(name.parentElement, r.error || tt('重命名失败', 'Failed to rename'), { error: true, fix: r.fix || '' }) }
             name.dataset.was = name.value
+            id.hidden = name.value.trim() === ctx.id
             flash(name.parentElement, tt('已保存', 'Saved'))
             ctx.app.reloadIdentities()
         }))
