@@ -1778,8 +1778,21 @@ body.proj-dragging .pg-proj .proj-acts { opacity: 0 !important; }
 .pc-main { padding: 0; container-type: inline-size; overflow: hidden; }
 .pc-today { height: 28px; padding: 0 10px; border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); font-size: 12.5px; }
 .pc-find { margin-left: auto; flex: 0 1 170px; min-width: 84px; width: auto; height: 28px; padding: 0 9px; border-radius: var(--r-sm, 6px); font-size: 12.5px; }
+.pc-head .pc-source { flex: none; width: auto; max-width: min(160px, 32%); min-width: 68px; height: 28px; padding: 0 8px; font-size: 12.5px; }
+.pc.read-only .pc-source { color: var(--ar-accent); }
+.pc.read-only :is(.pc-create, .pc-budget, .pc-own) { display: none; }
+.pc.read-only :is(.pc-col, .pc-month .cell) { cursor: default; }
 .pc-views { flex: none; }
 .pc-views-sel { display: none; width: auto; height: 28px; padding: 0 8px; border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); background: var(--ar-surface); color: var(--ar-fg); font-size: 12.5px; flex: none; }
+@container (max-width: 850px) {
+	.pc-head:has(.pc-source:not([hidden])) .pc-views { display: none; }
+	.pc-head:has(.pc-source:not([hidden])) .pc-views-sel { display: inline-flex; }
+}
+@container (max-width: 610px) {
+	.pc-head:has(.pc-source:not([hidden])) { flex-wrap: wrap; height: auto; padding-block: 6px; }
+	.pc-head:has(.pc-source:not([hidden])) h2 { flex: 1 0 calc(100% - 200px); }
+	.pc-head:has(.pc-source:not([hidden])) .pc-find { flex: 1 1 32%; }
+}
 @container (max-width: 720px) {
 	.pc-views { display: none; }
 	.pc-views-sel { display: inline-flex; }
