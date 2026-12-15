@@ -1,6 +1,7 @@
 """Official Feishu SDK event worker; the parent serves the Agent Space Protocol."""
 
 import argparse
+import asyncio
 import json
 import logging
 import os
@@ -11,7 +12,11 @@ from .transport import DOMAINS
 
 
 def emit(value):
-    print(json.dumps(value, ensure_ascii=False), flush=True)
+    try:
+        print(json.dumps(value, ensure_ascii=False), flush=True)
+    except (BrokenPipeError, OSError):
+        return False
+    return True
 
 
 def main(argv=None):
@@ -43,8 +48,34 @@ def main(argv=None):
     handler_log.addFilter(SafeLog())
     logger.addHandler(handler_log)
 
+    pipe_closed = False
+
+    def stop_on_pipe_closed():
+        nonlocal pipe_closed
+        if pipe_closed:
+            return
+        pipe_closed = True
+        loop = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            ws_client = getattr(getattr(lark, "ws", None), "client", None)
+            loop = getattr(ws_client, "loop", None)
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
+
+    def send(value):
+        if pipe_closed:
+            return False
+        if emit(value):
+            return True
+        stop_on_pipe_closed()
+        return False
+
     def received(event):
-        emit({"type": "event", "data": json.loads(lark.JSON.marshal(event))})
+        if pipe_closed:
+            return
+        send({"type": "event", "data": json.loads(lark.JSON.marshal(event))})
 
     handler = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(received).build()
 
@@ -52,24 +83,40 @@ def main(argv=None):
         # The pinned SDK has no initial-connect observer. These two lifecycle
         # hooks report established/lost connections, including reconnects.
         async def _connect(self):
+            if pipe_closed:
+                return
             await super()._connect()
-            emit({"type": "online", "online": True})
+            send({"type": "online", "online": True})
 
         async def _disconnect(self):
-            emit({"type": "online", "online": False})
+            send({"type": "online", "online": False})
             await super()._disconnect()
+
+        async def _reconnect(self):
+            if pipe_closed:
+                return
+            await super()._reconnect()
 
     client = Client(args.app_id, os.environ.get("HARNESS_FEISHU_APP_SECRET", ""),
                     domain=DOMAINS[args.domain], event_handler=handler, log_level=lark.LogLevel.ERROR)
     try:
         client.start()
     except Exception as error:
+        if pipe_closed:
+            return 1
         # SDK errors may contain connection URLs. Keep credentials and those URLs
         # out of the parent's structured output.
-        emit({"type": "error", "message": f"Feishu WebSocket connection failed ({type(error).__name__})"})
+        send({"type": "error", "message": f"Feishu WebSocket connection failed ({type(error).__name__})"})
         return 1
-    return 0
+    return 1 if pipe_closed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    try:
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        # Avoid CPython's shutdown flush printing "Exception ignored" and
+        # replacing the exit code with 120 when stdout is already broken.
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    sys.exit(code)
