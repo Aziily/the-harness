@@ -12,7 +12,7 @@ description: "一键领养面向硕博与科研申请者的 Ghost Bot 技能树�
 | 分支 | 技能 | 触发事件 | 自动完成的任务 |
 |---|---|---|---|
 | 材料处理 | `material_audit` | `folder.changed`（`place: materials`） | 分类 CV、SOP、成绩单、论文、推荐信、语言成绩与 PPT；按项目查缺项，标出 `draft`/`v1` 草稿名和未导出 PDF 的 `.docx`。 |
-| 导师导入 | `advisor_ingest` | `folder.changed`（`place: advisors`） | 解析 `.csv`/`.tsv`/`.json`/`.jsonl`/`.md` 导师表，自动去重、标记缺失邮箱/主页，并按申请者研究方向计算匹配度排序。 |
+| 导师定位与风评 | `advisor_ingest` | `folder.changed`（`place: advisors`） | 解析导师清单并去重；结合 CV 与联网查到的实验室往届学生均线给出冲刺/主申/保底预估，并汇总带来源标注的导师风评做综合排序。 |
 | 日期预约 | `schedule_booking` | `email.received`、`calendar.due` | 追踪截止日倒计时，自动做双时区换算（如美东/欧陆 ↔ 北京时间），排查已有日程冲突并排好 T-48h/T-24h 筹备块。 |
 | PPT 制作 | `slide_deck_planner` | `Sequence` 串联 `schedule_booking`（`interview_prep`） | 按面试时长与目标导师方向生成逐页时间预算、导师契合衔接页和 2 页 Backup Q&A 大纲，随后由 Ghost Bot 生成 `.pptx` 或侧边栏预览。 |
 

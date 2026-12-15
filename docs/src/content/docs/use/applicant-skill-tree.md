@@ -14,7 +14,7 @@ you can try immediately.
 | Branch | Skill | Trigger | What it automates |
 |---|---|---|---|
 | Materials | `material_audit` | `folder.changed` (`place: materials`) | Classifies CV, SOP, transcripts, papers, LORs, scores, and slides; flags missing core items, draft filenames, and unexported `.docx` files. |
-| Advisors | `advisor_ingest` | `folder.changed` (`place: advisors`) | Parses `.csv`, `.tsv`, `.json`, `.jsonl`, and `.md` faculty rosters, deduplicates entries, flags missing contacts, and ranks by research fit. |
+| Advisors & Positioning | `advisor_ingest` | `folder.changed` (`place: advisors`) | Parses faculty rosters, compares applicant CV context against web-researched past admitted students' averages for Reach/Target/Safe school positioning, incorporates cited advisor reputation signals, and outputs a composite ranking. |
 | Scheduling | `schedule_booking` | `email.received`, `calendar.due` | Tracks deadlines, converts interview slots across timezones (dual-TZ output), checks conflicts against booked events, and schedules T-48h / T-24h prep blocks. |
 | Presentations | `slide_deck_planner` | `Sequence` after `schedule_booking` (`interview_prep`) | Plans a time-budgeted, advisor-tailored interview or research-talk PPT storyboard with pacing checks and backup Q&A slides before generating `.pptx` or a side-panel preview. |
 

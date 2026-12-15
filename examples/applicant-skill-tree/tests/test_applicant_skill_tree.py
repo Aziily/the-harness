@@ -78,18 +78,25 @@ class ApplicantSkillTreeTests(unittest.TestCase):
         self.assertEqual(mat["audit"]["total_files"], 3)
         self.assertTrue(any("needs_pdf_export" in it["issues"] for it in mat["audit"]["flagged"]))
 
-        # 2. Advisor ingest
+        # 2. Advisor ingest + CV positioning + reputation ranking + web research tasks
         adv = runpy.run_path(str(skills_dir / "advisor_ingest" / "program.py"))["main"](
             event={},
             waiting=[],
             now=now_ts,
             sources=str(sample / "advisors"),
-            applicant_interests=["multimodal", "world model", "robotics"],
         )
         self.assertIn("escalate", adv)
         self.assertEqual(len(adv["advisors"]), 3)
         self.assertEqual(adv["advisors"][0]["name"], "Prof. Alice Chen")
         self.assertEqual(adv["advisors"][0]["fit_score"], 1.0)
+        self.assertEqual(adv["advisors"][0]["positioning"]["tier"], "target")
+        self.assertEqual(adv["advisors"][0]["reputation_eval"]["rating_5"], 4.7)
+        park = next(a for a in adv["advisors"] if a["name"] == "Prof. David Park")
+        self.assertEqual(park["positioning"]["tier"], "reach")
+        self.assertTrue(park["reputation_eval"]["red_flags"])
+        zhang = next(a for a in adv["advisors"] if a["name"] == "Prof. Lin Zhang")
+        self.assertEqual(zhang["positioning"]["tier"], "needs_intel")
+        self.assertTrue(any(t["advisor"] == "Prof. Lin Zhang" for t in adv["web_research_tasks"]))
 
         # 3. Schedule booking
         sched = runpy.run_path(str(skills_dir / "schedule_booking" / "program.py"))["main"](

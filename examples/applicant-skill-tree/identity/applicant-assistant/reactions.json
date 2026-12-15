@@ -139,7 +139,7 @@
       "name": "advisor_roster_import",
       "parent": "applicant_advisor_branch",
       "kind": "leaf",
-      "about": "导入导师 CSV/JSON/Markdown 清单并按研究匹配度排序与查漏",
+      "about": "导入导师清单，结合 CV 与往届学生均线做选校定位并参考导师风评排序",
       "when": {
         "event": "folder.changed",
         "place": "advisors"

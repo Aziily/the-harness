@@ -1,0 +1,69 @@
+{
+  "advisors": [
+    {
+      "name": "Prof. Alice Chen",
+      "institution": "MIT",
+      "email": "achen@csail.mit.edu",
+      "past_students_avg": {
+        "avg_first_author_top_pubs": 2.0,
+        "avg_total_pubs": 4.0,
+        "avg_gpa": 3.85,
+        "sample_size": 5,
+        "typical_background": "1-3 first-author CVPR/NeurIPS/ICLR papers prior to PhD admission",
+        "placement_notes": "Recent alumni joined top research labs and R1 faculty positions",
+        "sources": [
+          "https://csail.mit.edu/~achen/people",
+          "Google Scholar (incoming 2024-2026 PhDs)"
+        ]
+      },
+      "reputation": {
+        "rating_5": 4.7,
+        "mentoring_style": "Weekly 1:1 technical feedback, encourages student-led ideas and open-source releases",
+        "work_life_balance": "Healthy pace outside conference deadlines",
+        "funding": "Stable multi-year grants and fellowships",
+        "graduation_rate": "5.0 years average PhD completion",
+        "green_flags": [
+          "respects first-author credit",
+          "strong alumni placement"
+        ],
+        "red_flags": [],
+        "summary": "指导细致、尊重学生一作署名、毕业节奏稳定",
+        "confidence": "high",
+        "sources": [
+          "Lab alumni records",
+          "1point3acres public threads"
+        ]
+      }
+    },
+    {
+      "name": "Prof. David Park",
+      "institution": "Stanford",
+      "past_students_avg": {
+        "avg_first_author_top_pubs": 3.5,
+        "avg_total_pubs": 6.5,
+        "avg_gpa": 3.93,
+        "sample_size": 4,
+        "typical_background": "Multiple first-author CoRL/RSS/CVPR papers + top lab internships",
+        "sources": [
+          "https://svl.stanford.edu/~dpark/group"
+        ]
+      },
+      "reputation": {
+        "rating_5": 3.1,
+        "mentoring_style": "High-output competitive environment, mostly postdoc-managed day-to-day",
+        "green_flags": [
+          "strong hardware & compute resources"
+        ],
+        "red_flags": [
+          "high pressure / frequent late meetings reported"
+        ],
+        "summary": "算力与硬件资源强，但组内节奏高压、建议提前联系在读学生确认",
+        "confidence": "medium",
+        "sources": [
+          "RateMyProfessors",
+          "public forum reviews (secondary)"
+        ]
+      }
+    }
+  ]
+}

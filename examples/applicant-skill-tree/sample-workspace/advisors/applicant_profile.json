@@ -1,0 +1,15 @@
+{
+  "applicant_name": "Alex Lin",
+  "background": "CS MS candidate, 2 years multimodal & embodied AI research",
+  "gpa": 3.88,
+  "gpa_scale": 4.0,
+  "first_author_top_pubs": 2,
+  "total_pubs": 4,
+  "research_years": 2.5,
+  "strong_letters": true,
+  "interests": [
+    "multimodal",
+    "world model",
+    "robotics"
+  ]
+}
