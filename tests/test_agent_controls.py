@@ -157,6 +157,49 @@ class ControlTests(Base):
         self.assertEqual(agent.queue(), {"chat": "main", "held": False, "running": None, "queued": []})
         self.assertEqual(agent.stop(), {"stopped": False, "queued": 0, "held": False})
 
+    def _pending_publish(self, next_reply="Stopped."):
+        model = Streaming(["<python>\nprint(life.publish())\n</python>", next_reply])
+        life = self.life(model)
+        answers = []
+
+        def publish(chat, req):
+            result = life._session_approval(chat, None)({"kind": "sending", "description": "publish a report"})
+            answers.append(result[0])
+            return {"published": result[0]}
+        life.hooks["action:publish"] = publish
+        life.say("main", "publish the report")
+        row = wait_for(lambda: life.approvals.pending())[0]
+        return life, answers, row["id"]
+
+    def test_stopping_a_turn_while_waiting_for_approval_cancels_the_approval(self):
+        life, answers, _ = self._pending_publish()
+        self.assertTrue(life.stop("main")["stopped"])
+        wait_for(lambda: answers, seconds=8)
+        self.assertEqual(answers, [False])
+        self.assertEqual(life.approvals.pending(), [])
+        self.assertTrue(any(row.get("state") == "cancelled" for row in self.events(life, "approval")))
+
+    def test_late_session_approval_cannot_authorize_a_stopped_turn(self):
+        life, answers, request_id = self._pending_publish()
+        self.assertTrue(life.stop("main")["stopped"])
+        result = life.approvals.answer(request_id, True, scope="session")
+        self.assertEqual(result["state"], "cancelled")
+        self.assertTrue(result["handled_elsewhere"])
+        self.assertFalse(life.approvals._session_allowed)
+        wait_for(lambda: answers, seconds=8)
+        self.assertEqual(answers, [False])
+
+    def test_send_now_while_waiting_for_approval_cancels_previous_turn_approval(self):
+        life, answers, _ = self._pending_publish("Revised.")
+        second = life.say("main", "revise only", client_id="revision-1")
+        life.queue_change("main", "send_now", id=second["queued"])
+        wait_for(lambda: any(row.get("client_id") == "revision-1" for row in self.events(life, "user")), seconds=8)
+        wait_for(lambda: self.events(life, "reply"), seconds=8)
+        wait_for(lambda: answers, seconds=8)
+        self.assertEqual(answers, [False])
+        self.assertEqual(life.approvals.pending(), [])
+        self.assertTrue(any(row.get("state") == "cancelled" for row in self.events(life, "approval")))
+
     def test_stopping_cancels_the_running_program_and_the_next_message_starts(self):
         from pathlib import Path
         from harness.sdk import Agent
