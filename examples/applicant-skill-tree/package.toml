@@ -1,0 +1,9 @@
+[package]
+name = "applicant-skill-tree"
+version = "0.1.0"
+summary = "Ghost Bot Skill Tree for applicants: application materials audit, advisor import, deadline/interview booking, and tailored PPT planning"
+harness = ">=0.89.0,<2"
+license = "MIT"
+
+[provides]
+identity = ["applicant-assistant"]

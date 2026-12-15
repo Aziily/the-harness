@@ -1,0 +1,4 @@
+name,university,lab,email,homepage,areas,recent_papers,deadline,status,notes
+Prof. Alice Chen,MIT,CSAIL,achen@csail.mit.edu,https://csail.mit.edu/~achen,"multimodal, world model, robotics","WorldModel-Bench 2026; Embodied Memory 2025",2026-12-20,shortlisted,"Strong match on closed-loop world models"
+Prof. David Park,Stanford,SVL,,https://svl.stanford.edu/~dpark,"embodied ai, robotics, manipulation","OpenManip 2026",2026-12-18,researching,"Need to verify faculty email from homepage"
+Prof. Lin Zhang,ETH Zurich,CVG,lzhang@ethz.ch,https://cvg.ethz.ch/~lzhang,"3d vision, video generation, world model","SceneFlow-4D 2026",2026-12-28,to_contact,"Check Swiss timezone for interview"

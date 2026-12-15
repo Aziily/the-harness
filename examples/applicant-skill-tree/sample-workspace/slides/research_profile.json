@@ -1,0 +1,32 @@
+{
+  "profile": {
+    "applicant_name": "Alex Lin",
+    "research_theme": "Closed-Loop Multimodal World Models for Embodied Agents",
+    "projects": [
+      {
+        "title": "EchoWorld: Action-Conditioned Video World Models",
+        "venue": "CVPR 2026 (First Author)",
+        "problem": "Long-horizon video world models accumulate drift and fail under contact-rich manipulation.",
+        "method": "Key-value temporal memory paired with physics-consistency rollout verification.",
+        "result": "+14.2% task success rate across 24 RoboCasa tasks at 2.3x inference speedup.",
+        "visual": "Left: KV-memory rollout diagram; Right: success rate vs. rollout horizon curve"
+      },
+      {
+        "title": "SafeHarness: Deterministic Control for Resident Desktop Agents",
+        "venue": "NeurIPS 2026 (Co-First Author)",
+        "problem": "Always-on agents either over-interrupt owners or execute risky external actions unchecked.",
+        "method": "Git-versioned Growing Behavior Tree with L4 approval gates and read-only skill sandboxing.",
+        "result": "0 unauthorized external actions across 500 red-team trials; 3.1x lower token spend.",
+        "visual": "4-layer architecture figure + red-team safety benchmark table"
+      }
+    ],
+    "future_plan": "Combine grounded world models with verifiable behavior trees for long-horizon real-robot deployment."
+  },
+  "target_advisor": {
+    "name": "Prof. Alice Chen",
+    "institution": "MIT",
+    "lab": "CSAIL",
+    "areas": ["multimodal", "world model", "robotics"],
+    "recent_papers": ["WorldModel-Bench 2026", "Embodied Memory 2025"]
+  }
+}

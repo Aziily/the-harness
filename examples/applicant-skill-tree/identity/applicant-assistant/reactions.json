@@ -1,0 +1,186 @@
+{
+  "format": 8,
+  "nodes": [
+    {
+      "name": "applicant_copilot",
+      "parent": "dispatch",
+      "kind": "selector",
+      "about": "申请季全流程技能树（日期预约 / 导师导入 / 材料处理 / PPT制作）",
+      "when": {
+        "event": [
+          "email.received",
+          "calendar.due",
+          "folder.changed"
+        ]
+      },
+      "do": null,
+      "source": "owner"
+    },
+    {
+      "name": "applicant_slides_branch",
+      "parent": "applicant_copilot",
+      "kind": "sequence",
+      "about": "面试前 PPT 筹备流水线：先校验面试日程再生成定制大纲",
+      "when": {
+        "event": "calendar.due",
+        "match": {
+          "kind": "interview_prep"
+        }
+      },
+      "do": null,
+      "source": "owner"
+    },
+    {
+      "name": "interview_slides_gate",
+      "parent": "applicant_slides_branch",
+      "kind": "leaf",
+      "about": "面试筹备到期时核对时间、时区与目标导师信息",
+      "when": {
+        "event": "calendar.due",
+        "match": {
+          "kind": "interview_prep"
+        }
+      },
+      "do": {
+        "skill": "schedule_booking",
+        "args": {
+          "mode": "gate",
+          "local_tz": "Asia/Shanghai",
+          "warn_days": 7
+        }
+      },
+      "source": "owner"
+    },
+    {
+      "name": "interview_slides_blueprint",
+      "parent": "applicant_slides_branch",
+      "kind": "leaf",
+      "about": "根据面试时长与目标实验室生成定制 PPT 逐页脚本",
+      "when": {
+        "event": "calendar.due",
+        "match": {
+          "kind": "interview_prep"
+        }
+      },
+      "do": {
+        "skill": "slide_deck_planner",
+        "args": {
+          "duration_min": 15,
+          "deck_type": "phd_interview",
+          "language": "zh",
+          "mode": "escalate"
+        }
+      },
+      "source": "owner"
+    },
+    {
+      "name": "applicant_schedule_branch",
+      "parent": "applicant_copilot",
+      "kind": "selector",
+      "about": "日期预约与截止提醒分支（面试邮件解析、冲突检测与双时区排期）",
+      "when": {
+        "event": [
+          "email.received",
+          "calendar.due"
+        ]
+      },
+      "do": null,
+      "source": "owner"
+    },
+    {
+      "name": "interview_email_booking",
+      "parent": "applicant_schedule_branch",
+      "kind": "leaf",
+      "about": "收到面试或导师约时间邮件时自动解析候选时段并排查日程冲突",
+      "when": {
+        "event": "email.received"
+      },
+      "do": {
+        "skill": "schedule_booking",
+        "args": {
+          "mode": "escalate",
+          "local_tz": "Asia/Shanghai",
+          "warn_days": 7
+        }
+      },
+      "source": "owner"
+    },
+    {
+      "name": "deadline_calendar_check",
+      "parent": "applicant_schedule_branch",
+      "kind": "leaf",
+      "about": "申请截止日或面试临近时生成双时区倒计时与筹备日程建议",
+      "when": {
+        "event": "calendar.due"
+      },
+      "do": {
+        "skill": "schedule_booking",
+        "args": {
+          "mode": "escalate",
+          "local_tz": "Asia/Shanghai",
+          "warn_days": 7
+        }
+      },
+      "source": "owner"
+    },
+    {
+      "name": "applicant_advisor_branch",
+      "parent": "applicant_copilot",
+      "kind": "selector",
+      "about": "导师信息导入与研究方向匹配分支",
+      "when": {
+        "event": "folder.changed",
+        "place": "advisors"
+      },
+      "do": null,
+      "source": "owner"
+    },
+    {
+      "name": "advisor_roster_import",
+      "parent": "applicant_advisor_branch",
+      "kind": "leaf",
+      "about": "导入导师 CSV/JSON/Markdown 清单并按研究匹配度排序与查漏",
+      "when": {
+        "event": "folder.changed",
+        "place": "advisors"
+      },
+      "do": {
+        "skill": "advisor_ingest",
+        "args": {
+          "mode": "escalate"
+        }
+      },
+      "source": "owner"
+    },
+    {
+      "name": "applicant_materials_branch",
+      "parent": "applicant_copilot",
+      "kind": "selector",
+      "about": "申请材料归档、命名规范与缺项巡检分支",
+      "when": {
+        "event": "folder.changed",
+        "place": "materials"
+      },
+      "do": null,
+      "source": "owner"
+    },
+    {
+      "name": "materials_completeness_audit",
+      "parent": "applicant_materials_branch",
+      "kind": "leaf",
+      "about": "自动分类 CV/SOP/成绩单/论文/推荐信并标记草稿名与缺失 PDF",
+      "when": {
+        "event": "folder.changed",
+        "place": "materials"
+      },
+      "do": {
+        "skill": "material_audit",
+        "args": {
+          "mode": "escalate",
+          "min_items": 1
+        }
+      },
+      "source": "owner"
+    }
+  ]
+}

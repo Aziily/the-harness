@@ -1,0 +1,40 @@
+{
+  "deadlines": [
+    {
+      "title": "MIT CSAIL PhD Application Portal Close",
+      "advisor": "Prof. Alice Chen",
+      "kind": "deadline",
+      "due_at": "2026-12-20T23:59:00-05:00",
+      "tz": "America/New_York"
+    },
+    {
+      "title": "Prof. Alice Chen Technical Interview Prep",
+      "advisor": "Prof. Alice Chen",
+      "kind": "interview_prep",
+      "due_at": "2026-12-18T10:00:00-05:00",
+      "tz": "America/New_York"
+    }
+  ],
+  "booked_slots": [
+    {
+      "title": "Weekly Group Seminar",
+      "start": "2026-12-18T22:00:00",
+      "duration_min": 60,
+      "tz": "Asia/Shanghai"
+    }
+  ],
+  "candidate_slots": [
+    {
+      "label": "MIT CSAIL Option A",
+      "start": "2026-12-18T09:00:00",
+      "duration_min": 45,
+      "tz": "America/New_York"
+    },
+    {
+      "label": "MIT CSAIL Option B",
+      "start": "2026-12-18T10:30:00",
+      "duration_min": 45,
+      "tz": "America/New_York"
+    }
+  ]
+}

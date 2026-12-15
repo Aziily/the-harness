@@ -39,6 +39,7 @@
       "use/sessions",
       "use/identities",
       "use/take-it-with-you",
+      "use/applicant-skill-tree",
       "use/spending",
       "use/interrupt",
       "use/replay"
