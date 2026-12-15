@@ -599,6 +599,47 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(row["title"] and row["page"] for row in rows))
         self.assertIn("terminal.editor_mode", [row["name"] for row in rows])
 
+    async def test_settings_show_only_the_hint_in_the_list_and_editor(self):
+        spec = dict(self.SCHEMA["approvals"]["programs"], hint={"en": "Commands and network access"})
+        schema = {"approvals": {"programs": spec}}
+        store = mock.Mock()
+        store.get.return_value = {"general": {"language": "en"}}
+        with mock.patch("harness.settings.Settings", return_value=store), \
+                mock.patch.object(tui_settings, "described", return_value=schema), \
+                mock.patch.object(views, "choose", side_effect=[0, None, None]) as choose:
+            await tui_settings.config_view("unused")
+        listing, editor, _ = choose.call_args_list
+        self.assertEqual(listing.kwargs["about"], [spec["hint"]["en"]])
+        self.assertEqual(editor.kwargs["text"], spec["hint"]["en"])
+        self.assertIn(spec["about"]["en"], listing.kwargs["keywords"][0])
+        self.assertIn(spec["name"], listing.kwargs["keywords"][0])
+
+    async def test_input_format_only_appears_as_an_editable_field_placeholder(self):
+        spec = {"type": "int", "title": {"en": "Limit"}, "placeholder": {"en": "0 means no limit"}}
+        store = mock.Mock()
+        store.get.return_value = {"general": {"language": "en"}, "limits": {"max_steps": 4}}
+        with mock.patch("harness.settings.Settings", return_value=store), \
+                mock.patch.object(tui_settings, "described", return_value={"limits": {"max_steps": spec}}), \
+                mock.patch.object(views, "choose", side_effect=[0, None]) as choose, \
+                mock.patch.object(views, "ask", return_value=None) as ask:
+            await tui_settings.config_view("unused")
+        listing = choose.call_args_list[0]
+        self.assertEqual(listing.kwargs["about"], [""])
+        self.assertIn("0 means no limit", listing.kwargs["keywords"][0])
+        self.assertEqual(ask.call_args.args, ("Limit", "4"))
+        self.assertEqual(ask.call_args.kwargs["placeholder"], "0 means no limit")
+
+    async def test_settings_can_filter_on_the_reference_without_displaying_it(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            pipe.send_text("web TAVILY\r")
+            result = await asyncio.wait_for(views.choose("Settings", ["Language", "Web search"],
+                                                         keywords=["", "TAVILY_API_KEY"]), 3)
+        self.assertEqual(result, 1)
+
     async def test_an_identitys_setting_is_written_for_the_identity_and_a_choice_by_its_name(self):
         client = Client({"settings": {"values": {"agent.daily_budget": 2.0, "agent.proactive": True},
                                       "schema": {name: description for section in ("agent",)

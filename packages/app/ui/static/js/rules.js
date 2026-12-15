@@ -11,7 +11,7 @@
 // refuses stays as it was, with its reason.
 import { esc, tt } from './i18n.js'
 import { $$, dialog, closeDialog, press, empty, selectTriggerHtml, wireSelect } from './ui.js'
-import { choicesOf, settingTitle, settingAbout, readable } from './names.js'
+import { choicesOf, settingTitle, readable } from './names.js'
 
 export const count = (n) => tt(`${n} 条规则`, `${n} rule${n === 1 ? '' : 's'}`)
 
@@ -56,7 +56,7 @@ export function rulesDialog(ctx, name, changed) {
             attrs: 'data-level',
         })
         : `<input class="field" data-level spellcheck="false" placeholder="${esc(example.level ?? '')}">`
-    const d = dialog(`<h5>${esc(settingTitle(name, spec))}</h5><p class="note">${esc(settingAbout(spec))}</p><div class="rl" data-list></div>
+    const d = dialog(`<h5>${esc(settingTitle(name, spec))}</h5><div class="rl" data-list></div>
 <div class="lg">${tt('添加规则', 'Add rule')}</div>
 <label><span>${tt('档位', 'Level')}</span>${levelControl}</label>
 ${Object.entries(fields).map(([key, kind]) => field(key, kind)).join('')}${Object.entries(when).map(([lv, more]) => Object.entries(more).map(([key, kind]) => field(key, kind, lv)).join('')).join('')}

@@ -1,9 +1,10 @@
-// What a setting is called on the page: its title, what it is for, and the name of each of
+// What a setting is called on the page: its title, optional hint, and the name of each of
 // its choices, in the page's language. They are the host's: every setting is described by
 // the package that owns it (GET /api/app/settings → schema[section][key], and
 // GET /api/agent/settings → schema["section.key"] for an identity's own):
 //
-//     {name, title: {en, zh}, about: {en, zh}, type, choices: [value…] | null,
+//     {name, title: {en, zh}, hint: {en, zh} | null, placeholder: {en, zh} | null,
+//      about: {en, zh}, type, choices: [value…] | null,
 //      labels: {value: {en, zh}}, options: [{value, en, zh}], scope, bounds, …}
 //
 // The page keeps no copy of these texts. A package that describes a setting only in part
@@ -16,7 +17,7 @@ export const said = (given) => (given && typeof given === 'object' ? given[langu
 export const readable = (text) => { const s = String(text ?? '').replace(/[_.]+/g, ' ').trim(); return s ? s.charAt(0).toUpperCase() + s.slice(1) : '' }
 
 export const settingTitle = (name, spec = {}, given = '') => given || said(spec.title) || readable(String(name).split('.').pop())
-export const settingAbout = (spec = {}, given) => (given !== undefined && given !== null ? given : said(spec.about) || said(spec.description))
+export const settingHint = (spec = {}) => said(spec.hint)
 // The choices of a setting as [{value, label}]; `only` narrows them to the values a page offers.
 export function choicesOf(spec = {}, only) {
     const named = (value) => said((spec.labels || {})[value]) || readable(value)

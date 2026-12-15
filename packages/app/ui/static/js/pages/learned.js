@@ -1,7 +1,8 @@
 // Settings › Learning & Memory (Identity): learning policy settings + review model,
 // with compact count/status summary jumps into the Customizations workbench
 // (Skills, Behavior Tree, Memory) and read-only shared libraries.
-import { esc, tt, language, treeNodeLabel } from '../i18n.js'
+import { settingHint, said } from '../names.js'
+import { esc, tt, treeNodeLabel } from '../i18n.js'
 import { failed } from '../api.js'
 import { flash, lock, row, mark, problem } from '../ui.js'
 import * as models from '../models.js'
@@ -53,13 +54,12 @@ export async function draw(ctx) {
     const reviewVal = ctx.value('learning.review_model') || ''
     const reviewEntry = reviewModels.find((m) => m.id === reviewVal)
     const reviewSpec = ctx.spec('learning.review_model') || {}
-    const lang = language()
-    const reviewTitle = (reviewSpec.title && (reviewSpec.title[lang] || reviewSpec.title.en)) || tt('反思模型', 'Review model')
-    const reviewAbout = (reviewSpec.about && (reviewSpec.about[lang] || reviewSpec.about.en)) || ''
+    const reviewTitle = said(reviewSpec.title) || tt('反思模型', 'Review model')
+    const reviewHint = settingHint(reviewSpec)
     const reviewLabel = reviewEntry ? models.modelLabel(reviewEntry) : reviewVal || tt('此身份的模型', "This identity's model")
     const reviewRow = reviewSpec.shown === false
         ? ''
-        : `<div class="sr" data-review-model-row><div><b id="sr-review-model">${esc(reviewTitle)}</b>${reviewAbout ? `<small>${esc(reviewAbout)}</small>` : ''}</div><div class="ctl">${models.modelTriggerHtml({ label: reviewLabel, attrs: `aria-labelledby="sr-review-model" data-review-model data-value="${esc(reviewVal)}"` })}</div></div>`
+        : `<div class="sr" data-review-model-row><div><b id="sr-review-model">${esc(reviewTitle)}</b>${reviewHint ? `<small>${esc(reviewHint)}</small>` : ''}</div><div class="ctl">${models.modelTriggerHtml({ label: reviewLabel, attrs: `aria-labelledby="sr-review-model" data-review-model data-value="${esc(reviewVal)}"` })}</div></div>`
 
     return ''
         + ctx.group(tt('学习策略', 'Learning'), ['learning.mode', 'learning.admission', 'learning.active_minutes', 'agent.keep_days'])

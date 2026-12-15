@@ -42,13 +42,14 @@ from .core import atomic_read_bytes, atomic_write
 # the value), such as agent.autostart, which is whether the login item exists. `scope` says
 # whose a value is: global (one for this computer), or identity (an agent identity may have its
 # own, kept in its folder, over the global one). What a person reads of it is in two languages:
-# `title` ({en, zh}), `about` (English) with `about_zh`, and for a choice `labels`
+# `title` and optional `hint` and input `placeholder` ({en, zh}), the full reference `about` (English)
+# with `about_zh`, and for a choice `labels`
 # ({value: {en, zh}}), what each value is called. `shown` false: a key that is read and kept but
 # not for a person to see (it has no effect any more, or it only carries what an earlier version
 # kept); `advanced`: tuning few people need, which a frontend may fold away.
 Setting = namedtuple("Setting", "default kind bounds about applies fields example fields_when system scope title "
-                                "about_zh labels shown advanced",
-                     defaults=("next_conversation", None, None, None, None, "global", None, None, None, True, False))
+                                "about_zh labels shown advanced hint placeholder",
+                     defaults=("next_conversation", None, None, None, None, "global", None, None, None, True, False, None, None))
 # (default, kind, choices or (min, max), what it is[, applies]). Kinds: choice, bool, int,
 # float, text, rules (a list of the section's rules, at most max of them, checked by the row's check).
 _CORE_SCHEMA = {section: {key: Setting(*row) for key, row in rows.items()} for section, rows in {
@@ -209,8 +210,8 @@ def _labels(*rows):
 
 _LEVELS = _labels(("never", "Never", "从不"), ("ask_each", "Ask every time", "每次询问"),
                   ("ask_once_session", "Ask once per conversation", "每个对话问一次"), ("allow", "Auto", "自动"))
-# What a person reads of each core setting: its title, its description in Chinese (the English
-# one is the row's own text) and what each choice is called.
+# Title, Chinese reference (English is in the schema), choice labels, then optional
+# input placeholder or short hint when the title alone leaves the effect unclear.
 _WORDS = {
     "general.language": (_t("Language", "语言"), "界面的语言（system：跟随浏览器）。",
                          _labels(("system", "Same as the system", "跟随系统"), ("zh", "中文", "中文"),
@@ -235,7 +236,8 @@ _WORDS = {
                                        ("high", "High", "高"), ("xhigh", "Extra high", "很高"), ("max", "Max", "最高"))),
     "model.model_options": (_t("Model options", "模型选项"),
                             "全局默认模型的额外选项（如上下文窗口、快速模式、深度思考）；当前模型不支持的选项会被自动忽略。", None),
-    "model.max_output_tokens": (_t("Tokens per reply", "每次回复的 token 上限"), "每次回复最多多少 token（0：用默认值）。", None),
+    "model.max_output_tokens": (_t("Tokens per reply", "每次回复的 token 上限"), "每次回复最多多少 token（0：用默认值）。", None,
+                                _t("0 uses the default", "0 表示使用默认值")),
     "model.checker": (_t("Checking model", "校验模型"), "同一提供商里用来检查结果的模型（空：用主模型自己）。", None),
     "model.vision": (_t("Vision model", "视觉模型"), "主模型不能看图时，由同一提供商的这个模型描述画面（空：告诉主模型没有画面）。", None),
     "model.stream": (_t("Stream replies", "流式输出"), "通过 SSE 实时流式接收回复，防止模型长思考时连接静默超时（不支持 SSE 的接口可关闭）。", None),
@@ -263,19 +265,27 @@ _WORDS = {
                       "sensitive：环境认出的敏感步骤（凭据、付款、发送、删除、不可撤回）；programs：再加上每一个程序。",
                       _labels(("sensitive", "Sensitive steps", "敏感步骤"), ("programs", "Every program too", "每个程序也要"))),
     "approvals.programs": (_t("What a program may do outside its folder", "程序在自己文件夹之外能做什么"),
-                           "运行命令、联网、写别处的文件。读取不问；凭据文件和删除始终要问。", _LEVELS),
+                           "运行命令、联网、写别处的文件。读取不问；凭据文件和删除始终要问。", _LEVELS, None,
+                           _t("Commands, network access and file writes", "运行命令、联网和写入文件")),
     "approvals.rules": (_t("Rules for single steps", "单种步骤的规则"),
                         "给一种步骤单独定的档位（command、network、write，加上匹配的程序、主机或文件夹），优先于上面的默认。", None),
-    "approvals.timeout_minutes": (_t("Approval timeout (minutes)", "审批超时时间（分钟）"), "无人回答时自动取消的等待分钟数（0：一直等待）。", None),
+    "approvals.timeout_minutes": (_t("Approval timeout (minutes)", "审批超时时间（分钟）"), "无人回答时自动取消的等待分钟数（0：一直等待）。", None,
+                                  _t("0 means no timeout", "0 表示一直等待")),
     "instructions.load": (_t("Instruction files scope", "指令文件加载范围"), "新对话开始时读的指令文件：all（你的和项目的）、user（只读你的）、off（都不读）。",
                           _labels(("all", "Yours and the project's", "你的和项目的"), ("user", "Yours only", "只读你的"), ("off", "None", "都不读"))),
-    "instructions.files": (_t("Instruction file names", "指令文件名"), "每个目录里按顺序尝试的文件名，用第一个有内容的。", None),
-    "instructions.root_markers": (_t("Project root markers", "项目根目录的标志"), "往上找到带这些名字之一的文件夹，就是项目的根（逗号分隔）。", None),
+    "instructions.files": (_t("Instruction file names", "指令文件名"), "每个目录里按顺序尝试的文件名，用第一个有内容的。", None,
+                           _t("Comma-separated names", "按优先级排列，用逗号分隔")),
+    "instructions.root_markers": (_t("Project root markers", "项目根目录的标志"), "往上找到带这些名字之一的文件夹，就是项目的根（逗号分隔）。", None,
+                                  _t("Comma-separated names", "用逗号分隔多个名称")),
     "instructions.max_bytes": (_t("Bytes of instructions read", "读入指令的字节上限"), "对话开始时读入的指令上限（你的和项目的各算）；超过的截掉，并告诉模型怎么读其余的。", None),
-    "instructions.exclude": (_t("Excluded instruction files", "排除的指令文件"), "永远不读的文件，写成路径模式（逗号分隔）。", None),
-    "limits.max_steps": (_t("Max model calls per task", "单任务模型调用上限"), "0 表示不限。", None),
-    "limits.max_minutes": (_t("Max conversation minutes", "单对话时长上限（分钟）"), "0 表示不限。", None),
-    "limits.agent_depth": (_t("Depth of sub-agents", "子 agent 的层数"), "agent 可以往下开几层子 agent：0 不开，1 只有对话的 agent 能开，2 它开的也能再开。", None),
+    "instructions.exclude": (_t("Excluded instruction files", "排除的指令文件"), "永远不读的文件，写成路径模式（逗号分隔）。", None,
+                             _t("Comma-separated patterns", "用逗号分隔多个路径模式")),
+    "limits.max_steps": (_t("Max model calls per task", "单任务模型调用上限"), "0 表示不限。", None,
+                         _t("0 means no limit", "0 表示不限")),
+    "limits.max_minutes": (_t("Max conversation minutes", "单对话时长上限（分钟）"), "0 表示不限。", None,
+                           _t("0 means no limit", "0 表示不限")),
+    "limits.agent_depth": (_t("Depth of sub-agents", "子 agent 的层数"), "agent 可以往下开几层子 agent：0 不开，1 只有对话的 agent 能开，2 它开的也能再开。", None,
+                           _t("0 disables sub-agents", "0 表示禁用子 agent")),
     "learning.mode": (_t("Learning", "学习"), "怎么学：on（马上生效，可以撤销）、review_first（先等你看过）、frozen（只用不学）、off（不学也不加载学到的）。",
                       _labels(("on", "On: takes effect at once", "打开：学了就生效"), ("review_first", "Review first", "先审再用"),
                               ("frozen", "Use, do not learn", "只用不学"), ("off", "Off", "关掉"),
@@ -291,7 +301,8 @@ _WORDS = {
                               _labels(("official", "Install the official package", "装官方的包"), ("ask", "Ask first", "先问我"),
                                       ("off", "Stop and say which", "停下并说该装哪个"))),
     "packages.registry": (_t("Package registry", "扩展包来源"), "扩展包从哪里来：一个 https 地址或一个文件夹（空：官方 registry）。", None),
-    "data.keep_days": (_t("Days conversations are kept", "对话保留天数"), "比这更早的对话在 app 启动时删除（0：一直保留）。", None),
+    "data.keep_days": (_t("Days conversations are kept", "对话保留天数"), "比这更早的对话在 app 启动时删除（0：一直保留）。", None,
+                       _t("0 means no expiry", "0 表示永久保留")),
 }
 
 
@@ -303,14 +314,15 @@ _ADVANCED = ("model.max_output_tokens", "model.checker", "model.vision", "model.
              "learning.admission", "learning.active_minutes")
 
 
-def _worded(section, key, spec):
+def _worded(section, key, spec, title=None, about_zh=None, labels=None, placeholder=None, hint=None):
     name = f"{section}.{key}"
-    title, about_zh, labels = _WORDS.get(name, (None, None, None))
-    return spec._replace(title=title, about_zh=about_zh, labels=labels, shown=name not in _NOT_SHOWN,
+    return spec._replace(title=title, about_zh=about_zh, labels=labels, placeholder=placeholder, hint=hint,
+                         shown=name not in _NOT_SHOWN,
                          advanced=name in _ADVANCED, scope="identity" if (section, key) in _IDENTITY else "global")
 
 
-_CORE_SCHEMA = {section: {key: _worded(section, key, spec) for key, spec in keys.items()}
+_CORE_SCHEMA = {section: {key: _worded(section, key, spec, *_WORDS.get(f"{section}.{key}", ()))
+                          for key, spec in keys.items()}
                 for section, keys in _CORE_SCHEMA.items()}
 
 
@@ -326,7 +338,9 @@ class _Schema(Mapping):
 
     with applies, fields, example, fields_when and system as in Setting (a section's applies: its
     rows' default). `scope = "identity"` says that an agent identity may have its own value.
-    What a person reads: title = { en = "...", zh = "..." }, about_zh = "...", and for a
+    What a person reads: title = { en = "...", zh = "..." }, an optional one-line
+    hint = { en = "...", zh = "..." }, an optional placeholder in the same form for input
+    formats, the full reference about and about_zh, and for a
     choice labels = { fast = { en = "Fast", zh = "快" }, ... }. shown = false keeps a key out
     of every frontend; advanced = true marks tuning few people need.
     A package's settings.toml may also declare:
@@ -360,7 +374,9 @@ class _Schema(Mapping):
                        "identity" if row.get("scope") == "identity" else "global",
                        row.get("title") if isinstance(row.get("title"), dict) else None,
                        row.get("about_zh"), row.get("labels") if isinstance(row.get("labels"), dict) else None,
-                       row.get("shown", True) is not False, row.get("advanced") is True)
+                       row.get("shown", True) is not False, row.get("advanced") is True,
+                       row.get("hint") if isinstance(row.get("hint"), dict) else None,
+                       row.get("placeholder") if isinstance(row.get("placeholder"), dict) else None)
 
     @staticmethod
     def _resolve_options(reference: str, spec: Setting) -> Setting:
@@ -951,7 +967,9 @@ def describe(section: str, key: str, spec: Setting) -> dict:
 
         name         section.key, the name it has everywhere (config, the API, the command line)
         title        {en, zh}: what it is called
-        about        {en, zh}: what it is (`description` is the same)
+        hint         {en, zh}: short text below the title, or None
+        placeholder  {en, zh}: format or special values shown in an empty field, or None
+        about        {en, zh}: full reference for search and documentation (`description` is the same)
         type         its kind: choice, bool, int, float, text or rules
         choices      for a choice, its values in order (as `bounds`); else None
         labels       for a choice, {value: {en, zh}}: what each value is called

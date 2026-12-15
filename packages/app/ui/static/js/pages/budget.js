@@ -45,7 +45,7 @@ export async function draw(ctx) {
             sub: esc([kind(p.kind), p.folder, p.single_body ? tt('单对话独占', 'one chat at a time') : ''].filter(Boolean).join(' · ')),
             marks: mark(p.online === false ? tt('离线', 'offline') : tt('已连接', 'connected'), p.online === false ? 'prop' : 'eff'),
             actions: act(tt('断开', 'Disconnect'), 'computer-disconnect', p.id, { danger: true }),
-        }) + ctx.setting(`spaces.${p.id}.proactive`, { title: tt(`在“${p.title || p.id}”中自主运行`, `Autonomous mode in "${p.title || p.id}"`), about: '' })).join('')
+        }) + ctx.setting(`spaces.${p.id}.proactive`, { title: tt(`在“${p.title || p.id}”中自主运行`, `Autonomous mode in "${p.title || p.id}"`) })).join('')
             : empty(tt('暂无已连接的工作区', 'No connected workspaces'), ''))
         + `<div class="btns">${Object.keys(KIND).map((k) => `<button type="button" class="b" data-act="computer-connect" data-arg="${k}">＋ ${esc(kind(k))}</button>`).join('')}</div>`
 }

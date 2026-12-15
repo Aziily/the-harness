@@ -21,9 +21,76 @@ const {
     providerDisplay, bySource, sourceLabel, filterCatalogModels, resolveDefaultEntry, resolveChatModel,
     resolveEffectiveEffort, resolveEffectiveModelOptions, modelSummaryHtml,
 } = await import('./models.js')
-const { settingRow } = await import('./fields.js')
+const { settingRow, wireSettings } = await import('./fields.js')
 const { usd, formatDuration, setLanguage } = await import('./i18n.js')
 setLanguage('en')
+
+test('settings show optional localized hints without falling back to the config reference', async () => {
+    const spec = { type: 'int', about: { en: 'the-harness usage --budget', zh: 'the-harness usage' }, description: 'reference' }
+    const render = () => settingRow({ name: 'agent.daily_budget', spec, value: 5 })
+    assert.doesNotMatch(render(), /the-harness|reference|<small>/)
+    spec.hint = { en: 'Resets at midnight', zh: '午夜重置' }
+    try {
+        for (const lang of ['en', 'zh']) {
+            setLanguage(lang)
+            assert.ok(render().includes(`<small>${spec.hint[lang]}</small>`))
+            assert.doesNotMatch(render(), /the-harness|reference/)
+            const { draw } = await import('./pages/learned.js')
+            const html = await draw({ get: async () => ({}), spec: () => spec, group: () => '', value: () => '' })
+            assert.ok(html.includes(`<small>${spec.hint[lang]}</small>`))
+            assert.doesNotMatch(html, /the-harness|reference/)
+        }
+    } finally {
+        setLanguage('en')
+    }
+})
+
+test('Profile renders the shared quota field and localized format placeholders', async (t) => {
+    const profile = await import('./pages/profile.js')
+    t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({}) }))
+    t.after(() => setLanguage('en'))
+    const name = 'agent.workspace_quota_mb'
+    const spec = { type: 'int', title: { en: 'Storage', zh: '存储' }, bounds: [0, 4096],
+        placeholder: { en: '0 means no limit', zh: '0 表示不限' } }
+    for (const lang of ['en', 'zh']) {
+        setLanguage(lang)
+        const html = await profile.draw({
+            id: 'default', name: 'default', app: { identity: { id: 'default' } },
+            get: async () => ({}), value: () => '',
+            setting: (key, options) => key === name ? settingRow({ name, spec, value: 0, ...options }) : '',
+        })
+        assert.ok(html.includes(`>${spec.title[lang]}</b>`))
+        assert.ok(html.includes(`placeholder="${spec.placeholder[lang]}"`))
+        assert.ok(!html.includes(`<small>${spec.placeholder[lang]}</small>`))
+        assert.match(html, /<input type="number"[^>]*step="128"[^>]*min="0" max="4096"[^>]*value="0"/)
+        const row = settingRow({ name: 'instructions.files', spec: { type: 'text', placeholder: spec.placeholder }, value: '' })
+        assert.ok(row.includes(`placeholder="${spec.placeholder[lang]}"`))
+        assert.doesNotMatch(row, /<small>/)
+    }
+})
+
+test('Clearing a resettable quota restores the inherited limit and zero remains explicit', async () => {
+    const name = 'agent.workspace_quota_mb', saved = []
+    const input = {
+        value: '1024', dataset: {}, validity: {}, hasAttribute: (key) => key === 'data-resettable',
+        setAttribute() {}, removeAttribute() {},
+    }
+    const row = { dataset: { name, type: 'int' }, querySelector: (s) => s.includes('input') ? input : null }
+    wireSettings({ querySelectorAll: () => [row] }, async (key, value) => {
+        saved.push([key, value])
+        return { ok: value !== 9999, data: { values: { [name]: value ?? 1024 } } }
+    })
+    const change = async (v) => { input.value = v; input.onchange(); await Promise.resolve() }
+    await change('0')
+    assert.equal(input.value, '0')
+    await change('')
+    assert.equal(String(input.value), '1024')
+    await change('9999')
+    assert.equal(String(input.value), '1024')
+    input.validity.badInput = true
+    await change('')
+    assert.deepEqual(saved, [[name, 0], [name, null], [name, 9999]])
+})
 
 test('providerDisplay never duplicates identical vendor and via (e.g. Cursor · Cursor)', () => {
     const cursor = providerDisplay('acp:cursor')

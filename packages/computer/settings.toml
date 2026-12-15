@@ -45,6 +45,7 @@ kind = "int"
 bounds = [0, 64]
 about = "workspaces (a background browser, the desktop) that may run at once (0: unlimited)"
 title = { en = "Workspaces at once", zh = "同时运行的工作区" }
+placeholder = { en = "0 means no limit", zh = "0 表示不限" }
 about_zh = "同时运行的工作区上限（0 表示不限）。"
 applies = "now"
 
@@ -54,6 +55,7 @@ kind = "int"
 bounds = [0, 32]
 about = "headless Chromes the background browsers share (0: scale on demand)"
 title = { en = "Headless Chromes shared", zh = "共用的无头 Chrome 数" }
+placeholder = { en = "0 scales with demand", zh = "0 表示按需分配" }
 about_zh = "后台浏览器共用的无头 Chrome 上限（0 表示按需扩展）。"
 advanced = true
 applies = "now"
@@ -88,6 +90,7 @@ default = "0,0,1920,1080"
 bounds = [7, 40]
 about = "tiled, cascade: the part of the screen the windows open in, x,y,width,height"
 title = { en = "Screen area for the browser windows", zh = "浏览器窗口占用的屏幕区域" }
+placeholder = { en = "x, y, width, height", zh = "横坐标, 纵坐标, 宽度, 高度" }
 about_zh = "平铺或层叠时，窗口开在屏幕的哪一块：x,y,宽,高。"
 advanced = true
 check = "harness_computer.workspaces:browser_area"

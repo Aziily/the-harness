@@ -20,7 +20,7 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
-from prompt_toolkit.layout.processors import PasswordProcessor
+from prompt_toolkit.layout.processors import AfterInput, PasswordProcessor
 from prompt_toolkit.styles import Style
 from rich.console import Console
 from rich.text import Text
@@ -73,22 +73,24 @@ SELECT = ("select:previous", "select:next", "select:pageUp", "select:pageDown", 
 
 
 async def choose(title: str, rows: list[str], *, hint: str = "", current: int = 0, typed: bool = False,
-                 text: str = "", settle: float = 0.0, empty: str = "Nothing here yet.", about=None):
+                 text: str = "", settle: float = 0.0, empty: str = "Nothing here yet.", about=None,
+                 keywords: list[str] | None = None):
     """A full-screen list to pick from, under `text` (lines about it), filtered as the user
     types: the index picked (in `rows`), None when closed; with `typed`, Enter on a text that
     matches nothing returns it. `settle`: seconds after it opens in which Enter is not
     taken: a view that opens because the user pressed Enter (a message was sent) must not
     be answered by that same key press. `empty`: what it says when there are no rows.
     `about`: what is said of each row under the list while it is the one chosen (else the
-    whole row). Its keys are the keymap's Select keys, as in every list; ? on an empty
-    filter shows them."""
+    whole row). `keywords`: extra text per row to match without displaying it.
+    Its keys are the keymap's Select keys, as in every list; ? on an empty filter shows them."""
     query = Buffer(multiline=False)
     state = {"at": max(0, min(current, len(rows) - 1)), "help": False}
     opened = time.monotonic()
+    searchable = rows if keywords is None else [f"{row} {extra}" for row, extra in zip(rows, keywords, strict=True)]
 
     def shown():
         words = query.text.lower().split()
-        return [index for index, row in enumerate(rows) if all(word in row.lower() for word in words)]
+        return [index for index, row in enumerate(searchable) if all(word in row.lower() for word in words)]
 
     def listing():
         found = shown()
@@ -242,7 +244,8 @@ async def confirm(title: str, text: str = "", yes: str = "Yes", no: str = "No") 
     return await choose(title, [no, yes], text=text, hint="↑↓ move · Enter choose · Esc cancel") == 1
 
 
-async def ask(title: str, default: str = "", hint: str = "Enter keep · Esc cancel", secret: bool = False) -> str | None:
+async def ask(title: str, default: str = "", hint: str = "Enter keep · Esc cancel", secret: bool = False,
+              *, placeholder: str = "") -> str | None:
     """One line typed full screen (a setting's value): the text, None when cancelled.
     `secret`: what is typed is not shown."""
     field = Buffer(multiline=False)
@@ -254,7 +257,10 @@ async def ask(title: str, default: str = "", hint: str = "Enter keep · Esc canc
 
     bound = _bound("Select", {"select:accept": lambda event: event.app.exit(result=field.text),
                               "select:cancel": close}, close)
-    body = Window(BufferControl(field, input_processors=[PasswordProcessor()] if secret else None), height=1,
+    processors = [PasswordProcessor()] if secret else []
+    if placeholder:
+        processors.append(AfterInput(lambda: "" if field.text else placeholder, style="class:dim"))
+    body = Window(BufferControl(field, input_processors=processors), height=1,
                   get_line_prefix=lambda *_: "› ")
     app = Application(Layout(HSplit([Window(FormattedTextControl([("class:title", title)]), height=1), body,
                                      Window(FormattedTextControl([("class:dim", hint)]), height=1)]),
@@ -567,10 +573,10 @@ async def _rules(row, spec) -> list | None:
     """Remove a rule or add one with all of the scopes that must match."""
     from ..settings import SCHEMA
 
-    rules = list(row["value"])
+    rules = list(row["value"] or [])
     section_schema = SCHEMA.get(row["section"]) or {}
     levels = list(getattr(section_schema.get("level"), "bounds", None) or ())
-    picked = await choose(f"{row['setting']}: {row['about']}", [_rule(rule) for rule in rules] + ["+ add a rule"],
+    picked = await choose(row["title"], [_rule(rule) for rule in rules] + ["+ add a rule"], text=row["hint"],
                           hint="Enter on a rule removes it · Esc back")
     if picked is None:
         return None

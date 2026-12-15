@@ -58,7 +58,6 @@ export async function draw(ctx) {
     const avIdent = { id: ctx.id, avatar_preset: avPreset, has_avatar: avHas, avatar_mtime: avMtime }
     const wsSnap = (about && about.workspace) || null
     const wsPathVal = ctx.value('agent.workspace_path') || ''
-    const wsQuotaVal = ctx.value('agent.workspace_quota_mb')
     const wsSub = wsSnap
         ? `${wsSnap.path} · ${wsSnap.used_mb} / ${wsSnap.quota_mb > 0 ? `${wsSnap.quota_mb} MB` : '∞'}`
         : ''
@@ -67,7 +66,7 @@ export async function draw(ctx) {
         + `<div class="sr" data-rename><div><b id="sr-rename">${tt('显示名', 'Display name')}</b><small>${esc(ctx.id)}</small></div><div class="ctl"><input type="text" aria-labelledby="sr-rename" value="${esc(ctx.name)}"></div></div>`
         + `<div class="sr" data-own-model-row><div><b id="sr-own-model">${tt('默认模型', 'Default model')}</b></div><div class="ctl">${models.modelTriggerHtml({ html: triggerHtml, attrs: `aria-labelledby="sr-own-model" data-own-model data-value="${esc(mine)}"` })}</div></div>`
         + `<div class="sr" data-ws-path-row><div><b id="sr-ws-path">${tt('个人空间目录', 'Personal space folder')}</b>${wsSub ? `<small data-ws-sub>${esc(wsSub)}</small>` : ''}</div><div class="ctl bw-path-row"><input type="text" aria-labelledby="sr-ws-path" data-ws-path value="${esc(wsPathVal)}" placeholder="${tt('默认', 'Default')}" spellcheck="false"><button type="button" class="btn quiet" data-ws-pick>${tt('浏览', 'Browse')}</button></div></div>`
-        + `<div class="sr" data-ws-quota-row><div><b id="sr-ws-quota">${tt('个人空间上限 (MB)', 'Personal space limit (MB)')}</b></div><div class="ctl"><input type="number" aria-labelledby="sr-ws-quota" data-ws-quota min="0" max="1048576" step="128" value="${wsQuotaVal != null ? esc(String(wsQuotaVal)) : ''}" placeholder="1024"></div></div>`
+        + ctx.setting('agent.workspace_quota_mb', { step: 128, resettable: true })
         + ctx.setting('agent.improvement_program')
         + (about ? fact(tt('文件夹', 'Folder'), about.folder, copy(about.folder)) + fact(tt('密钥指纹', 'Key fingerprint'), about.fingerprint, copy(about.fingerprint)) : '')
 
@@ -160,7 +159,6 @@ export function wire(ctx, pane) {
                 }
                 wsPathEl.dataset.was = val
                 flash(wsPathEl.parentElement, tt('已保存', 'Saved'))
-                if (ctx.app && ctx.app.kick) ctx.app.kick()
             }))
         }
         wsPathEl.onchange = saveWsPath
@@ -174,27 +172,6 @@ export function wire(ctx, pane) {
                     saveWsPath()
                 }
             }
-        }
-    }
-    const wsQuotaEl = pane.querySelector('[data-ws-quota]')
-    if (wsQuotaEl) {
-        wsQuotaEl.dataset.was = wsQuotaEl.value
-        wsQuotaEl.onchange = () => {
-            const raw = wsQuotaEl.value.trim()
-            const val = raw === '' ? null : parseInt(raw, 10)
-            if (val !== null && (!Number.isFinite(val) || val < 0)) {
-                wsQuotaEl.value = wsQuotaEl.dataset.was
-                return flash(wsQuotaEl.parentElement, tt('请输入 0 或正整数', 'Enter 0 or a positive integer'), { error: true })
-            }
-            lock(wsQuotaEl, ctx.save('agent.workspace_quota_mb', val).then((r) => {
-                if (!r.ok) {
-                    wsQuotaEl.value = wsQuotaEl.dataset.was
-                    return flash(wsQuotaEl.parentElement, r.error || tt('保存失败', 'Failed to save'), { error: true, fix: r.fix || '' })
-                }
-                wsQuotaEl.dataset.was = raw
-                flash(wsQuotaEl.parentElement, tt('已保存', 'Saved'))
-                if (ctx.app && ctx.app.kick) ctx.app.kick()
-            }))
         }
     }
     const btn = pane.querySelector('[data-own-model]')

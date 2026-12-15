@@ -26,6 +26,8 @@ bounds = [0.0, 10000.0]
 scope = "identity"
 about = "per identity: US dollars of model calls a day, reset at 0:00 (0: no limit); checked before every call it makes (an identity's own value: the-harness usage --budget; today only: the-harness usage --raise-today)"
 title = { en = "Daily limit (US$)", zh = "每日额度（美元）" }
+hint = { en = "Resets at midnight", zh = "午夜重置" }
+placeholder = { en = "0 means no limit", zh = "0 表示不限" }
 about_zh = "这个身份每天花在模型上的钱（美元），0:00 重置（0：不设上限）；每次叫醒模型前检查。"
 
 [agent.daily_calls]
@@ -35,6 +37,8 @@ bounds = [0, 1000000]
 scope = "identity"
 about = "per identity: model calls a day that have no price (a model on this computer, an agent under your own plan, or a provider that reports no cost and has no prices set), reset at 0:00 (0: no limit)"
 title = { en = "Daily unpriced calls", zh = "无计费调用每日上限" }
+hint = { en = "Resets at midnight", zh = "午夜重置" }
+placeholder = { en = "0 means no limit", zh = "0 表示不限" }
 about_zh = "没有价格的模型调用（本机模型、用你自己订阅的 agent）每天最多几次，0:00 重置（0：不设上限）。"
 
 [agent.stale_hours]
@@ -45,6 +49,7 @@ bounds = [0.0, 720.0]
 scope = "identity"
 about = "per identity: on waking, events older than this many hours reach the model as one summary (0: keep all events with their real timestamps)"
 title = { en = "Hours after which events are summarized", zh = "多少小时前的事件合成摘要" }
+placeholder = { en = "0 keeps events separate", zh = "0 表示保留每条事件" }
 about_zh = "醒来时，比这更早的事件合成一份摘要交给模型（0：全部保留原始时间戳）。"
 
 [agent.reserve]
@@ -54,6 +59,7 @@ bounds = [0.0, 10000.0]
 scope = "identity"
 about = "per identity: US dollars of the daily budget kept for the owner's matters (what the owner says, work after an approval); its own work cannot use them (0: none)"
 title = { en = "Reserved for you (US$)", zh = "用户预留额度（美元）" }
+hint = { en = "Daily funds reserved for tasks you request or approve", zh = "从每日额度中预留给你提出或批准的任务" }
 about_zh = "每日额度里留给你的部分：你的事、点名和批准后的工作用；它自己的事不能用（0：不预留）。"
 
 [agent.proactive]
@@ -73,6 +79,7 @@ bounds = [0, 3650]
 scope = "identity"
 about = "per identity: days the raw record of its conversations is kept (0: for good); what it learned and its summaries stay, and an item whose record is gone shows it as expired"
 title = { en = "Days the raw record is kept", zh = "原始记录保留天数" }
+placeholder = { en = "0 means no expiry", zh = "0 表示永久保留" }
 about_zh = "对话原始记录保留几天（0：一直保留）；学到的东西和摘要不受影响，来源记录没了的条目显示“已过期”。"
 
 [agent.model]
@@ -119,6 +126,7 @@ bounds = [0, 1048576]
 scope = "identity"
 about = "per identity: disk space limit in MB for the personal space (0: no limit); enforced on writes while reads and deletes stay allowed"
 title = { en = "Personal space limit (MB)", zh = "个人空间上限（MB）" }
+placeholder = { en = "0 means no limit", zh = "0 表示不限" }
 about_zh = "个人空间的磁盘上限（MB，0 表示不限）；超出时拦截写入，仍允许读取和删除清理。"
 
 [agent.improvement_program]
@@ -127,6 +135,7 @@ kind = "bool"
 scope = "identity"
 about = "Let your Agent contribute issues and fixes it discovers back to this project for you under your GitHub account (sanitized issues & Draft PRs)"
 title = { en = "Agent Experience Improvement Program", zh = "Agent 体验提升计划" }
+hint = { en = "Open issues and draft PRs for this project with your GitHub account", zh = "用你的 GitHub 账号向此项目提交 Issue 和草稿 PR" }
 about_zh = "让你的 Agent 帮你把日常发现的问题与修复，以你的 GitHub 身份贡献回此项目（脱敏 Issue / Draft PR）"
 
 [agent.autostart]
