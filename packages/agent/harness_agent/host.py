@@ -1057,10 +1057,101 @@ def tree(server, body):
         found.tree.git_revert(str(body.get("ref") or name or ""))
     elif action == "git_cherry_pick":
         found.tree.git_cherry_pick(str(body.get("ref") or name or ""))
+    elif action in ("export_bundle", "share_gist", "merge_preview", "merge_apply"):
+        from harness_agent.tree import share as tree_share
+
+        if action == "export_bundle":
+            root_node = body.get("root_node") or None
+            include_skills = body.get("include_skills", True) is not False
+            try:
+                return tree_share.export_subtree(
+                    found.identity,
+                    tree=found.tree,
+                    root_node=str(root_node) if root_node else None,
+                    include_skills=include_skills,
+                )
+            except ValueError as exc:
+                raise Problem(
+                    str(exc),
+                    "check the subtree name or remove credentials before exporting",
+                    code="bad_request",
+                ) from exc
+        if action == "share_gist":
+            root_node = body.get("root_node") or None
+            include_skills = body.get("include_skills", True) is not False
+            confirmed = bool(body.get("confirm"))
+            try:
+                return tree_share.share_gist(
+                    found.identity,
+                    tree=found.tree,
+                    root_node=str(root_node) if root_node else None,
+                    include_skills=include_skills,
+                    public=bool(body.get("public")),
+                    confirm=(lambda _preview: True) if confirmed else None,
+                )
+            except (ValueError, OSError) as exc:
+                raise Problem(
+                    str(exc),
+                    "sign in with `gh auth login`, or copy the st1: share code / export JSON",
+                    code="bad_request",
+                ) from exc
+        for key, expected, msg, hint in (
+            ("exclude_nodes", list, "exclude_nodes must be a list of node names", "pass a JSON array of strings"),
+            (
+                "node_strategies",
+                dict,
+                "node_strategies must be an object",
+                "pass a JSON map of node name to strategy",
+            ),
+            (
+                "skill_strategies",
+                dict,
+                "skill_strategies must be an object",
+                "pass a JSON map of skill name to strategy",
+            ),
+            ("bundle", dict, "bundle must be a JSON object", "pass a valid .skilltree.json bundle object"),
+        ):
+            if body.get(key) is not None and not isinstance(body.get(key), expected):
+                raise Problem(msg, hint, code="bad_request")
+        src_id_raw = body.get("source_identity")
+        src_life = _life(server, {"identity": str(src_id_raw)}) if src_id_raw else None
+        excl_raw = body.get("exclude_nodes")
+        kwargs = {
+            "target_tree": found.tree,
+            "source_identity": src_life.identity if src_life else None,
+            "source_tree": src_life.tree if src_life else None,
+            "source_url": str(body.get("source_url") or "").strip() or None,
+            "bundle": body.get("bundle"),
+            "source_root": str(body.get("source_root") or "").strip() or None,
+            "target_parent": str(body.get("target_parent") or "").strip() or None,
+            "exclude_nodes": [str(x) for x in excl_raw if isinstance(x, str)] if excl_raw is not None else None,
+            "default_strategy": str(body.get("default_strategy") or "skip"),
+            "node_strategies": body.get("node_strategies"),
+            "skill_strategies": body.get("skill_strategies"),
+            "include_skills": body.get("include_skills", True) is not False,
+        }
+        try:
+            if action == "merge_preview":
+                out = tree_share.preview_import(found.identity, **kwargs)
+                out.pop("_plan", None)
+                return out
+            applied = tree_share.apply_import(
+                found.identity,
+                enable_imported=body.get("enable_imported", True) is not False,
+                **kwargs,
+            )
+        except (ValueError, OSError) as exc:
+            raise Problem(
+                str(exc),
+                "check the import source, bundle format, and conflict strategies",
+                code="bad_request",
+            ) from exc
+        return {**found.tree.full(), **applied}
     elif action:
         raise Problem(
             f"no action {action!r} for the tree",
-            "the actions are add, edit, move, wrap, enable, disable, remove, simulate, and git_*",
+            "the actions are add, edit, move, wrap, enable, disable, remove, simulate, "
+            "export_bundle, share_gist, merge_preview, merge_apply, and git_*",
             code="no_action",
         )
     if body.get("all") is True or _flag(body.get("all")):
