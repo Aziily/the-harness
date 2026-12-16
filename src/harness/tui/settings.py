@@ -65,6 +65,10 @@ def lang_of(values: dict | None = None) -> str:
     choice = str(((values or {}).get("general") or {}).get("language") or "system").strip().lower()
     if choice in ("zh", "en"):
         return choice
+    if choice != "system":
+        # A community language has no TUI translation: read English, as the desktop page does
+        # for what its catalog lacks.
+        return "en"
     env_lang = os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
     if not env_lang:
         try:

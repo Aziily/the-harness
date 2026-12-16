@@ -70,6 +70,7 @@ CORE_TESTS: tuple[str, ...] = (
     "test_host_path",
     "test_user_env",
     "test_repo_package_ranges",
+    "test_community_locales",
     "test_sse_dataless_events_and_annotations",
     "test_model_transient_retry",
     "test_openai_responses",

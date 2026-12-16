@@ -1,15 +1,68 @@
 // The page's fixed text follows its language: general.language, or the browser's ("system").
 // Conversation content is shown as it was written.
+//
+// English and Chinese are written into the page's own calls: `tt(zh, en)` picks one of the two
+// strings the caller already has. A community language needs no such call site changed: its
+// catalog (ui/static/locales/<code>.json) is keyed by the English string, and a string it does
+// not have falls back to that English one.
 
-let lang = (navigator.language || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+let lang = detect()
+let catalog = {}
+let wanted = null
+const listeners = new Set()
+
+function detect() {
+    return (navigator.language || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
+// A language the page writes itself: the two it holds in its calls, and the community catalogs
+// it loads. A code without a catalog file simply reads English.
+const written = (code) => code === 'zh' || code === 'en'
+export const localeUrl = (code) => `/static/locales/${encodeURIComponent(code)}.json`
+export const htmlLang = (code) => (code === 'zh' ? 'zh-CN' : code)
+
+// Called when a community catalog arrives (the page redraws its fixed text once).
+export function onLanguageChange(listener) {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+}
+
+async function load(code) {
+    try {
+        const answer = await fetch(localeUrl(code), { headers: { accept: 'application/json' } })
+        if (!answer.ok) return {}
+        const entries = await answer.json()
+        return entries && typeof entries === 'object' && !Array.isArray(entries) ? entries : {}
+    } catch {
+        return {}
+    }
+}
+
+// The entries of a community language, for a caller that already has them (tests, a page that
+// fetched them itself). `null` forgets them.
+export function useCatalog(code, entries) {
+    if (code !== lang) return
+    catalog = entries && typeof entries === 'object' ? entries : {}
+    for (const listener of [...listeners]) listener(code)
+}
 
 export function setLanguage(choice) {
-    if (choice === 'zh' || choice === 'en') lang = choice
-    else lang = (navigator.language || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en'
-    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
+    const next = choice === 'zh' || choice === 'en' || (typeof choice === 'string' && /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(choice))
+        ? choice : detect()
+    lang = next
+    catalog = {}
+    document.documentElement.lang = htmlLang(next)
+    if (written(next)) return
+    wanted = next
+    load(next).then((entries) => {
+        if (wanted !== next || lang !== next) return
+        catalog = entries
+        for (const listener of [...listeners]) listener(next)
+    })
 }
 export const language = () => lang
-export const tt = (zh, en) => (lang === 'zh' ? zh : en)
+// The English string is the key of a community catalog; what it lacks is read in English.
+export const tt = (zh, en) => (lang === 'zh' ? zh : lang === 'en' ? en : (catalog[en] ?? en))
 
 export const pauseOwnLabel = () => tt('暂停自主运行', 'Pause autonomous work')
 

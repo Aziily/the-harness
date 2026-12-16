@@ -54,7 +54,8 @@ Setting = namedtuple("Setting", "default kind bounds about applies fields exampl
 # float, text, rules (a list of the section's rules, at most max of them, checked by the row's check).
 _CORE_SCHEMA = {section: {key: Setting(*row) for key, row in rows.items()} for section, rows in {
     "general": {
-        "language": ("system", "choice", ("system", "zh", "en"), "the page's language (system: the browser's)", "now"),
+        "language": ("system", "choice", ("system", "zh", "en", "ja"),
+                     "the page's language (system: the browser's)", "now"),
         "theme": ("system", "choice", ("system", "light", "dark"), "light or dark (system: the computer's)", "now"),
         "thinking": ("collapsed", "choice", ("collapsed", "expanded", "hidden"),
                      "how model thinking is shown in chats: collapsed (single-line header, click or Ctrl+O to inspect), "
@@ -215,7 +216,7 @@ _LEVELS = _labels(("never", "Never", "从不"), ("ask_each", "Ask every time", "
 _WORDS = {
     "general.language": (_t("Language", "语言"), "界面的语言（system：跟随浏览器）。",
                          _labels(("system", "Same as the system", "跟随系统"), ("zh", "中文", "中文"),
-                                 ("en", "English", "English"))),
+                                 ("en", "English", "English"), ("ja", "日本語", "日本語"))),
     "general.theme": (_t("Appearance", "外观"), "界面的亮暗（system：跟随电脑）。",
                       _labels(("system", "Same as the system", "跟随系统"), ("light", "Light", "亮色"), ("dark", "Dark", "暗色"))),
     "general.thinking": (_t("Thinking display", "思考过程"), "对话中思考过程的显示方式：默认折叠（单行状态，点击或 Ctrl+O 查看）、展开（思考时实时展开）或隐藏。",
@@ -681,8 +682,20 @@ def _program_rules(value):
     return rules(value)
 
 
-_CORE_CHECKS = {("session", "environment"): _environment, ("environments", "rules"): _attach_rules,
-                ("approvals", "rules"): _program_rules}
+def _language(value):
+    """general.language: the choices the dropdown offers, or any other BCP 47 code set by the
+    command line or config.toml (its catalog is ui/static/locales/<code>.json; a code without
+    one reads English)."""
+    import re
+
+    text = str(value if value is not None else "").strip()
+    if text in ("system", "zh", "en") or re.fullmatch(r"[a-z]{2,3}(-[A-Za-z0-9]{2,8})*", text):
+        return text
+    raise ValueError("system, zh, en, or a language code such as ja or pt-BR")
+
+
+_CORE_CHECKS = {("general", "language"): _language, ("session", "environment"): _environment,
+                ("environments", "rules"): _attach_rules, ("approvals", "rules"): _program_rules}
 
 
 # One change at a time in this process (the page's requests come on threads of their own).

@@ -72,7 +72,7 @@ levels and their rules work, and [CLI workspaces](/docs/use/cli/) for the Settin
 
 | Key | Values (default) | What it does |
 |---|---|---|
-| `general.language` | `system`, `zh`, `en` (default `system`) | the language of the app's page; `system` follows the browser |
+| `general.language` | `system`, `zh`, `en`, or a shipped community language such as `ja` (default `system`) | the language of the app's page; `system` follows the browser, and a community language reads `packages/app/ui/static/locales/<code>.json`, falling back to English for strings it lacks. A code typed into `config.toml` or set with `harness config set` works too |
 | `general.theme` | `system`, `light`, `dark` (default `system`) | light or dark page; `system` follows the computer |
 | `general.open_browser` | `true`, `false` (default `true`) | open the app's page in the browser when the app starts |
 | `general.notifications` | `true`, `false` (default `true`) | a notification when the agent asks something or finishes, while the page is in the background |

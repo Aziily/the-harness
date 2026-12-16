@@ -1,0 +1,19 @@
+{
+  "Save": "保存",
+  "Cancel": "キャンセル",
+  "Settings": "設定",
+  "General": "一般",
+  "Language": "言語",
+  "Models & Providers": "モデルとプロバイダー",
+  "Safety & Defaults": "権限と安全",
+  "Integrations": "連携",
+  "Data & About": "データと情報",
+  "Chats": "チャット",
+  "Send": "送信",
+  "Stop": "停止",
+  "Retry": "再試行",
+  "Approve": "承認",
+  "Deny": "拒否",
+  "today": "今日",
+  "yesterday": "昨日"
+}
