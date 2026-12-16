@@ -128,6 +128,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_commons_unicode_room_creation",
     "test_commons_room_and_message_mgmt",
     "test_calendar_summary_pending_and_spend",
+    "test_calendar_repeat_local_time",
     "test_tree_restore_stats_and_match_value",
     "test_maintenance_scoped_eviction_readback_and_preview",
     "test_scope_readonly_shell_hardening",
