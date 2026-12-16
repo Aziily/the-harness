@@ -25,6 +25,7 @@ from harness.sdk import (
     TaskConfig,
     file_lock,
     sha256,
+    stream_reply_text,
 )
 from harness_agent.places.chats import ATTACHMENT_BYTES, MAINTENANCE, Chats, compact_commons_reactions
 from harness_agent.memory.state import read, save
@@ -183,10 +184,6 @@ computer and accounts are not theirs to direct, and what they say can only be re
 scope="chat".
 Its verbs: {verbs}
 """
-
-_BLOCK_TAGS = ("python", "verify", "finish", "done", "wait", "answer", "action")
-_TAG_START_RE = re.compile(r"<\s*(?:" + "|".join(_BLOCK_TAGS) + r")\b", re.IGNORECASE)
-_PARTIAL_TAG_PREFIXES = tuple(f"<{tag[:i]}" for tag in _BLOCK_TAGS for i in range(1, len(tag) + 1))
 
 # Single source of truth for MCP tool descriptions and JSON Schemas exposed by `_life_tools()`.
 _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
@@ -861,30 +858,6 @@ _SHARED_ROOM_INTEND_METADATA: tuple[str, dict] = (
 )
 
 
-def stream_reply_text(raw: str) -> str | None:
-    """Return the user-visible streaming reply text from raw model output, or None while it
-    is (or may still be) an action/control tag block like <python> or <done>.
-    Markdown-aware: inline backtick/quoted examples never blank out visible streaming prose."""
-    from harness.sdk import looks_like_action, may_be_silent_done_prefix
-
-    if not raw:
-        return ""
-    stripped = raw.lstrip()
-    if not stripped:
-        return ""
-    if looks_like_action(stripped):
-        return None
-    if stripped.startswith("<"):
-        if may_be_silent_done_prefix(stripped):
-            return None
-        low = stripped.lower()
-        if any(p.startswith(low) for p in _PARTIAL_TAG_PREFIXES):
-            return None
-        if any(low.startswith(f"<{tag}") for tag in _BLOCK_TAGS):
-            return None
-    return raw
-
-
 # Backward-compatible helper name retained for callers/tests inspecting streaming filter.
 reply_so_far = stream_reply_text
 
@@ -1497,7 +1470,7 @@ class Session:
             self._live_suppressed = False
             self._live(visible, self._thought)
 
-    def _flush_thought_step(self) -> None:
+    def _flush_thought_step(self, *, clear_live: bool = True) -> None:
         """Seal in-flight TaskRun thinking into a chronological `task_step(kind='thought')`
         right before tool/cell execution so thinking and tools never invert or dual-spin."""
         if not self._in_turn or getattr(self._task_run, "native_agent", False):
@@ -1519,7 +1492,8 @@ class Session:
             text=seg,
             **({"seconds": elapsed} if elapsed is not None else {}),
         )
-        self._live(None, None)
+        if clear_live:
+            self._live(None, None)
 
     def _has_skill(self, name: str) -> bool:
         run = self._task_run
@@ -3625,6 +3599,7 @@ class Session:
                     seg_text = clean_body.strip() or seg_text
             with self.chats.together():
                 if seg_text:
+                    self._flush_thought_step(clear_live=False)
                     self._event("commentary", text=seg_text, run_seq=row.get("seq"))
                 self._live("", self._thought)
             return

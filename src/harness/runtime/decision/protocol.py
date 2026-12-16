@@ -123,6 +123,42 @@ def looks_like_action(text: str) -> bool:
     return bool(_TOOL_MARKUP.search(masked) or re.search(_MARK, masked))
 
 
+_BLOCK_TAGS = ("python", "verify", "finish", "done", "wait", "answer", "action")
+_THOUGHT_TAG = re.compile(r"<(/?)(?:thought|thinking)\b[^>]*>", re.IGNORECASE)
+
+
+def stream_reply_text(raw: str) -> str | None:
+    """Visible text for both live replies and persisted native tool commentary."""
+    if not raw or not raw.strip():
+        return ""
+    # Mask quoted examples only for matching. Copy visible spans from the original.
+    # An unfinished thought stays hidden until its closing tag arrives.
+    if re.search(r"</?th", raw, re.IGNORECASE):
+        visible = []
+        start = depth = 0
+        for tag in _THOUGHT_TAG.finditer(_mask_markdown_non_protocol(raw)):
+            if not depth:
+                visible.append(raw[start:tag.start()])
+            if tag.group(1):
+                depth = max(0, depth - 1)
+            else:
+                depth += 1
+            start = tag.end()
+        if not depth:
+            visible.append(raw[start:])
+        raw = "".join(visible)
+    stripped = raw.lstrip()
+    if looks_like_action(stripped):
+        return None
+    if stripped.startswith("<"):
+        low = stripped.lower()
+        if may_be_silent_done_prefix(stripped) or any(
+            low.startswith(f"<{tag}") or f"<{tag}".startswith(low) for tag in _BLOCK_TAGS
+        ):
+            return None
+    return raw
+
+
 class ProtocolError(ValueError):
     pass
 

@@ -311,6 +311,7 @@ _NAMES = {
     "is_context_overflow": "harness.runtime.decision.model:is_context_overflow",
     "parse_context_overflow_limit": "harness.runtime.decision.model:parse_context_overflow_limit",
     "json_list": "harness.runtime.decision.protocol:json_list",
+    "stream_reply_text": "harness.runtime.decision.protocol:stream_reply_text",
     "looks_like_action": "harness.runtime.decision.protocol:looks_like_action",
     "parse_silent_done": "harness.runtime.decision.protocol:parse_silent_done",
     "may_be_silent_done_prefix": "harness.runtime.decision.protocol:may_be_silent_done_prefix",
