@@ -326,10 +326,12 @@ class TaskRunCompactionAndRecoveryTests(unittest.TestCase):
             self.assertTrue(ready_ev.wait(5))
             baseline_len = len(run.messages)
             baseline_chars = len(json.dumps(run.messages, ensure_ascii=False))
+            run.turn_context = lambda: "Current time: now\n\nStable context\n\nNew information"
             for idx in range(3):
                 done_ev.clear()
-                run.tell("internal", f"autonomous wake #{idx} " + ("x" * 1000))
+                run.send_message(f"autonomous wake #{idx} " + ("x" * 1000), sender="internal")
                 self.assertTrue(done_ev.wait(5))
+                self.assertEqual(run._last_turn_context_body, "")
             after_len = len(run.messages)
             after_chars = len(json.dumps(run.messages, ensure_ascii=False))
             run.close()
@@ -607,7 +609,7 @@ class CompactionKvCacheAndThoughtWrapperTests(unittest.TestCase):
         run._reflex_told = {}
         run._learning_told = None
         run._last_turn_context = ""
-        run._last_turn_context_body = ""
+        run._last_turn_context_body = "before compaction"
         run._last_turn_clock = ""
         run._pre_turn_context = None
         run._instructions_told = set()
@@ -661,6 +663,7 @@ class CompactionKvCacheAndThoughtWrapperTests(unittest.TestCase):
         run._thoughts = ImmediateQueue()
         run._cancelled_origins = set()
         run._compact_now(loop=SimpleNamespace())
+        self.assertEqual(run._last_turn_context_body, "")
         self.assertEqual(len(chat.calls), 2)
         sync_call = chat.calls[1]
         self.assertEqual(sync_call["system"], "Resident persona header.\n\nBase workspace system prompt.")

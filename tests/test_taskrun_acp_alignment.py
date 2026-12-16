@@ -214,6 +214,80 @@ class Part1PromptSkillsDedupTests(unittest.TestCase):
         self.assertIn("19:03", tctx4)
         self.assertEqual(captured[1][1][1], "fourth message")
 
+    def test_native_wakes_append_changes_and_preserve_history(self):
+        from harness.runtime.decision.model import ChatReply, USAGE
+
+        requests = []
+
+        def complete(system, messages, **options):
+            requests.append(json.loads(json.dumps(messages)))
+            return ChatReply(text="ack", usage=dict(USAGE))
+
+        chat = types.SimpleNamespace(model="scripted", complete=complete, close=lambda: None)
+        session = Session(Identity("wake-test"), chat, session=MAIN)
+        self.addCleanup(session.close)
+        session._job_kind = "wake"
+        directory = self.root / "wakes"
+        run = TaskRun(_minimal_config(directory), 0, directory, chat=chat,
+                      environment=NoEnvironment(), interactive=True, instruction="")
+        run.turn_context = session._turn_context
+        run.turn_whose = "own"
+        ready = threading.Event()
+        done = threading.Event()
+        run.trace.subscribe(lambda row: ready.set() if row.get("reason") == "ready" else None)
+        run.on_turn_done = lambda *args: done.set()
+        thread = threading.Thread(target=run.run, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(5))
+            unrelated = {"role": "system", "content": "Keep the literal [Turn context] in examples"}
+            run.messages.append(unrelated)
+            for minute in range(5):
+                session.clock = lambda: 1796420000 + minute * 60
+                session.notes = ("Stable policy " + "x" * 39000 + "\n\n"
+                                 f"Recent conversations: last message {minute}m ago\n\n"
+                                 f"Task status: {'open' if minute < 3 else 'done'}")
+                done.clear()
+                run.send_message("[Wake: calendar]", sender="internal")
+                self.assertTrue(done.wait(5))
+        finally:
+            run.close()
+            thread.join(5)
+        self.assertEqual(len(requests), 5)
+        systems = [msg["content"] for msg in requests[-1] if msg["role"] == "system"]
+        with self.subTest("unrelated system message"):
+            self.assertIn(unrelated["content"], systems)
+        with self.subTest("stable context"):
+            self.assertEqual(sum("Stable policy" in text for text in systems), 1)
+        self.assertIn("Task status: done", systems[-2])
+        self.assertIn("4m ago", systems[-1])
+        for previous, current in zip(requests, requests[1:]):
+            self.assertTrue(current[:len(previous)] == previous)
+
+    def test_wake_context_falls_back_to_full_body_for_layout_changes_and_experience(self):
+        directory = self.root / "wake-fallback"
+        run = TaskRun(_minimal_config(directory), 0, directory, environment=NoEnvironment(), interactive=True)
+        stable = "policy " * 100
+
+        class Context:
+            _pending_experience_has_delta = False
+
+            def render(self):
+                return f"Current time: now\n\n{stable}\n\n{self.value}"
+
+        context = Context()
+        run.turn_context = context.render
+        captured = []
+        run._put = lambda kind, priority, data: captured.append((kind, data))
+        for value in ("first", "second\n\nextra", "third"):
+            context.value = value
+            run.send_message("wake", sender="internal")
+            self.assertEqual(captured[-2], ("turn_context", context.render()))
+        context._pending_experience_has_delta = True
+        context.value = "ledger update"
+        run.send_message("wake", sender="internal")
+        self.assertEqual(captured[-2], ("turn_context", context.render()))
+
     def test_reflex_miss_uses_native_guide_for_http_native_tools_models(self):
         ident = Identity("reflex-native")
         life = Life(ident, orient_on_start=False)

@@ -43,6 +43,23 @@ def strip_clock_header(tctx: str) -> tuple[str, str]:
     return "", text
 
 
+def wake_context_update(previous: str, current: str) -> str:
+    """Describe replacements by position in the last full context body."""
+    before = previous.split("\n\n")
+    after = current.split("\n\n")
+    if len(before) != len(after) or previous == current:
+        return current
+    changed = []
+    for index, (old, new) in enumerate(zip(before, after), start=1):
+        if old == new:
+            continue
+        if not new.strip():
+            return current
+        changed.append(f"[Paragraph {index} of {len(after)}]\n{new}")
+    update = "\n\n".join(["Turn context changes since last turn (excluding the clock):", *changed])
+    return update if len(update) < len(current) else current
+
+
 def image_parts(images: dict, cameras) -> list[dict]:
     """The images of `cameras` among `images`, each after a line with its name."""
     parts = []
