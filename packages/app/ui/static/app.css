@@ -2706,6 +2706,10 @@ details.act[open] + .task-live { display: none; }
 .cm-msg:hover .cm-qbar, .cm-msg:focus-within .cm-qbar { opacity: 1; }
 .cm-qreact { border: 1px solid var(--ar-line); background: var(--ar-bg); color: var(--ar-fg); border-radius: 999px; padding: 1px 6px; font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; height: 22px; }
 .cm-qreact:hover { background: var(--ar-raise); }
+.cm-qreact[aria-pressed="true"], .pe-react-pill[aria-pressed="true"] {
+	border-color: var(--ar-accent);
+	background: color-mix(in srgb, var(--ar-accent) 14%, var(--ar-bg));
+}
 .cm-qic { padding: 0 5px; color: var(--ar-muted); }
 .cm-qic:hover { color: var(--ar-fg); }
 .cm-qdel:hover { color: var(--ar-outcome-failed); border-color: color-mix(in srgb, var(--ar-outcome-failed) 40%, var(--ar-line)); }

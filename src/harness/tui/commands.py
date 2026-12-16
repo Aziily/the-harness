@@ -2207,7 +2207,7 @@ class Commands:
         self.app.create_background_task(self._guarded(pick))
 
     def do_commons(self, words):
-        """/commons [room | send <room> <text> | reply <room> <id> <text> | react <room> <id> <reaction> | new <room> | rename <room> <title> | delete <room> | delmsg <room> <id> | files | read <path> | policy [do|ask|off]]:
+        """/commons [room | send <room> <text> | reply <room> <id> <text> | react/unreact <room> <id> <reaction> | new <room> | rename <room> <title> | delete <room> | delmsg <room> <id> | files | read <path> | policy [do|ask|off]]:
         inspect or join the local multi-agent Commons rooms and shared files (same SSOT as Desktop App & CLI)."""
         parts = str(words or "").strip().split()
         ident = (self.identity or {}).get("id") or "default"
@@ -2224,10 +2224,12 @@ class Commands:
                 await asyncio.to_thread(lambda: host.post("/api/agent/commons", {"action": "send", "room": room, "text": text, "reply_to": reply_to}))
                 self.note(f"#{room} reply sent")
                 return
-            if parts and parts[0] == "react" and len(parts) >= 4:
-                room, mid, tok = parts[1], parts[2], parts[3]
-                await asyncio.to_thread(lambda: host.post("/api/agent/commons", {"action": "react", "room": room, "message_id": mid, "reaction": tok}))
-                self.note(f"#{room} {mid} {tok}")
+            if parts and parts[0] in ("react", "unreact") and len(parts) >= 4:
+                room, mid, tok = parts[1], parts[2], " ".join(parts[3:])
+                active = parts[0] == "react"
+                body = {"action": "react", "room": room, "message_id": mid, "reaction": tok, "active": active}
+                await asyncio.to_thread(host.post, "/api/agent/commons", body)
+                self.note(f"#{room} {mid} {'+' if active else '-'} {tok}")
                 return
             if parts and parts[0] == "new" and len(parts) >= 2:
                 room = parts[1]

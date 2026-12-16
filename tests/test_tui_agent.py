@@ -451,6 +451,36 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CoreCommandTests(unittest.TestCase):
+    def test_terminal_unreact_only_removes_owner_vote(self):
+        from pathlib import Path
+
+        from harness.tui.commands import Commands
+        from test_commons_room_and_message_mgmt import _StubServer
+        from harness_agent import host
+        from harness_agent.places.commons import CommonsSpace
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"HARNESS_HOME": tmp, "HARNESS_DATA": tmp}))
+        space = CommonsSpace(Path(tmp))
+        self.addCleanup(space.close)
+        message_id = space.post_message("lounge", "topic", sender_id="a", sender_name="A")["id"]
+        space.add_reaction("lounge", "ok", message_id=message_id, sender_id="a", sender_name="A")
+        server = _StubServer(space)
+        client = SimpleNamespace(post=lambda path, body: host.commons(server, body), get=lambda path: {})
+        commands = SimpleNamespace(identity={}, _host=lambda: client, note=lambda msg: None,
+                                   app=SimpleNamespace(create_background_task=asyncio.run),
+                                   _guarded=lambda fn: fn(), _view=mock.AsyncMock())
+
+        def run(verb, senders):
+            Commands.do_commons(commands, f"{verb} lounge {message_id} ok")
+            message = space.get_message(message_id)
+            self.assertEqual([r["sender"] for r in message["reactions"]], senders)
+            return message["reaction_rev"]
+
+        run("react", ["a", "owner"])
+        removed_rev = run("unreact", ["a"])
+        self.assertEqual(run("unreact", ["a"]), removed_rev)
+
     def test_harness_host_shows_the_identities_it_holds(self):
         from harness import cli
 

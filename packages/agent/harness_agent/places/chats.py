@@ -172,6 +172,12 @@ def _format_elapsed(seconds: float) -> str:
     return f"{days}d ago"
 
 
+def _reaction_order(data: dict) -> tuple[int, bool]:
+    """A versioned write outranks a legacy notification, even after a removal."""
+    rev = data.get("reaction_rev")
+    return (rev if type(rev) is int and rev >= 0 else -1, isinstance(data.get("active"), bool))
+
+
 def _compact_preview(raw, limit: int = 120) -> str:
     """Single-line compact snippet for Inbox/sidebar thread previews."""
     text = str(raw or "").strip()
@@ -1591,7 +1597,7 @@ class Chats:
         msg_id_to_idx: dict[str, int] = {}
         my_msg_ids: set[str] = set()
         agent_reaction_targets: list[int] = []
-        agent_reaction_msg_ids: list[str] = []
+        agent_votes: dict[tuple[str, str, str], dict] = {}
         for rec_seq, payload in reversed(raw_rows):
             try:
                 row = json.loads(payload)
@@ -1619,7 +1625,12 @@ class Chats:
                     if is_own_react:
                         target_msg_id = str(data.get("message_id") or "").strip()
                         if target_msg_id:
-                            agent_reaction_msg_ids.append(target_msg_id)
+                            # Emission happens after the room lock is released. Keep
+                            # the newest write per vote, including cancelled votes.
+                            key = (target_msg_id, sender_cf, str(data.get("reaction") or ""))
+                            previous = agent_votes.get(key)
+                            if previous is None or _reaction_order(data) >= _reaction_order(previous):
+                                agent_votes[key] = data
                         elif data.get("target_seq") is not None:
                             try:
                                 tseq = int(data.get("target_seq"))
@@ -1688,7 +1699,9 @@ class Chats:
                         break
             if target_idx is not None:
                 last_me_idx = max(last_me_idx, target_idx)
-        for target_msg_id in agent_reaction_msg_ids:
+        for (target_msg_id, _sender, _token), vote in agent_votes.items():
+            if vote.get("active") is False:
+                continue
             target_idx = msg_id_to_idx.get(target_msg_id)
             if target_idx is not None:
                 last_me_idx = max(last_me_idx, target_idx)

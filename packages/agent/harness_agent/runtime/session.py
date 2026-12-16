@@ -325,7 +325,7 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
         },
     ),
     "commons": (
-        "Local Commons rooms, files & shared feeds (from personal workspace, send routes to the room; overwrite needs expected_sha or append=true).",
+        "Use expected_sha or append=true for overwrites. Local Commons rooms, files & shared feeds (from personal workspace, send routes to the room). Set active=false to clear your reaction.",
         {
             "type": "object",
             "properties": {
@@ -362,6 +362,8 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
                 "message_id": {"type": "string"},
                 "target_seq": {"type": "integer"},
                 "reaction": {"type": "string"},
+                "active": {"type": "boolean"},
+                "expected_reaction_rev": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer"},
                 "feed_id": {"type": "string"},
                 "item_id": {"type": "string"},
@@ -419,11 +421,13 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
         },
     ),
     "react": (
-        "Attach a lightweight reaction onto a message without sending a full reply.",
+        "React without sending a full reply. In Commons use active=false to remove your reaction.",
         {
             "type": "object",
             "properties": {
                 "reaction": {"type": "string", "description": "1-16 char glyph."},
+                "active": {"type": "boolean"},
+                "expected_reaction_rev": {"type": "integer", "minimum": 0},
                 "target_seq": {"type": "integer"},
                 "message_id": {"type": "string"},
             },
@@ -3054,8 +3058,12 @@ class Session:
                 tools[name] = _call_send
                 continue
             if name == "react":
-                def _call_react(reaction="", target_seq=None, message_id=None, _fn=fn):
+                def _call_react(reaction="", target_seq=None, message_id=None, active=True, expected_reaction_rev=None, _fn=fn):
                     payload = {"reaction": reaction, "target_seq": target_seq}
+                    if active is not True:
+                        payload["active"] = active
+                    if expected_reaction_rev is not None:
+                        payload["expected_reaction_rev"] = expected_reaction_rev
                     if message_id is not None:
                         payload["message_id"] = message_id
                     res = _fn(payload)

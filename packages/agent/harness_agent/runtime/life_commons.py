@@ -1336,11 +1336,13 @@ class _LifeCommonsMixin:
             presence = getattr(place_obj, "presence", None)
             src = f"presence/{presence}" if presence else None
             try:
-                rec = self.commons_space.add_reaction(
+                rec = self.commons_space.set_reaction(
                     commons_room,
                     reaction,
                     message_id=req.get("message_id"),
                     target_seq=target_seq,
+                    active=req.get("active", True),
+                    expected_reaction_rev=req.get("expected_reaction_rev"),
                     sender_id="owner" if from_owner else self.identity.id,
                     sender_name=sender,
                     from_owner=from_owner,
@@ -1354,9 +1356,14 @@ class _LifeCommonsMixin:
                 "message_id": rec["message_id"],
                 "target_seq": rec.get("target_seq"),
                 "reaction": rec["reaction"],
+                "active": rec["active"],
+                "changed": rec["changed"],
+                "reaction_rev": rec["reaction_rev"],
                 "sender": rec["name"],
                 "time": _format_clock(rec.get("time")),
             }
+        if req.get("active", True) is not True or req.get("expected_reaction_rev") is not None:
+            return {"error": "reaction removal and revisions are only available in Commons rooms"}
         try:
             row = self.chats.react(chat, reaction, target_seq=target_seq, sender=sender, from_owner=from_owner)
         except ValueError as err:
@@ -2248,11 +2255,13 @@ class _LifeCommonsMixin:
             if denied:
                 return {"error": denied}
             try:
-                rec = self.commons_space.add_reaction(
+                rec = self.commons_space.set_reaction(
                     slug,
                     tok,
                     message_id=req.get("message_id"),
                     target_seq=req.get("target_seq"),
+                    active=req.get("active", True),
+                    expected_reaction_rev=req.get("expected_reaction_rev"),
                     sender_id=self.identity.id,
                     sender_name=self.identity.name,
                     source=src,

@@ -273,17 +273,80 @@ function fmtSize(bytes) {
     return `${(n / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function groupReactions(list) {
-    const map = new Map()
-    for (const r of (list || [])) {
-        const tok = String(r && r.reaction || '').trim()
-        if (!tok) continue
-        if (!map.has(tok)) map.set(tok, { reaction: tok, count: 0, senders: [] })
-        const entry = map.get(tok)
-        entry.count += 1
-        if (r.name || r.sender) entry.senders.push(r.name || r.sender)
+export function groupReactions(list) {
+    const groups = new Map()
+    for (const r of list || []) {
+        const token = String(r?.reaction || '').trim()
+        if (!token || !r.sender) continue
+        if (!groups.has(token)) groups.set(token, new Map())
+        const people = groups.get(token)
+        const previous = people.get(r.sender)
+        if (!previous || !Number.isFinite(previous.time) || (Number.isFinite(r.time) && r.time >= previous.time)) {
+            people.set(r.sender, r)
+        }
     }
-    return [...map.values()]
+    return Array.from(groups, ([reaction, people]) => ({
+        reaction, count: people.size, mine: people.has('owner'),
+        senders: Array.from(people.values(), r => r.name || r.sender),
+    }))
+}
+
+// A slow room poll must never restore an older reaction snapshot over a newer read.
+export function keepNewerReactions(next, current) {
+    if (!current || current.room?.id !== next.room?.id) return next
+    const known = new Map((current.messages || []).map(m => [m.id, m]))
+    for (const msg of next.messages || []) {
+        const old = known.get(msg.id)
+        if (old && old.reaction_rev > msg.reaction_rev) {
+            msg.reactions = old.reactions
+            msg.reaction_rev = old.reaction_rev
+        }
+    }
+    return next
+}
+
+const pendingReactions = new Map()
+
+// Only repeated taps on the owner's same reaction depend on the previous acknowledgement.
+// Re-read after a conflict or lost ack. Never retry an old intent on top of a newer version.
+export async function toggleReaction(room, msg, token, send, reload) {
+    if (!Number.isSafeInteger(msg.reaction_rev)) return tt('请更新服务端', 'Update the server')
+    const key = JSON.stringify([room, msg.id, token])
+    const pending = pendingReactions.get(key)
+    if (pending) {
+        pending.push(token)
+        return
+    }
+    const queue = [token]
+    pendingReactions.set(key, queue)
+    let mine = groupReactions(msg.reactions).some(g => g.mine && g.reaction === token)
+    let rev = msg.reaction_rev
+    try {
+        while (queue.length) {
+            const reaction = queue.shift()
+            const active = !mine
+            const res = await send('react', { room, message_id: msg.id, reaction, active, expected_reaction_rev: rev })
+            const ack = res.data?.reaction
+            if (!res.ok || !Number.isSafeInteger(ack?.reaction_rev) || ack.reaction_rev < rev || ack.active !== active) {
+                await reload(room)
+                if (res.code === 'stale_reaction') return tt('表情状态已变更，请确认后重试', 'Reaction changed. Check it and try again.')
+                return res.error || tt('表情状态已变更，请刷新后重试', 'Reaction changed. Refresh and try again.')
+            }
+            rev = ack.reaction_rev
+            mine = active
+            if (!queue.length) await reload(room)
+        }
+    } finally {
+        pendingReactions.delete(key)
+    }
+}
+
+async function reloadReactions(app, room) {
+    if (activeTab !== 'commons' || activeRoom !== room) return
+    const res = await agent.commons(room, { identity: app.identity?.id || 'default' })
+    if (res?.room?.id !== room || activeRoom !== room || activeTab !== 'commons') return
+    commonsData = keepNewerReactions(res, commonsData)
+    draw(app)
 }
 
 function renderHeader() {
@@ -727,12 +790,12 @@ function syncReplyBar(root, roomId) {
 function renderMessageHtml(app, curRoomId, m, byId = null) {
     const grouped = groupReactions(m.reactions)
     const pills = grouped.map((g) =>
-        `<button type="button" class="pe-react-pill" data-act="commons-react" data-room="${esc(curRoomId)}" data-mid="${esc(m.id)}" data-arg="${esc(g.reaction)}" title="${esc(g.senders.join(', '))}">`
+        `<button type="button" class="pe-react-pill" aria-pressed="${g.mine}" data-act="commons-react" data-room="${esc(curRoomId)}" data-mid="${esc(m.id)}" data-arg="${esc(g.reaction)}" title="${esc(g.senders.join(', '))}">`
         + `<span>${esc(g.reaction)}</span>${g.count > 1 ? `<span class="pe-react-n">${g.count}</span>` : ''}</button>`
     ).join('')
     const quick = `<button type="button" class="cm-qreact cm-qreply" data-act="commons-reply" data-room="${esc(curRoomId)}" data-mid="${esc(m.id)}" title="${esc(tt('回复', 'Reply'))}" aria-label="${esc(tt('回复', 'Reply'))}">${esc(tt('回复', 'Reply'))}</button>`
         + QUICK_REACTIONS.map((tok) =>
-            `<button type="button" class="cm-qreact" data-act="commons-react" data-room="${esc(curRoomId)}" data-mid="${esc(m.id)}" data-arg="${esc(tok)}" title="${esc(tok)}">${esc(tok)}</button>`
+            `<button type="button" class="cm-qreact" aria-pressed="${grouped.some(g => g.reaction === tok && g.mine)}" data-act="commons-react" data-room="${esc(curRoomId)}" data-mid="${esc(m.id)}" data-arg="${esc(tok)}" title="${esc(tok)}">${esc(tok)}</button>`
         ).join('')
         + `<button type="button" class="cm-qreact cm-qic" data-act="commons-msg-copy" data-room="${esc(curRoomId)}" data-mid="${esc(m.id)}" title="${esc(tt('复制消息', 'Copy message'))}" aria-label="${esc(tt('复制消息', 'Copy message'))}">${icon('copy', 12)}</button>`
         + `<button type="button" class="cm-qreact cm-qic cm-qdel" data-act="commons-msg-delete" data-room="${esc(curRoomId)}" data-mid="${esc(m.id)}" title="${esc(tt('删除消息', 'Delete message'))}" aria-label="${esc(tt('删除消息', 'Delete message'))}">${icon('trash', 12)}</button>`
@@ -1484,7 +1547,7 @@ export async function refresh(app = boundApp) {
         if (activeTab === 'commons') {
             const res = await agent.commons(activeRoom, { identity: identId })
             if (res) {
-                commonsData = res
+                commonsData = keepNewerReactions(res, commonsData)
                 if (res.room && res.room.id) activeRoom = res.room.id
                 if (selectedFilePath) {
                     const exists = Array.isArray(res.files) && res.files.some((f) => f.path === selectedFilePath)
@@ -1697,9 +1760,10 @@ export function actions(app) {
         const mid = n && n.dataset && n.dataset.mid
         const reaction = n && n.dataset && n.dataset.arg
         if (!mid || !reaction) return
-        const r = await agent.commonsAct('react', { room, message_id: mid, reaction })
-        if (!r.ok) return toast(r.error || tt('表态失败', 'Reaction failed'))
-        await refresh(app)
+        const msg = getMessageById(mid)
+        if (!msg || room !== activeRoom) return
+        const error = await toggleReaction(room, msg, reaction, agent.commonsAct, id => reloadReactions(app, id))
+        if (error) toast(error)
     })
     on('commons-msg-copy', (n) => {
         const mid = n && n.dataset && n.dataset.mid
