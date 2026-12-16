@@ -19,7 +19,7 @@ from harness_agent.memory import state
 from harness_agent.cli import model
 from harness_agent.sdk import Agent, Ghost  # noqa: F401  (harness.sdk.Ghost / harness.sdk.Agent)
 from harness_agent.memory.state import Identity
-from harness_agent.places.chats import INTERNAL_CHATS, MAIN
+from harness_agent.places.chats import INTERNAL_CHATS, MAIN, compact_commons_reactions, commons_reaction_segment
 from harness_agent.runtime.session import Session
 
 # Transparent HTTP/SSE API prefix alias: /api/ghost/* routes to the exact same handlers as /api/agent/*.
@@ -570,7 +570,15 @@ def _merge_commons_room_history(found, name: str, records: list[dict], *, limit:
     if j < len(records):
         merged.extend(records[j:])
     if limit is not None and len(merged) > limit:
-        merged = merged[-limit:]
+        # Synthetic history must not evict a real message whose cursor was already consumed.
+        merged = compact_commons_reactions(merged)
+        excess = len(merged) - limit
+        if excess > 0:
+            # Discard reaction extras, then the oldest synthetic rows. Real cursor rows stay put.
+            extras = [i for i, row in enumerate(merged) if commons_reaction_segment(row) is not None]
+            extras.extend(i for i, row in enumerate(merged) if row.get("commons_history"))
+            victims = set(extras[:excess])
+            merged = [row for i, row in enumerate(merged) if i not in victims]
     return merged
 
 
@@ -578,7 +586,8 @@ def chat(server, body):
     """GET {chat, after?, before?, all?, limit?, slim?}: cursor-paginated chat transcript and
     live reply state.
     - `before=<seq>`: fetch up to `limit` records strictly older than `before` (scroll-up history).
-    - `after=<seq>`: fetch records strictly newer than `after` (incremental catch-up).
+    - `after=<seq>`: fetch records strictly newer than `after`. Bounded Commons reads with
+      background included take the first page after the cursor. Other reads keep the tail.
     - `all=1` (or `limit=0`): unbounded read (e.g. full export).
     Returns `has_more` and `oldest_seq` for standard cursor pagination; `complete` is true when
     no older records remain."""
@@ -602,18 +611,22 @@ def chat(server, body):
             limit = None
     else:
         limit = 500
-    with found.chats.together():
-        # Together: a reply is either still being written or in the records, never both or neither.
+    room_of = getattr(found, "_commons_room_of", None)
+    room_page = limit is not None and callable(room_of) and bool(room_of(name))
+    options = dict(after=after, before=before, limit=limit, slim=slim, include_background=include_background)
+    if room_page:
+        # Capture the live reply with the SQLite snapshot, not after a long room scan.
         page = found.chats.read_page(
-            name,
-            after=after,
-            before=before,
-            limit=limit,
-            slim=slim,
-            include_background=include_background,
+            name, **options, commons_timeline=True, capture_live=lambda: _live_copy(found.live.get(name)),
         )
-        live = _live_copy(found.live.get(name))
+        live = page["live"]
+    else:
+        with found.chats.together():
+            page = found.chats.read_page(name, **options)
+            live = _live_copy(found.live.get(name))
     records = page["records"]
+    if room_page:
+        records = compact_commons_reactions(records)
     has_more = bool(page["has_more"])
     oldest_seq = page["oldest_seq"]
     newest_seq = page["newest_seq"]

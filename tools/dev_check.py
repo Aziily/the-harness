@@ -116,6 +116,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_folder_watcher_windows_parity",
     "test_agent_window_spawning",
     "test_commons_room_read_position",
+    "test_commons_reaction_bursts",
     "test_handoff_silent_delivery_receipt",
     "test_context_lightening_experience_and_taskboard",
     "test_feeds_html_cleanup_and_discovery",

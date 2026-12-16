@@ -26,7 +26,7 @@ from harness.sdk import (
     file_lock,
     sha256,
 )
-from harness_agent.places.chats import ATTACHMENT_BYTES, MAINTENANCE, Chats
+from harness_agent.places.chats import ATTACHMENT_BYTES, MAINTENANCE, Chats, compact_commons_reactions
 from harness_agent.memory.state import read, save
 from harness_agent.identity.titles import (
     INLINE_TITLE_PROMPT,
@@ -4599,7 +4599,7 @@ class Session:
                 cue = self._wake_cue(why, stamped_events, extra_context)
                 if self._wake_restart_resume:
                     blocks = [f"[{_format_clock(now_ts)} | wake] {cue}"]
-                    restart_events = _objective_restart_events(stamped_events)
+                    restart_events = _objective_restart_events(compact_commons_reactions(stamped_events))
                     if restart_events:
                         blocks.append(json.dumps(restart_events, ensure_ascii=False))
                     if isinstance(extra_context, dict) and extra_context.get("resume_note"):
@@ -4619,7 +4619,7 @@ class Session:
                     return None if silent_only else result
 
                 visible_events = [
-                    e for e in stamped_events
+                    e for e in compact_commons_reactions(stamped_events)
                     if not (isinstance(e, dict) and e.get("kind") == "turn.settled")
                 ]
                 handoff_events = [
