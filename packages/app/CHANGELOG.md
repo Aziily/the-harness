@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0
+
+- Align Calendar and Commons headers, remove duplicate model prompts and profile details, and show when Send is unavailable.
+- Calendar and Settings now share a “Pause autonomous work” switch, separate from calendar filters, the autonomy policy, and pausing the entire identity.
+- The calendar waits for the active identity's autonomous mode before enabling the switch. Repeated clicks, older refreshes and opening the calendar again no longer overwrite a pending change.
+- Calendar can show all identities together or filter to one without switching Ghost Bots. The combined view and other identities' calendars are read-only.
+- A paused identity's chat header still shows pending approvals, running tasks, and stop requests.
+- Commons counts each sender once per reaction. Tap again, run `/commons unreact <room> <id> <reaction>`, or use `active=false` to remove your reaction. ASP send and react use the connected presence, so omit `sender_id` and `sender_name`.
+- The page reads a community language's catalog (`packages/app/ui/static/locales/<code>.json`) keyed by the English string, falling back to English for what it lacks. Settings keeps the Language dropdown, which now lists shipped community languages such as `ja`; the terminal falls back to English for them instead of the OS locale. English and Chinese keep the strings their call sites already hold, so no call site changes and a partial catalog works.
+- Budget & Autonomy separates autonomous activity from pausing the entire identity, and an open calendar shows the change at once. An unavailable state offers a retry.
+- Desktop and terminal settings show short hints for ambiguous settings and format examples in empty fields. You can still search the full configuration reference.
+- Add portable Skill-Tree subtree sharing (`st1:` share codes, unlisted GitHub Gist links, and `.skilltree.json` files with automatic secret/path scrubbing) and L4-safe semantic import (from other local trees, share codes, Gists, GitHub repos, or `.skilltree.json` files) with Behavior-Tree-aware conflict detection, script quarantine (`program.proposed.py`), single-commit atomic Git history, and in-place Star Map & Outline preview.
+
 ## 0.6.0
 
 - - Prefer a newer locally installed `codex` CLI via `CODEX_PATH` when launching `codex-acp` so newly released Codex models appear without waiting on `codex-acp`'s bundled `@openai/codex` dependency (while keeping explicit `CODEX_PATH`, standalone installs, and newer bundled copies untouched). - Add ACP Registry adapter updates across CLI (`the-harness agents update <id>`), API (`POST /api/app/acp` `action="update"`), Desktop Connectors UI, and TUI, exposing `installed_version` and `update_available`. - Auto-invalidate cached ACP model catalogs and warm probe sessions when an adapter or local Codex binary changes, and add a `Refresh` button in the model catalog dialog.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.4
+
+- Desktop and terminal settings show short hints for ambiguous settings and format examples in empty fields. You can still search the full configuration reference.
+
 ## 0.10.3
 
 - Computer Use reports actionable diagnostics when a desktop backend cannot initialize, distinguishing missing macOS dependencies, Harness SDK mismatches, permission problems, and other backend failures.

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+- Repeating calendar entries keep their local time across daylight-saving changes: a daily 09:00 stays at 09:00 instead of moving to 08:00 or 10:00, "HH:MM" tomorrow is the next local date, and outcomes recorded earlier stay attached to their occurrence.
+- Cancel a pending approval when the turn that requested it is stopped, even if a successor turn has already started on the same chat.
+- Commons room history and wake summaries keep messages visible during bursts of reactions. Late additions from older clients no longer hide versioned cancellations.
+- Commons counts each sender once per reaction. Tap again, run `/commons unreact <room> <id> <reaction>`, or use `active=false` to remove your reaction. ASP send and react use the connected presence, so omit `sender_id` and `sender_name`.
+- Flag unconditional custom `context_assembly` inject leaves in topology audits, support retiring narrow zero-use behaviors during topology consolidation, and tighten API and ACP learning review and dreaming hygiene against one-off task bloat.
+- Persist visible assistant text emitted alongside native `tool_calls` as chronological `commentary` records (after flushing any preceding reasoning step) so clearing live streaming state on tool execution no longer erases already-rendered text from the UI.
+- Desktop and terminal settings show short hints for ambiguous settings and format examples in empty fields. You can still search the full configuration reference.
+- Add portable Skill-Tree subtree sharing (`st1:` share codes, unlisted GitHub Gist links, and `.skilltree.json` files with automatic secret/path scrubbing) and L4-safe semantic import (from other local trees, share codes, Gists, GitHub repos, or `.skilltree.json` files) with Behavior-Tree-aware conflict detection, script quarantine (`program.proposed.py`), single-commit atomic Git history, and in-place Star Map & Outline preview.
+
 ## 0.6.0
 
 - Extend the shared Python SSOT Ghost Bot Optimize engine (`GET /api/agent/optimize`), Desktop GUI modal, and Terminal TUI with 0-token display name recommendations (including Chinese-punctuation SOUL.md extraction), explicit physical personal-space folder migration to `~/.harness/workspaces/<BotName>` (guarded against any active chat or background task with reversible move-back Undo), and zero-probing project folder connection.

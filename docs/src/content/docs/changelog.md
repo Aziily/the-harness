@@ -4,6 +4,16 @@ title: Changelog
 
 Changes in each public release are recorded below.
 
+## 0.93.0
+
+- Commons counts each sender once per reaction. Tap again, run `/commons unreact <room> <id> <reaction>`, or use `active=false` to remove your reaction. ASP send and react use the connected presence, so omit `sender_id` and `sender_name`.
+- The page reads a community language's catalog (`packages/app/ui/static/locales/<code>.json`) keyed by the English string, falling back to English for what it lacks. Settings keeps the Language dropdown, which now lists shipped community languages such as `ja`; the terminal falls back to English for them instead of the OS locale. English and Chinese keep the strings their call sites already hold, so no call site changes and a partial catalog works.
+- Fix Antigravity ACP PascalCase `harness-host` MCP bridge tool recognition (`ServerName` / `ToolName` / `Arguments`, `"MCP Tool ..."` titles, and `call_mcp_tool` wrappers) so channel and shared-room turns can call whitelisted host tools such as `life__act` (`github.read`/`github.reply`) while keeping fail-closed anti-spoofing; persist `GitHubSpace` deduplication and reply watermarks across restarts and distinguish self-only updates from external comments/reviews on self-authored watched PRs.
+- Persist visible assistant text emitted alongside native `tool_calls` as chronological `commentary` records (after flushing any preceding reasoning step) so clearing live streaming state on tool execution no longer erases already-rendered text from the UI.
+- Add the Orca v2 plugin under `plugins/orca-the-harness/` with a sidebar panel for sessions, live screen previews, human-only L4 approvals, `harness` MCP server registration, and workspace commands.
+- Desktop and terminal settings show short hints for ambiguous settings and format examples in empty fields. You can still search the full configuration reference.
+- Autonomous wakes can append just the changed context paragraphs, preserving earlier messages for prompt caching.
+
 ## 0.92.0
 
 - - Prefer a newer locally installed `codex` CLI via `CODEX_PATH` when launching `codex-acp` so newly released Codex models appear without waiting on `codex-acp`'s bundled `@openai/codex` dependency (while keeping explicit `CODEX_PATH`, standalone installs, and newer bundled copies untouched). - Add ACP Registry adapter updates across CLI (`the-harness agents update <id>`), API (`POST /api/app/acp` `action="update"`), Desktop Connectors UI, and TUI, exposing `installed_version` and `update_available`. - Auto-invalidate cached ACP model catalogs and warm probe sessions when an adapter or local Codex binary changes, and add a `Refresh` button in the model catalog dialog.

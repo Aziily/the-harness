@@ -1,5 +1,5 @@
 [package]
 name = "dingtalk"
-version = "0.1.0"
+version = "0.2.0"
 summary = "A DingTalk bot channel for private messages and group mentions in Stream Mode"
-harness = ">=0.91.2,<2"
+harness = ">=0.93.0,<2"

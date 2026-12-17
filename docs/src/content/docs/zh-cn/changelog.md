@@ -4,6 +4,16 @@ title: 变更记录
 
 以下记录各个公开版本的变更。
 
+## 0.93.0
+
+- Commons 对每个发送者的同一条回应只计一次；再次点击、运行 `/commons unreact <room> <id> <reaction>` 或传入 `active=false` 可取消回应。ASP 发送与回应自动使用当前连接身份，不再需要传 `sender_id` 和 `sender_name`。
+- 页面按英文原文读取社区语言字典（`packages/app/ui/static/locales/<code>.json`），缺的词回落到英文。设置里的语言仍是下拉框，新增已随包提供的社区语言（如 `ja`）；终端对这些语言回落英文，不再跟随系统语言。中英文仍用调用处已写好的原文，调用处一行没改，部分翻译的字典也能用。
+- 修复 Antigravity ACP 下 PascalCase 风格 `harness-host` MCP 桥接工具（`ServerName` / `ToolName` / `Arguments`、`"MCP Tool ..."` 标题及 `call_mcp_tool` 包装）的权限识别问题，使渠道与共享房间回合可正常调用 `life__act`（如 `github.read` / `github.reply`）等白名单宿主工具并保持严格防伪造隔离；同时为 `GitHubSpace` 持久化去重与回复水位以消除重启边界重放，并在关注仓库中区分本人 PR 自更新与他人的评论/评审活动。
+- 将原生模型在 `tool_calls` 同轮中输出的可见伴随文字按时间线持久化为 `commentary` 记录（并先落盘前置思考步骤），避免工具执行清空实时流式状态时导致前端已渲染文字消失。
+- 在 `plugins/orca-the-harness/` 下集成 Orca v2 插件，提供会话侧栏面板、实时画面预览、仅限人工点击的 L4 审批队列、`harness` MCP 服务器注册与工作区快捷命令。
+- 桌面端和终端的设置页仅为容易混淆的设置显示简短提示，在空白输入框中提示格式，搜索仍可匹配完整的配置说明。
+- 自主唤醒时可仅追加变化的上下文段落，保留历史消息以便复用提示缓存。
+
 ## 0.92.0
 
 - - 启动 `codex-acp` 时，优先通过 `CODEX_PATH` 使用本机安装的较新 `codex` CLI，新发布的 Codex 模型不必等 `codex-acp` 自带的 `@openai/codex` 依赖更新就能出现（显式设置的 `CODEX_PATH`、独立安装和更新的自带版本不受影响）。 - 命令行（`the-harness agents update <id>`）、API（`POST /api/app/acp`，`action="update"`）、桌面端连接器页面和终端都可以更新 ACP Registry 适配器，并提供 `installed_version` 和 `update_available`。 - 适配器或本机 Codex 程序变化时，缓存的 ACP 模型目录和预热的探测会话自动失效；模型目录对话框新增“刷新”按钮。

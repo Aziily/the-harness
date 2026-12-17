@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3
+
+- Desktop and terminal settings show short hints for ambiguous settings and format examples in empty fields. You can still search the full configuration reference.
+
 ## 0.4.2
 
 - The workspace git snapshot now keeps the full path of a changed file whose name contains a space, instead of showing only the part after the last space.

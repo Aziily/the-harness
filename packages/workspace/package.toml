@@ -1,8 +1,8 @@
 [package]
 name = "workspace"
-version = "0.4.2"
+version = "0.4.3"
 summary = "Operate project files and processes in a bound working directory"
-harness = ">=0.90.0,<2"
+harness = ">=0.93.0,<2"
 
 [provides]
 host = "harness_workspace.host"
