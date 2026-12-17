@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-11T19:27:48Z",
+ "updated": "2026-12-17T07:46:05Z",
  "packages": {
   "acp": {
    "summary": "The Harness as an Agent Client Protocol agent for editors such as Zed",
@@ -818,9 +818,94 @@
      "yanked": false,
      "readme": "computer/0.10.2/README.md",
      "changelog": "computer/0.10.2/CHANGELOG.md"
+    },
+    "0.10.4": {
+     "file": "computer/0.10.4/computer-0.10.4.tar.gz",
+     "sha256": "be036730e7027b958755d3a4d902f14f1e48017e8c44a451fa64e8f082d40199",
+     "size": 206582,
+     "harness": ">=0.93.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "kinds": [
+       "desktop"
+      ],
+      "embodiments": [
+       "computer",
+       "ubuntu"
+      ],
+      "skills": [
+       "desktop",
+       "physical",
+       "screens",
+       "windowtools"
+      ],
+      "benches": [
+       "computer"
+      ],
+      "spaces": [
+       "computer"
+      ],
+      "prompts": [
+       "computer",
+       "desktop"
+      ],
+      "experiments": [
+       "computer"
+      ],
+      "settings": [
+       "computer",
+       "physical",
+       "privacy"
+      ],
+      "host": [
+       "harness_computer.host"
+      ],
+      "workspaces": [
+       "apps",
+       "browser",
+       "desktop",
+       "display"
+      ]
+     },
+     "published": "2026-12-17T07:45:44Z",
+     "yanked": false,
+     "readme": "computer/0.10.4/README.md",
+     "changelog": "computer/0.10.4/CHANGELOG.md"
     }
    },
-   "latest": "0.10.2"
+   "latest": "0.10.4"
+  },
+  "dingtalk": {
+   "summary": "A DingTalk bot channel for private messages and group mentions in Stream Mode",
+   "versions": {
+    "0.2.0": {
+     "file": "dingtalk/0.2.0/dingtalk-0.2.0.tar.gz",
+     "sha256": "4b6b18c798ea1bf4e6193c60ca3cdf65c2f8530c966330163fa353d8ad0693c3",
+     "size": 11041,
+     "harness": ">=0.93.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "spaces": [
+       "dingtalk"
+      ]
+     },
+     "published": "2026-12-17T07:45:45Z",
+     "yanked": false,
+     "readme": "dingtalk/0.2.0/README.md",
+     "changelog": "dingtalk/0.2.0/CHANGELOG.md"
+    }
+   },
+   "latest": "0.2.0"
   },
   "discord": {
    "summary": "A Discord Bot channel with Gateway WebSocket events, owner binding, pairing and guild channel/thread policies",
@@ -865,6 +950,33 @@
      "yanked": false,
      "readme": "discord/0.2.0/README.md",
      "changelog": "discord/0.2.0/CHANGELOG.md"
+    }
+   },
+   "latest": "0.2.0"
+  },
+  "email": {
+   "summary": "An email space for IMAP notifications, mailbox actions, drafts and explicit SMTP sends",
+   "versions": {
+    "0.2.0": {
+     "file": "email/0.2.0/email-0.2.0.tar.gz",
+     "sha256": "0fe48221a14b81ea3502a30c2771d344a8ed04e9bc8c6871082891c89b147e73",
+     "size": 14320,
+     "harness": ">=0.92.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "spaces": [
+       "email"
+      ]
+     },
+     "published": "2026-12-17T07:45:47Z",
+     "yanked": false,
+     "readme": "email/0.2.0/README.md",
+     "changelog": "email/0.2.0/CHANGELOG.md"
     }
    },
    "latest": "0.2.0"
@@ -1199,9 +1311,37 @@
      "yanked": false,
      "readme": "external-agents/0.5.2/README.md",
      "changelog": "external-agents/0.5.2/CHANGELOG.md"
+    },
+    "0.6.1": {
+     "file": "external-agents/0.6.1/external-agents-0.6.1.tar.gz",
+     "sha256": "dc4c1995acbc5a2c7e94b3d1dc8fc8709424d990994d25633410ecfdada200c2",
+     "size": 125502,
+     "harness": ">=0.93.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "commands": [
+       "agents"
+      ],
+      "agents": [
+       "claude-code",
+       "codex"
+      ],
+      "host": [
+       "harness_external_agents.host"
+      ]
+     },
+     "published": "2026-12-17T07:45:48Z",
+     "yanked": false,
+     "readme": "external-agents/0.6.1/README.md",
+     "changelog": "external-agents/0.6.1/CHANGELOG.md"
     }
    },
-   "latest": "0.5.2"
+   "latest": "0.6.1"
   },
   "feishu": {
    "summary": "A Feishu / Lark bot channel with WebSocket events, owner binding, pairing and group policies",
@@ -1246,9 +1386,30 @@
      "yanked": false,
      "readme": "feishu/0.2.0/README.md",
      "changelog": "feishu/0.2.0/CHANGELOG.md"
+    },
+    "0.2.1": {
+     "file": "feishu/0.2.1/feishu-0.2.1.tar.gz",
+     "sha256": "d24abfad7ac065008bcd06da760fc604883badadab101d8f77ab9088dc8b0003",
+     "size": 26286,
+     "harness": ">=0.93.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "spaces": [
+       "feishu"
+      ]
+     },
+     "published": "2026-12-17T07:45:56Z",
+     "yanked": false,
+     "readme": "feishu/0.2.1/README.md",
+     "changelog": "feishu/0.2.1/CHANGELOG.md"
     }
    },
-   "latest": "0.2.0"
+   "latest": "0.2.1"
   },
   "github": {
    "summary": "GitHub notifications as a space: review requests, mentions and CI as events, read and answered through the gh command line",
@@ -1294,9 +1455,30 @@
      "yanked": false,
      "readme": "github/0.3.0/README.md",
      "changelog": "github/0.3.0/CHANGELOG.md"
+    },
+    "0.5.0": {
+     "file": "github/0.5.0/github-0.5.0.tar.gz",
+     "sha256": "9ad40ebb4831c55d253e59ac6d2730e691d1e2dbdb312b329ee9aa36839f1edc",
+     "size": 33883,
+     "harness": ">=0.93.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "spaces": [
+       "github"
+      ]
+     },
+     "published": "2026-12-17T07:46:01Z",
+     "yanked": false,
+     "readme": "github/0.5.0/README.md",
+     "changelog": "github/0.5.0/CHANGELOG.md"
     }
    },
-   "latest": "0.3.0"
+   "latest": "0.5.0"
   },
   "local-models": {
    "summary": "Models on your own GPUs: where services run (deploys), their weights and servers, Qwen3-VL",
@@ -1453,6 +1635,33 @@
     }
    },
    "latest": "0.3.10"
+  },
+  "matrix": {
+   "summary": "A Matrix channel for explicitly allowed, unencrypted rooms",
+   "versions": {
+    "0.2.0": {
+     "file": "matrix/0.2.0/matrix-0.2.0.tar.gz",
+     "sha256": "7ca3e4306fd58a2cbd6d5b2b99f8fd7b7d5201512cea570eaf54d434027a8fc1",
+     "size": 8023,
+     "harness": ">=0.92.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "spaces": [
+       "matrix"
+      ]
+     },
+     "published": "2026-12-17T07:46:03Z",
+     "yanked": false,
+     "readme": "matrix/0.2.0/README.md",
+     "changelog": "matrix/0.2.0/CHANGELOG.md"
+    }
+   },
+   "latest": "0.2.0"
   },
   "mcp-example": {
    "summary": "An example MCP server: unit conversion",
@@ -1712,6 +1921,33 @@
     }
    },
    "latest": "0.2.1"
+  },
+  "slack": {
+   "summary": "Slack DMs, mentions and thread replies over Socket Mode in selected conversations",
+   "versions": {
+    "0.2.0": {
+     "file": "slack/0.2.0/slack-0.2.0.tar.gz",
+     "sha256": "903744353a78d57d50a14edba29e41704829265fa5bc263f77575cfb60ab190e",
+     "size": 12782,
+     "harness": ">=0.92.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "spaces": [
+       "slack"
+      ]
+     },
+     "published": "2026-12-17T07:46:04Z",
+     "yanked": false,
+     "readme": "slack/0.2.0/README.md",
+     "changelog": "slack/0.2.0/CHANGELOG.md"
+    }
+   },
+   "latest": "0.2.0"
   },
   "telegram": {
    "summary": "A Telegram Bot channel with HTTPS long-polling, owner binding, pairing and group policies",
@@ -2066,9 +2302,54 @@
      "yanked": false,
      "readme": "workspace/0.4.2/README.md",
      "changelog": "workspace/0.4.2/CHANGELOG.md"
+    },
+    "0.4.3": {
+     "file": "workspace/0.4.3/workspace-0.4.3.tar.gz",
+     "sha256": "72899b58aeab9789728f831f058a039a016181a93430b1cb7746e38eccb9533f",
+     "size": 27793,
+     "harness": ">=0.93.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {
+      "kinds": [
+       "workspace"
+      ],
+      "embodiments": [
+       "workspace"
+      ],
+      "skills": [
+       "workspace"
+      ],
+      "benches": [
+       "workspace"
+      ],
+      "spaces": [
+       "workspace"
+      ],
+      "prompts": [
+       "workspace"
+      ],
+      "settings": [
+       "workspace"
+      ],
+      "host": [
+       "harness_workspace.host"
+      ],
+      "workspaces": [
+       "project"
+      ]
+     },
+     "published": "2026-12-17T07:46:05Z",
+     "yanked": false,
+     "readme": "workspace/0.4.3/README.md",
+     "changelog": "workspace/0.4.3/CHANGELOG.md"
     }
    },
-   "latest": "0.4.2"
+   "latest": "0.4.3"
   }
  },
  "core": {
