@@ -85,6 +85,7 @@ CORE_TESTS: tuple[str, ...] = (
     "test_ui_plugin_hooks",
     "test_error_traceback_and_none_content",
     "test_avatar_package",
+    "test_maintainer_digest",
 )
 
 AGENT_CONTRACT_TESTS: tuple[str, ...] = (
@@ -221,6 +222,7 @@ WINDOWS_CORE_TESTS: tuple[str, ...] = (
     "test_antigravity_acp_host_bridge",
     "test_avatar_package",
     "test_space_processtree_lifecycle",
+    "test_maintainer_digest",
 )
 
 AGENT_PYTHONPATH_PARTS: tuple[str, ...] = (
