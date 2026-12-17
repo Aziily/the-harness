@@ -1967,11 +1967,17 @@ export function artifactCard(r, awaiting) {
 
 export function previewCard(r) {
     const url = String(r.url || '').trim()
-    const title = String(r.title || url).trim()
-    return `<div class="pe card artifact" data-preview-url="${esc(url)}">`
-        + `<div class="ah"><b>${icon('browser', 14)}<span>${esc(title)}</span></b><span class="code">${esc(url)}</span></div>`
+    const path = String(r.path || '').trim()
+    const root = String(r.root || '').trim()
+    const title = String(r.title || path || url).trim()
+    const subtitle = path || url
+    const pathAttrs = path
+        ? ` data-preview-path="${esc(path)}"${root ? ` data-preview-root="${esc(root)}"` : ''} data-preview-title="${esc(title)}"`
+        : ''
+    return `<div class="pe card artifact" data-preview-url="${esc(url)}"${path ? ` data-preview-path="${esc(path)}"` : ''}${root ? ` data-preview-root="${esc(root)}"` : ''}>`
+        + `<div class="ah"><b>${icon('browser', 14)}<span>${esc(title)}</span></b><span class="code">${esc(subtitle)}</span></div>`
         + `<div class="na">`
-        + `<button type="button" data-act="open-preview" data-arg="${esc(url)}">${icon('browser', 13)}${tt('打开预览', 'Open preview')}</button>`
+        + `<button type="button" data-act="open-preview" data-arg="${esc(url)}"${pathAttrs}>${icon('browser', 13)}${tt('打开预览', 'Open preview')}</button>`
         + `</div></div>`
 }
 

@@ -3106,8 +3106,130 @@ class _LifeChatsMixin:
         return {"ok": True, "name": safe, "title": title, "mime": mime, "display": display,
                 "rev": rev, "path": str(target), "size": size}
 
+    def _resolve_preview_space_path(
+        self,
+        chat: str,
+        raw_path: str,
+        *,
+        effect: str,
+        require_dir: bool = False,
+    ) -> tuple[Path, Path, str]:
+        """Resolve a local file or directory path for `open_preview` strictly inside an
+        authorized Space for `chat` (enforcing `SpaceTable + safety.evaluate_policy` and
+        rejecting symlinks and traversal)."""
+        import os
+
+        raw = str(raw_path or "").strip()
+        if not raw or "\x00" in raw:
+            raise ValueError("open_preview requires a valid local path")
+
+        row = self._chat_place_row(chat)
+        bound_dir = Path(row["folder"]) if (row and row.get("folder")) else None
+        try:
+            ws_dir = self.identity.workspace_dir(create=False)
+        except (OSError, ValueError):
+            ws_dir = None
+        artifacts_dir = self.chats.folder(chat) / "artifacts"
+
+        norm = raw.replace("\\", "/")
+        candidate = Path(raw).expanduser()
+        is_explicit_ws = False
+        is_explicit_art = False
+        if not candidate.is_absolute():
+            rel_norm = norm.lstrip("/")
+            if rel_norm.startswith("./"):
+                rel_norm = rel_norm[2:]
+            if rel_norm == "workspace" or rel_norm.startswith("workspace/"):
+                if ws_dir is None:
+                    raise ValueError("open_preview: personal workspace is not available")
+                sub = rel_norm[len("workspace/"):] if rel_norm.startswith("workspace/") else "."
+                candidate = ws_dir / (sub or ".")
+                is_explicit_ws = True
+            elif rel_norm == "artifacts" or rel_norm.startswith("artifacts/"):
+                sub = rel_norm[len("artifacts/"):] if rel_norm.startswith("artifacts/") else "."
+                candidate = artifacts_dir / (sub or ".")
+                is_explicit_art = True
+            else:
+                anchor = bound_dir or ws_dir
+                if anchor is None:
+                    raise ValueError("open_preview: relative path requires a bound folder or workspace")
+                candidate = anchor / (rel_norm or ".")
+
+        base_dir = bound_dir or ws_dir
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"open_preview: path not found: {raw}") from exc
+
+        if require_dir and not resolved.is_dir():
+            raise ValueError(f"open_preview: path is not a directory: {raw}")
+        if not require_dir and not (resolved.is_file() or resolved.is_dir()):
+            raise ValueError(f"open_preview: path must be a regular file or directory: {raw}")
+
+        # Determine owning authorized root and verify L4 Space policy.
+        art_resolved = artifacts_dir.resolve()
+        ws_resolved = ws_dir.resolve() if ws_dir is not None else None
+        in_artifacts = (resolved == art_resolved or art_resolved in resolved.parents)
+        if in_artifacts and effect == "read":
+            auth_root = art_resolved
+            canon_prefix = "artifacts"
+        else:
+            table = self._space_table(chat, row=row)
+            space = table.resolve_path(resolved, base_dir=base_dir)
+            if space.kind == "unconnected" or not space.root:
+                raise ValueError("open_preview: path is outside authorized spaces for this chat")
+            verdict, why = self._check_space(chat, space, "open_preview", effect=effect, obj=str(resolved))
+            if verdict != "allow":
+                raise ValueError(f"open_preview: {effect} blocked by safety policy ({why or verdict})")
+            auth_root = Path(space.root).resolve()
+            if ws_resolved is not None and auth_root == ws_resolved:
+                canon_prefix = "workspace"
+            else:
+                canon_prefix = ""
+
+        # Reject any symlink component between auth_root and the unresolved candidate path.
+        rel_unres: Path | None = None
+        for anchor in (auth_root, ws_dir, bound_dir, artifacts_dir):
+            if anchor is None:
+                continue
+            try:
+                if anchor.resolve() == auth_root:
+                    rel_unres = candidate.relative_to(anchor)
+                    break
+            except (OSError, ValueError):
+                continue
+        if rel_unres is None:
+            try:
+                rel_unres = Path(os.path.relpath(str(candidate), str(auth_root)))
+            except ValueError as exc:
+                raise ValueError("open_preview: path escapes authorized space") from exc
+        if any(part == ".." for part in rel_unres.parts):
+            raise ValueError("open_preview: path cannot traverse outside authorized space")
+        cur = auth_root
+        for part in rel_unres.parts:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError("open_preview: symlinks are not allowed")
+        if cur.resolve() != resolved:
+            raise ValueError("open_preview: symlinks are not allowed")
+
+        rel_posix = resolved.relative_to(auth_root).as_posix()
+        if canon_prefix:
+            canon = f"{canon_prefix}/{rel_posix}" if rel_posix != "." else canon_prefix
+        elif is_explicit_art:
+            canon = f"artifacts/{rel_posix}" if rel_posix != "." else "artifacts"
+        elif is_explicit_ws:
+            canon = f"workspace/{rel_posix}" if rel_posix != "." else "workspace"
+        else:
+            canon = rel_posix
+        return auth_root, resolved, canon
+
     def open_preview(self, chat, request) -> dict:
-        """Open an http(s) URL (such as a local dev server or web page) in this chat's in-app browser preview."""
+        """Open a live URL, host-served static workspace/project directory, or host-managed
+        local preview service in this chat's side-panel browser preview; or list/stop/logs
+        host-managed previews."""
         from urllib.parse import urlsplit
 
         denied = self._deny_if_worker(chat, "open_preview") or self._deny_if_maintenance(chat, "open_preview")
@@ -3116,7 +3238,134 @@ class _LifeChatsMixin:
         if self.levels.get(chat) == "other" or self._is_shared_chat(chat):
             return {"error": "open_preview is only available in private owner-scoped chats"}
 
-        raw_url = str((request or {}).get("url") or "").strip()
+        req = dict(request) if isinstance(request, dict) else {}
+        op = str(req.get("op") or "open").strip().lower()
+
+        if op in ("list", "stop", "logs"):
+            if self.preview_handler is None:
+                return {"error": "host-managed previews are not available in this runtime"}
+            if op == "list":
+                return self.preview_handler(op="list", identity=self.identity.id, chat=chat)
+            pid = str(req.get("id") or "").strip()
+            if not pid:
+                raise ValueError(f"open_preview(op={op!r}) requires 'id'")
+            if op == "stop":
+                return self.preview_handler(op="stop", identity=self.identity.id, chat=chat, preview_id=pid)
+            lines = int(req.get("lines") or 80)
+            return self.preview_handler(op="logs", identity=self.identity.id, chat=chat, preview_id=pid, lines=lines)
+
+        if op != "open":
+            raise ValueError(f"unknown open_preview op {op!r}; expected open, list, stop, or logs")
+
+        raw_url = str(req.get("url") or "").strip()
+        raw_path = str(req.get("path") or "").strip()
+        command = req.get("command")
+        has_command = bool(command) if isinstance(command, (list, tuple)) else bool(str(command or "").strip())
+        title = str(req.get("title") or "").strip()[:120]
+        new_tab = bool(req.get("new_tab"))
+
+        specified = sum(1 for flag in (bool(raw_url), bool(raw_path), has_command) if flag)
+        if specified > 1:
+            raise ValueError("open_preview accepts only one of 'url', 'path', or 'command'")
+
+        # 1. Host-direct static directory/file preview (survives session idle restarts; no 512KB limit).
+        if raw_path:
+            if self.preview_handler is None:
+                return {"error": "host static preview is not available in this runtime"}
+            auth_root, target_path, canon_rel = self._resolve_preview_space_path(chat, raw_path, effect="read")
+            mount_root = None
+            canon_root = ""
+            raw_root = str(req.get("root") or "").strip()
+            if raw_root:
+                r_auth, mount_root, canon_root = self._resolve_preview_space_path(chat, raw_root, effect="read", require_dir=True)
+                if r_auth != auth_root:
+                    raise ValueError("open_preview: 'root' and 'path' must belong to the same authorized space")
+            res = self.preview_handler(
+                op="mount",
+                identity=self.identity.id,
+                chat=chat,
+                authorized_root=auth_root,
+                target_path=target_path,
+                mount_root=mount_root,
+                source_path=canon_rel,
+                title=title,
+            )
+            if not res.get("ok"):
+                return res
+            prev = res["preview"]
+            record_extra = {"root": canon_root} if canon_root else {}
+            self.chats.record(
+                chat,
+                "preview",
+                url=prev["url"],
+                title=prev["title"],
+                new_tab=new_tab,
+                preview_kind="static",
+                preview_id=prev["id"],
+                path=canon_rel,
+                **record_extra,
+            )
+            return {
+                "ok": True,
+                "url": prev["url"],
+                "title": prev["title"],
+                "new_tab": new_tab,
+                "preview_kind": "static",
+                "id": prev["id"],
+                "path": canon_rel,
+                **record_extra,
+            }
+
+        # 2. Host-managed live preview service (bound to Ghost Bot host lifecycle, not transient turns).
+        if has_command:
+            if self.preview_handler is None:
+                return {"error": "host-managed preview services are not available in this runtime"}
+            chat_mode = self._chat_mode(chat)
+            if chat_mode in ("plan", "ask"):
+                raise ValueError(f"open_preview: starting a preview service is blocked in {chat_mode} mode")
+            raw_cwd = str(req.get("cwd") or ".").strip() or "."
+            auth_root, cwd_dir, _ = self._resolve_preview_space_path(chat, raw_cwd, effect="change", require_dir=True)
+            port_raw = req.get("port")
+            port_val = int(port_raw) if port_raw not in (None, "") else None
+            timeout_raw = req.get("ready_timeout")
+            timeout_val = float(timeout_raw) if timeout_raw not in (None, "") else 15.0
+            res = self.preview_handler(
+                op="start",
+                identity=self.identity.id,
+                chat=chat,
+                authorized_root=auth_root,
+                cwd=cwd_dir,
+                command=command,
+                name=str(req.get("name") or "").strip(),
+                port=port_val,
+                url_path=str(req.get("url_path") or "/").strip() or "/",
+                title=title,
+                ready_timeout=timeout_val,
+            )
+            if not res.get("ok"):
+                return res
+            prev = res["preview"]
+            self.chats.record(
+                chat,
+                "preview",
+                url=prev["url"],
+                title=prev["title"],
+                new_tab=new_tab,
+                preview_kind="service",
+                preview_id=prev["id"],
+            )
+            return {
+                "ok": True,
+                "url": prev["url"],
+                "title": prev["title"],
+                "new_tab": new_tab,
+                "preview_kind": "service",
+                "id": prev["id"],
+                "port": prev["port"],
+                "pid": prev["pid"],
+            }
+
+        # 3. Direct http(s) URL preview (original behavior).
         try:
             target = urlsplit(raw_url) if 0 < len(raw_url) <= 8192 else None
             valid = (
@@ -3131,12 +3380,10 @@ class _LifeChatsMixin:
             valid = False
         if not valid:
             raise ValueError("open_preview requires a valid http(s) URL (at most 8192 characters, no credentials)")
-        title = str((request or {}).get("title") or "").strip()[:120]
         if not title:
             host = target.hostname or ""
             port = f":{target.port}" if target.port else ""
             title = f"{host}{port}" or raw_url[:80]
-        new_tab = bool((request or {}).get("new_tab"))
         self.chats.record(chat, "preview", url=raw_url, title=title, new_tab=new_tab)
         return {"ok": True, "url": raw_url, "title": title, "new_tab": new_tab}
 

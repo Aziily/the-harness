@@ -543,6 +543,13 @@ def overview(server, body):
     else:
         prs, prs_pending = _cached_prs(folder, is_git=git["is_git"]), False
 
+    try:
+        from . import preview as _preview
+
+        preview_services = _preview.manager_for(server).list_previews(identity=identity_id)["services"]
+    except Exception:
+        preview_services = []
+
     branch = (meta.get("copy") or {}).get("branch") or git["branch"]
     return {
         "identity": identity_id,
@@ -561,6 +568,7 @@ def overview(server, body):
         },
         "tools": tools,
         "background_tasks": _collect_background_tasks(server, life, chat_id),
+        "previews": preview_services,
         "goals": _collect_goals(life, chat_id, artifacts_dir),
         "artifacts": artifacts_list,
         "pull_requests": prs,

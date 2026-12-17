@@ -270,7 +270,8 @@ class Life(
     def __init__(self, identity: Identity, *, connection=None, model=None, model_config=None, tasks=None,
                  runner_factory=None, clock=time.time, is_run_alive=None, orient_on_start=False,
                  model_ready=None, model_entry_ready=None,
-                 commons_space: CommonsSpace | None = None, feed_fetcher=None, app_update_handler=None):
+                 commons_space: CommonsSpace | None = None, feed_fetcher=None, app_update_handler=None,
+                 preview_handler=None):
         self.identity = identity
         self.connection = connection          # the host (harness.sdk.Host)
         self.is_run_alive = is_run_alive      # (run_id) -> bool: whether the host currently runs it
@@ -291,6 +292,7 @@ class Life(
         self.tasks_factory = tasks            # retained optional parameter (unused in single-brain mode)
         self.runner_factory = runner_factory  # (chat, row, meta, authority, mode) -> runner_factory for Session
         self.app_update_handler = app_update_handler  # optional L4-guarded desktop updater bridge
+        self.preview_handler = preview_handler  # optional host-owned persistent preview bridge
         self.clock = clock
         self.orient_on_start = bool(orient_on_start)
         self.chats = Chats(identity)
@@ -5630,6 +5632,14 @@ class Service:
                 return {"error": "desktop app package is not installed in this host"}
             return agent_update(self.server, op=op, identity=identity, chat=chat, reason=reason)
 
+        def preview_handler(*, op: str = "list", identity: str | None = None,
+                            chat: str | None = None, **kwargs) -> dict:
+            try:
+                from harness_app.preview import agent_preview
+            except ImportError:
+                return {"error": "desktop app package is not installed in this host"}
+            return agent_preview(self.server, op=op, identity=identity, chat=chat, **kwargs)
+
         return Life(identity, connection=connection, model=chat_model,
                     model_config=lambda name=None: model_config(name or identity.model_entry()),
                     runner_factory=runner_factory,
@@ -5638,7 +5648,8 @@ class Service:
                     model_ready=chat_model_ready,
                     model_entry_ready=lambda name=None: model_ready(name or identity.model_entry()),
                     commons_space=self.get_commons(),
-                    app_update_handler=app_update_handler)
+                    app_update_handler=app_update_handler,
+                    preview_handler=preview_handler)
 
     def start(self) -> None:
         from harness_agent.runtime.recover import heal_identity

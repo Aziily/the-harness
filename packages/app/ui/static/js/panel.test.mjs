@@ -993,3 +993,72 @@ test('switching identities on main isolates open artifact tabs, files/changes ca
     assert.notEqual(termBStreams[0].url, termAUrl, 'Bot B main must open its own terminal session')
     panel.closeTerminal(app)
 })
+
+test('overview renders active host-managed preview services and supports open and stop actions', async () => {
+    const posted = []
+    let services = [
+        { id: 'prev-svc-abc', title: 'Handbook Dev', url: 'http://127.0.0.1:5188/', port: 5188, alive: true },
+    ]
+    fetchHandler = async (url, init) => {
+        if (url.startsWith('/api/app/overview')) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    identity: 'default',
+                    chat: 'chat-previews',
+                    workspace: { project: 'demo', is_git: false, dirty_count: 0 },
+                    tools: [],
+                    previews: services,
+                    artifacts: [],
+                    pull_requests: [],
+                    background_tasks: [],
+                    goals: [],
+                }),
+            }
+        }
+        if (url === '/api/app/previews' && init && init.method === 'POST') {
+            const body = JSON.parse(init.body || '{}')
+            posted.push(body)
+            if (body.action === 'stop') {
+                services = services.filter((s) => s.id !== body.id)
+            }
+            return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, stopped: true, id: body.id }) }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+    }
+
+    const app = makeApp('chat-previews')
+    panel.backToOverview(app)
+    await panel.render(app, { force: true })
+    await new Promise((r) => setTimeout(r, 15))
+
+    assert.match(paneEl.innerHTML, /Handbook Dev/)
+    assert.match(paneEl.innerHTML, /:5188/)
+    assert.match(paneEl.innerHTML, /data-prev-open="http:\/\/127\.0\.0\.1:5188\/"/)
+    assert.match(paneEl.innerHTML, /data-prev-stop="prev-svc-abc"/)
+
+    // Clicking the preview row opens it in the Browser tab
+    paneEl.onclick({
+        target: {
+            closest: (sel) => (sel === '[data-prev-open]' ? { dataset: { prevOpen: 'http://127.0.0.1:5188/' } } : null),
+        },
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.match(paneEl.innerHTML, /class="br-frame" src="http:\/\/127\.0\.0\.1:5188\/"/)
+
+    // Returning to Overview and clicking stop calls POST /api/app/previews {action: 'stop'} and hides empty section
+    panel.backToOverview(app)
+    await panel.render(app, { force: true })
+    await new Promise((r) => setTimeout(r, 15))
+    await paneEl.onclick({
+        target: {
+            closest: (sel) => (sel === '[data-prev-stop]' ? { dataset: { prevStop: 'prev-svc-abc' } } : null),
+        },
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].action, 'stop')
+    assert.equal(posted[0].id, 'prev-svc-abc')
+    assert.doesNotMatch(paneEl.innerHTML, /Handbook Dev/)
+})

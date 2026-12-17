@@ -720,8 +720,10 @@ class _LifeContextMixin:
                     )
                 if "open_preview" in reg_tools:
                     tool_hints.append(
-                        f'To open a live web page or local dev server URL in the app\'s side-panel browser preview, '
-                        f'call {prefix}open_preview(url="http://...", title="...").'
+                        f'To open a web page, persistent host-served static directory/file, or host-managed local dev server in the side-panel preview, '
+                        f'call {prefix}open_preview(path="workspace/site/index.html", title="..."), '
+                        f'{prefix}open_preview(command=["python", "-m", "http.server", "{{port}}"], cwd=".", title="..."), '
+                        f'or {prefix}open_preview(url="http://...", title="...").'
                     )
                 if tool_hints:
                     parts.append(" ".join(tool_hints))

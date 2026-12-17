@@ -1566,6 +1566,24 @@ function buildOverviewSections(app, snap, { mode = 'card' } = {}) {
             + `</div></details>`
         : ''
 
+    // Host-managed Preview Services (visible only when 1+ managed preview services exist; click opens, × stops)
+    const previews = Array.isArray(snap.previews) ? snap.previews : []
+    const previewsHtml = previews.length
+        ? `<details class="${secCls}" open><summary class="ov-sec-h"><span>${tt('预览服务', 'Previews')}</span><span class="ov-cnt">${previews.length}</span></summary><div class="ov-list">`
+            + previews.map((p) => {
+                const alive = p.alive !== false
+                const portTag = p.port ? `<span class="ov-prev-port">:${esc(String(p.port))}</span>` : ''
+                const stopTip = alive ? tt('停止服务', 'Stop service') : tt('移除', 'Dismiss')
+                return `<div class="ov-row ov-prev">`
+                    + `<button type="button" class="ov-prev-main" data-prev-open="${esc(p.url || '')}" title="${esc(p.url || '')}">`
+                    + `<span class="ov-dot ${alive ? 'done' : 'cancelled'}"></span>`
+                    + `<span class="ov-txt">${esc(p.title || p.url || p.id)}</span>${portTag}</button>`
+                    + `<button type="button" class="ov-prev-stop" data-prev-stop="${esc(p.id)}" aria-label="${esc(stopTip)}" title="${esc(stopTip)}">${icon('close', 12)}</button>`
+                    + `</div>`
+            }).join('')
+            + `</div></details>`
+        : ''
+
     // Goals (collapsed by default in floating card; expanded in full Side Panel!)
     const goals = Array.isArray(snap.goals) ? snap.goals : []
     const goalsHtml = goals.length
@@ -1587,7 +1605,7 @@ function buildOverviewSections(app, snap, { mode = 'card' } = {}) {
             + `</div></details>`
         : ''
 
-    return { toolsHtml, prHtml, tasksHtml, goalsHtml, artHtml }
+    return { toolsHtml, prHtml, tasksHtml, previewsHtml, goalsHtml, artHtml }
 }
 
 function buildOverviewCardHead() {
@@ -1599,8 +1617,8 @@ function buildOverviewCardHead() {
 }
 
 function buildOverviewCardHtml(app, snap) {
-    const { toolsHtml, prHtml, tasksHtml, goalsHtml, artHtml } = buildOverviewSections(app, snap, { mode: 'card' })
-    return `<div class="ov-card">${buildOverviewCardHead()}<div class="ov-body">${toolsHtml}${prHtml}${tasksHtml}${goalsHtml}${artHtml}</div></div>`
+    const { toolsHtml, prHtml, tasksHtml, previewsHtml, goalsHtml, artHtml } = buildOverviewSections(app, snap, { mode: 'card' })
+    return `<div class="ov-card">${buildOverviewCardHead()}<div class="ov-body">${toolsHtml}${previewsHtml}${prHtml}${tasksHtml}${goalsHtml}${artHtml}</div></div>`
 }
 
 function buildOverviewSkeletonHtml() {
@@ -1613,7 +1631,28 @@ async function renderOverviewCard(app, { force = false } = {}) {
 }
 
 function wireOverviewHost(app, host) {
-    host.onclick = (e) => {
+    host.onclick = async (e) => {
+        const prevStop = e.target.closest('[data-prev-stop]')
+        if (prevStop) {
+            const id = prevStop.dataset.prevStop
+            if (!id) return
+            const r = await post('/api/app/previews', {
+                action: 'stop',
+                identity: app.identity && app.identity.id,
+                chat: app.chat,
+                id,
+            })
+            if (!r.ok) { said(r); return }
+            overviewSnapCache.delete(panelKey(app))
+            render(app, { force: true })
+            return
+        }
+        const prevOpen = e.target.closest('[data-prev-open]')
+        if (prevOpen) {
+            const url = prevOpen.dataset.prevOpen
+            if (url) openUrl(app, url)
+            return
+        }
         const artOpen = e.target.closest('[data-art-open]')
         if (artOpen) { openArtifact(app, artOpen.dataset.artOpen); return }
         const more = e.target.closest('[data-ov-more]')
@@ -1637,8 +1676,8 @@ function buildSideHomeShellHtml(bodyHtml) {
 }
 
 function buildSideHomeBodyHtml(app, snap) {
-    const { toolsHtml, prHtml, tasksHtml, goalsHtml, artHtml } = buildOverviewSections(app, snap || {}, { mode: 'full' })
-    return `${toolsHtml}${artHtml}${prHtml}${tasksHtml}${goalsHtml}`
+    const { toolsHtml, prHtml, tasksHtml, previewsHtml, goalsHtml, artHtml } = buildOverviewSections(app, snap || {}, { mode: 'full' })
+    return `${toolsHtml}${previewsHtml}${artHtml}${prHtml}${tasksHtml}${goalsHtml}`
 }
 
 function buildSideHomeHtml(app, snap) {

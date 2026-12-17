@@ -828,7 +828,12 @@ button.sb:hover, button.sb[aria-expanded="true"] { color: var(--ar-fg); backgrou
 .ov-pr-num { color: var(--ar-muted); margin-right: 4px; font-weight: 400; }
 .ov-pr-ext { flex: none; opacity: 0; color: var(--ar-muted); display: inline-flex; transition: opacity .12s; }
 .ov-pr:hover .ov-pr-ext { opacity: 1; }
-.ov-pr:hover, .ov-art:hover { background: var(--ar-raise); color: var(--ar-fg); }
+.ov-pr:hover, .ov-art:hover, .ov-prev:hover { background: var(--ar-raise); color: var(--ar-fg); }
+.ov-prev { padding: 2px 4px 2px 8px; gap: 4px; }
+.ov-prev-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; padding: 3px 0; text-align: left; color: inherit; background: transparent; }
+.ov-prev-port { flex: none; font: 400 11.5px var(--ar-mono, monospace); color: var(--ar-muted); }
+.ov-prev-stop { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: var(--r-sm, 6px); color: var(--ar-muted); opacity: .7; }
+.ov-prev-stop:hover { opacity: 1; color: var(--ar-fg); background: color-mix(in srgb, var(--ar-fg) 8%, transparent); }
 .ov-txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-goal.done .ov-txt { text-decoration: line-through; color: var(--ar-dim); }
 .ov-chk { flex: none; font-size: 12px; color: var(--ar-accent); }

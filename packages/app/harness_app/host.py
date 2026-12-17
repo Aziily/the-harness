@@ -31,6 +31,7 @@ from harness import sdk
 from harness.sdk import hidden_window_kwargs
 
 from .shell import focus  # noqa: F401  (extensions.focus)
+from . import preview as _preview
 from . import terminal as _terminal
 from .attachments import PDF_MIME, file_response, serve_attachment as attachments
 from .github_star import github_star
@@ -1524,9 +1525,196 @@ def artifact(server, body):
     }
 
 
+def _resolve_preview_target(server, identity: str, chat: str | None, place_id: str | None,
+                            raw_path: str, *, require_dir: bool = False) -> tuple[Path, Path, str]:
+    """Resolve a static preview target or service cwd strictly within authorized local roots.
+
+    Returns `(authorized_root, target_path, canonical_rel_posix)` with zero symlink traversal.
+    """
+    norm, is_abs = _clean_local_ref(raw_path)
+    primary, secondary = _authorized_local_roots(server, identity, chat, place_id=place_id)
+    roots: list[tuple[str, Path]] = []
+    if primary is not None:
+        roots.append(("primary", primary))
+    roots.extend(secondary)
+    if not roots:
+        raise ValueError("this chat has no local workspace or project folder")
+
+    def _matches_kind(p: Path) -> bool:
+        return p.is_dir() if require_dir else p.exists()
+
+    if is_abs:
+        cand = Path(norm).expanduser()
+        for kind, root in roots:
+            try:
+                resolved = _preview._assert_inside_without_symlinks(root, cand, label="preview path")
+            except PermissionError:
+                continue
+            if _matches_kind(resolved):
+                rel_part = resolved.relative_to(root.resolve()).as_posix()
+                if kind == "workspace":
+                    canon = f"workspace/{rel_part}" if rel_part != "." else "workspace"
+                elif kind == "artifacts":
+                    canon = f"artifacts/{rel_part}" if rel_part != "." else "artifacts"
+                elif kind == "primary":
+                    canon = rel_part if rel_part != "." else "."
+                else:
+                    canon = f"{root.name}/{rel_part}" if rel_part != "." else root.name
+                return root.resolve(), resolved, canon
+        raise PermissionError(f"path is outside authorized local folders or uses symlinks: {raw_path}")
+
+    rel_cand = norm.lstrip("/")
+    if rel_cand.startswith("./"):
+        rel_cand = rel_cand[2:]
+    if not rel_cand:
+        rel_cand = "."
+
+    # 1. Explicit workspace/ or artifacts/ prefix (works whether workspace is primary on `main` or secondary on project chats)
+    life = _life(server, identity)
+    ws_root: Path | None = None
+    if life is not None and getattr(life, "identity", None) is not None:
+        try:
+            cand_ws = life.identity.workspace_dir(create=False).resolve()
+            if cand_ws.is_dir():
+                ws_root = cand_ws
+        except (OSError, ValueError):
+            ws_root = None
+
+    if ws_root is not None and (rel_cand == "workspace" or rel_cand.startswith("workspace/")):
+        sub = rel_cand[len("workspace/"):] if rel_cand.startswith("workspace/") else "."
+        resolved = _preview._assert_inside_without_symlinks(ws_root, Path(sub or "."), label="preview path")
+        if _matches_kind(resolved):
+            rel_part = resolved.relative_to(ws_root).as_posix()
+            return ws_root, resolved, f"workspace/{rel_part}" if rel_part != "." else "workspace"
+        raise ValueError(f"preview path not found: {raw_path}")
+
+    for kind, root in secondary:
+        if kind == "artifacts" and (rel_cand == "artifacts" or rel_cand.startswith("artifacts/")):
+            sub = rel_cand[len("artifacts/"):] if rel_cand.startswith("artifacts/") else "."
+            resolved = _preview._assert_inside_without_symlinks(root, Path(sub or "."), label="preview path")
+            if _matches_kind(resolved):
+                rel_part = resolved.relative_to(root.resolve()).as_posix()
+                return root.resolve(), resolved, f"artifacts/{rel_part}" if rel_part != "." else "artifacts"
+            raise ValueError(f"preview path not found: {raw_path}")
+
+    # 2. Primary bound folder (worktree or project or personal workspace for main chat)
+    if primary is not None:
+        resolved = _preview._assert_inside_without_symlinks(primary, Path(rel_cand), label="preview path")
+        if _matches_kind(resolved):
+            rel_part = resolved.relative_to(primary.resolve()).as_posix()
+            return primary.resolve(), resolved, rel_part
+
+    # 3. Identity personal workspace fallback
+    for kind, root in secondary:
+        if kind == "workspace":
+            resolved = _preview._assert_inside_without_symlinks(root, Path(rel_cand), label="preview path")
+            if _matches_kind(resolved):
+                rel_part = resolved.relative_to(root.resolve()).as_posix()
+                return root.resolve(), resolved, f"workspace/{rel_part}" if rel_part != "." else "workspace"
+
+    raise ValueError(f"preview path not found: {raw_path}")
+
+
+def previews(server, body):
+    """GET/POST /api/app/previews: manage host-owned persistent static mounts and local preview services."""
+    identity = _identity_row(server, _one(body, "identity"))["id"]
+    chat = _one(body, "chat") or "main"
+    place_id = _one(body, "place") or None
+    action = str(_one(body, "action") or "list").strip().lower()
+    mgr = _preview.manager_for(server)
+
+    try:
+        if action == "list":
+            chat_filter = _one(body, "chat") or None
+            return mgr.list_previews(identity=identity, chat=chat_filter)
+
+        if action == "logs":
+            pid = str(_one(body, "id") or "").strip()
+            lines = int(_one(body, "lines") or 80)
+            return mgr.get_logs(pid, identity=identity, lines=lines)
+
+        if action == "stop":
+            pid = str(_one(body, "id") or "").strip()
+            return mgr.stop_preview(pid, identity=identity)
+
+        if action == "mount":
+            raw_path = str(_one(body, "path") or "").strip()
+            if not raw_path:
+                raise ValueError("path is required to mount a static preview")
+            auth_root, target, canon = _resolve_preview_target(server, identity, chat, place_id, raw_path)
+            mount_root = None
+            raw_root = str(_one(body, "root") or "").strip()
+            if raw_root:
+                r_auth, mount_root, _ = _resolve_preview_target(server, identity, chat, place_id, raw_root, require_dir=True)
+                if r_auth != auth_root:
+                    raise PermissionError("preview root and path must belong to the same authorized folder")
+            row = mgr.mount_static(
+                identity=identity,
+                chat=chat,
+                authorized_root=auth_root,
+                target_path=target,
+                mount_root=mount_root,
+                source_path=canon,
+                title=str(_one(body, "title") or "").strip(),
+            )
+            return {"ok": True, "preview": row}
+
+        if action == "start":
+            command = body.get("command")
+            if not command:
+                raise ValueError("command is required to start a managed preview service")
+            raw_cwd = str(_one(body, "cwd") or ".").strip() or "."
+            auth_root, cwd_dir, _ = _resolve_preview_target(server, identity, chat, place_id, raw_cwd, require_dir=True)
+            port_raw = _one(body, "port")
+            port_val = int(port_raw) if port_raw not in (None, "") else None
+            timeout_raw = _one(body, "ready_timeout")
+            timeout_val = float(timeout_raw) if timeout_raw not in (None, "") else _preview.DEFAULT_READY_TIMEOUT
+            row = mgr.start_service(
+                identity=identity,
+                chat=chat,
+                authorized_root=auth_root,
+                cwd=cwd_dir,
+                command=command,
+                name=str(_one(body, "name") or "").strip(),
+                port=port_val,
+                url_path=str(_one(body, "url_path") or "/").strip() or "/",
+                title=str(_one(body, "title") or "").strip(),
+                ready_timeout=timeout_val,
+            )
+            return {"ok": True, "preview": row}
+    except PermissionError as err:
+        raise sdk.Problem(str(err), code="forbidden") from err
+
+    raise ValueError(f"unknown preview action {action!r}")
+
+
+class _AppBackgroundService:
+    """Host-lifecycle service owning persistent preview mounts/services and terminal cleanup."""
+
+    def __init__(self, server) -> None:
+        addr = getattr(server, "server_address", None)
+        host_port = int(addr[1]) if isinstance(addr, tuple) and len(addr) >= 2 and addr[1] else None
+        self.previews = _preview.PreviewManager(host_port=host_port)
+
+    def start(self) -> None:
+        return None
+
+    def keep_alive(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.previews.close()
+        _terminal.close_all()
+
+
+def background(server):
+    return _AppBackgroundService(server)
+
+
 api = {"elsewhere": elsewhere, "persona": persona, "avatar": avatar, "rules": rules, "skill": skill, "place": place,
        "place_tree": place_tree, "place_file": place_file, "place_search": place_search,
-       "place_changes": place_changes, "terminal": terminal, "open_path": open_path, "pick_folder": pick_folder,
+       "place_changes": place_changes, "terminal": terminal, "previews": previews,
+       "open_path": open_path, "pick_folder": pick_folder,
        "pick_file": pick_file,
        "ssh_hosts": ssh_hosts, "ssh_probe": ssh_probe, "ssh_browse": ssh_browse,
        "artifacts": artifacts, "artifact": artifact, "attachments": attachments,
