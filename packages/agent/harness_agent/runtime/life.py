@@ -1807,9 +1807,19 @@ class Life(
             # The owner's private chat in a channel joins the main conversation.
             if self._answer_code(data.get("text") or "", place):
                 return
+            channel_name = self.places[place].row.get("channel") if place in self.places else place
+            if self._handle_channel_command(
+                chat,
+                data.get("text") or "",
+                place=place,
+                channel=channel_name,
+                message=data.get("message"),
+                target_chat=data.get("chat"),
+            ):
+                return
             # The reply goes to this message: kept on its own job (a second message before the
             # first was answered took the first's reply when this was one per chat).
-            self.say(MAIN, data.get("text") or "", channel=self.places[place].row.get("channel"),
+            self.say(MAIN, data.get("text") or "", channel=channel_name,
                      reply_to=(place, data.get("message")))
             return
         scope = self._event_scope(place, kind, entry)
@@ -5428,7 +5438,7 @@ class Life(
             detail=presented.get("detail"),
         )
 
-    def _deliver(self, chat, answer, *, channel=None, events=(), reply_to=None):
+    def _deliver(self, chat, answer, *, channel=None, events=(), reply_to=None, target_chat=None):
         """A reply goes back where it was asked: the place's chat (a reply to the message that
         woke it), or the owner's channel chat."""
         if not answer:
@@ -5437,10 +5447,17 @@ class Life(
         if chat == MAIN and channel and (reply_to or chat in self.reply_to):
             place, message = reply_to if reply_to else self.reply_to.pop(chat)
             found = self.places.get(place)
-            verb = ((self.channel_kinds.get(place) or {}).get("messages") or {}).get("reply")
-            if found is not None and hasattr(found, "act") and verb:
-                outcome = found.act(verb, {"text": answer}, message)
-                self.chats.record(chat, "outcome", verb="reply", channel=channel, **outcome_fields(outcome))
+            names = (self.channel_kinds.get(place) or {}).get("messages") or {}
+            if found is not None and hasattr(found, "act"):
+                if message and names.get("reply"):
+                    verb, obj, label = names["reply"], message, "reply"
+                elif target_chat and names.get("send"):
+                    verb, obj, label = names["send"], target_chat, "send"
+                else:
+                    verb, obj, label = None, None, None
+                if verb:
+                    outcome = found.act(verb, {"text": answer}, obj)
+                    self.chats.record(chat, "outcome", verb=label, channel=channel, **outcome_fields(outcome))
             return
         if meta.get("kind") == "place":
             found = self.places.get(meta.get("place"))
