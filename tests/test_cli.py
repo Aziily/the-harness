@@ -3,13 +3,14 @@
 import contextlib
 import io
 import unittest
+from unittest.mock import patch
 
 import helpers  # noqa: F401  (the repository on sys.path)
 
 from types import SimpleNamespace
 
 from harness import __version__  # noqa: E402
-from harness.cli import UsageError, _the_chat, main  # noqa: E402
+from harness.cli import UsageError, _identity, _the_chat, main  # noqa: E402
 
 
 class VersionTest(unittest.TestCase):
@@ -19,6 +20,14 @@ class VersionTest(unittest.TestCase):
             main(["--version"])
         self.assertEqual(stop.exception.code, 0)
         self.assertEqual(out.getvalue(), f"the-harness {__version__}\n")
+
+
+class ChatIdentityTest(unittest.TestCase):
+    def test_external_agents_alone_provides_no_chat_identity(self):
+        from harness_external_agents import host
+
+        with patch("harness.extensions.modules", return_value=[host]):
+            self.assertIsNone(_identity(SimpleNamespace()))
 
 
 class _Host:

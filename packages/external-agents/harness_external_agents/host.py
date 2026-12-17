@@ -18,7 +18,7 @@ from .codex_config import (
 from . import registry
 from .project import Project
 from .terminal import TerminalSession
-from .observe import ObservedSession, identity
+from .observe import ObservedSession, identity as _transcript_identity
 from .cloud import CloudSession, PROVIDERS, cloud_list, configured_provider
 from .hooks import receive as hook
 
@@ -405,7 +405,7 @@ def import_session(directory, provider, filename, follow):
     if path.suffix.lower() not in spec.extensions or not path.is_file():
         expected = ", ".join(spec.extensions)
         raise ValueError(f"select one native transcript file ({expected})")
-    external_id, cwd = identity(path, provider)
+    external_id, cwd = _transcript_identity(path, provider)
     return ObservedSession(directory, path, provider, follow, external_id, cwd)
 
 
