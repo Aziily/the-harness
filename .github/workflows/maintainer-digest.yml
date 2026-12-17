@@ -1,0 +1,77 @@
+name: maintainer-digest
+
+# Daily maintainer briefing via GitHub Discussions (or CLOSED archive Issue fallback).
+# Optional secrets: DIGEST_OPENROUTER_API_KEY (default openrouter/free) or DIGEST_OPENAI_API_KEY.
+# Optional vars: DIGEST_TARGET_REPO, DIGEST_LANG (en|zh), DIGEST_AI_MODEL, DIGEST_OPENAI_BASE_URL, DIGEST_MAINTAINERS.
+
+on:
+  schedule:
+    # Off-minute avoids GitHub Actions :00 UTC cron congestion drops (09:17 Asia/Shanghai).
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Target owner/repo (blank uses DIGEST_TARGET_REPO or current repo)"
+        required: false
+        default: ""
+        type: string
+      lang:
+        description: "Language (auto uses DIGEST_LANG or en)"
+        required: false
+        default: "auto"
+        type: choice
+        options: [auto, en, zh]
+      ai_model:
+        description: "Model or comma-separated OpenRouter fallback chain"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Preview in Step Summary without posting"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  discussions: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: maintainer-digest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  daily-digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Run daily maintainer briefing
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST_TARGET_REPO: ${{ inputs.repo || vars.DIGEST_TARGET_REPO || github.repository }}
+          DIGEST_LANG: ${{ (inputs.lang && inputs.lang != 'auto') && inputs.lang || vars.DIGEST_LANG || 'en' }}
+          DIGEST_AI_MODEL: ${{ inputs.ai_model || vars.DIGEST_AI_MODEL || '' }}
+          DIGEST_OPENAI_BASE_URL: ${{ vars.DIGEST_OPENAI_BASE_URL || '' }}
+          DIGEST_MAINTAINERS: ${{ vars.DIGEST_MAINTAINERS || '' }}
+          DIGEST_OPENROUTER_API_KEY: ${{ secrets.DIGEST_OPENROUTER_API_KEY }}
+          DIGEST_OPENAI_API_KEY: ${{ secrets.DIGEST_OPENAI_API_KEY }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--repo="$DIGEST_TARGET_REPO" --notify-repo="$GITHUB_REPOSITORY" --lang="$DIGEST_LANG")
+          [ -n "$DIGEST_AI_MODEL" ] && args+=(--ai-model="$DIGEST_AI_MODEL")
+          [ -n "$DIGEST_MAINTAINERS" ] && args+=(--maintainers="$DIGEST_MAINTAINERS")
+          [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
+          python tools/maintainer_digest.py "${args[@]}"
