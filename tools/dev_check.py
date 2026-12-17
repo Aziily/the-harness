@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # direct imports in `agent` and `app` are migrated to `harness.sdk`.
 CLEAN_PACKAGES: tuple[str, ...] = (
     "acp",
+    "avatar",
     "browser",
     "computer",
     "dingtalk",
@@ -82,6 +83,7 @@ CORE_TESTS: tuple[str, ...] = (
     "test_output_token_defaults_and_truncation",
     "test_ui_plugin_hooks",
     "test_error_traceback_and_none_content",
+    "test_avatar_package",
 )
 
 AGENT_CONTRACT_TESTS: tuple[str, ...] = (
@@ -192,6 +194,7 @@ WINDOWS_CORE_TESTS: tuple[str, ...] = (
     "test_ui_plugin_hooks",
     "test_error_traceback_and_none_content",
     "test_antigravity_acp_host_bridge",
+    "test_avatar_package",
 )
 
 AGENT_PYTHONPATH_PARTS: tuple[str, ...] = (
@@ -218,6 +221,7 @@ def build_pythonpath(root: Path = ROOT, existing: str | None = None, sep: str = 
 def js_test_files(root: Path = ROOT) -> list[str]:
     """Return sorted relative JS test file paths for `node --test`."""
     found = sorted(glob.glob(str(root / "packages/app/ui/static/js/*.test.mjs")))
+    found.extend(sorted(glob.glob(str(root / "packages/avatar/tests/*.test.mjs"))))
     found.extend(sorted(glob.glob(str(root / "plugins/*/tests/*.test.mjs"))))
     md_test = root / "tests/markdown.test.mjs"
     if md_test.is_file():

@@ -1,0 +1,224 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harness.lmms-lab.com/schemas/avatar/v0.1/body.protocol.schema.json",
+  "title": "BodyProtocol",
+  "description": "Runtime body-language, neutral sensory event, proprioception, and compiled frame schemas for Character & Embodiment Protocol v0.1.",
+  "oneOf": [
+    { "$ref": "#/$defs/BodyState" },
+    { "$ref": "#/$defs/BodyGesture" },
+    { "$ref": "#/$defs/NeutralInteractionEvent" },
+    { "$ref": "#/$defs/ProprioceptionSummary" },
+    { "$ref": "#/$defs/CompiledTargetFrame" }
+  ],
+  "$defs": {
+    "Mood": {
+      "type": "string",
+      "enum": [
+        "neutral",
+        "calm",
+        "curious",
+        "focused",
+        "warm",
+        "amused",
+        "tired",
+        "alert",
+        "skeptical",
+        "proud"
+      ]
+    },
+    "Activity": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "thinking",
+        "listening",
+        "speaking",
+        "working",
+        "reading",
+        "exploring",
+        "resting"
+      ]
+    },
+    "ContextMode": {
+      "type": "string",
+      "enum": ["talk", "work", "world", "compact"]
+    },
+    "GestureKind": {
+      "type": "string",
+      "enum": [
+        "nod",
+        "tilt",
+        "wave",
+        "blink",
+        "glance",
+        "lean_in",
+        "sigh",
+        "shrug",
+        "celebrate",
+        "none"
+      ]
+    },
+    "TargetName": {
+      "type": "string",
+      "enum": [
+        "model_3d",
+        "live2d",
+        "avatar_25d",
+        "sprite_2d",
+        "anchor_image",
+        "monogram"
+      ]
+    },
+    "BodyState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mood",
+        "intensity",
+        "energy",
+        "activity",
+        "context_mode",
+        "gaze",
+        "speaking",
+        "mouth_open"
+      ],
+      "properties": {
+        "mood": { "$ref": "#/$defs/Mood" },
+        "intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "energy": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "activity": { "$ref": "#/$defs/Activity" },
+        "context_mode": { "$ref": "#/$defs/ContextMode" },
+        "gaze": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+            { "type": "number", "minimum": -1.0, "maximum": 1.0 }
+          ]
+        },
+        "speaking": { "type": "boolean" },
+        "mouth_open": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "BodyGesture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "duration_ms", "intensity"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/GestureKind" },
+        "duration_ms": { "type": "integer", "minimum": 0, "maximum": 30000 },
+        "intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "NeutralInteractionEvent": {
+      "type": "object",
+      "description": "Strictly neutral physical cue emitted upward by a renderer. Prescriptive personality or emotional fields are forbidden.",
+      "additionalProperties": false,
+      "required": ["kind", "region", "timestamp", "source_view"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pointer_hover",
+            "pointer_tap",
+            "proximity_enter",
+            "proximity_leave",
+            "viewport_focus"
+          ]
+        },
+        "region": {
+          "type": "string",
+          "enum": ["head", "face", "body", "badge", "near", "canvas"]
+        },
+        "timestamp": { "type": "number", "minimum": 0.0 },
+        "source_view": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "ProprioceptionSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "character_id",
+        "active_target",
+        "mood",
+        "activity",
+        "context_mode",
+        "energy",
+        "speaking",
+        "outfit",
+        "status_badge",
+        "recent_events",
+        "summary_line"
+      ],
+      "properties": {
+        "character_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "active_target": { "$ref": "#/$defs/TargetName" },
+        "mood": { "$ref": "#/$defs/Mood" },
+        "activity": { "$ref": "#/$defs/Activity" },
+        "context_mode": { "$ref": "#/$defs/ContextMode" },
+        "energy": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "speaking": { "type": "boolean" },
+        "outfit": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "status_badge": { "type": ["string", "null"], "maxLength": 32 },
+        "recent_events": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "type": "string", "minLength": 1, "maxLength": 48 }
+        },
+        "summary_line": { "type": "string", "minLength": 1, "maxLength": 220 }
+      }
+    },
+    "CompiledTargetFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "character_id",
+        "target",
+        "fallback_reason",
+        "drifted_skipped",
+        "params",
+        "state",
+        "gesture",
+        "slots"
+      ],
+      "properties": {
+        "protocol_version": { "type": "string", "const": "0.1" },
+        "character_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "target": { "$ref": "#/$defs/TargetName" },
+        "fallback_reason": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "drifted_skipped": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TargetName" }
+        },
+        "params": { "type": "object" },
+        "state": { "$ref": "#/$defs/BodyState" },
+        "gesture": {
+          "oneOf": [
+            { "$ref": "#/$defs/BodyGesture" },
+            { "type": "null" }
+          ]
+        },
+        "slots": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outfit", "accessories", "held_item", "status_badge", "theme_accent"],
+          "properties": {
+            "outfit": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "accessories": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1, "maxLength": 48 }
+            },
+            "held_item": { "type": ["string", "null"], "maxLength": 48 },
+            "status_badge": { "type": ["string", "null"], "maxLength": 32 },
+            "theme_accent": {
+              "type": ["string", "null"],
+              "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$"
+            }
+          }
+        }
+      }
+    }
+  }
+}

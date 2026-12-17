@@ -1,0 +1,224 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harness.lmms-lab.com/schemas/avatar/v0.1/character.manifest.schema.json",
+  "title": "CharacterManifest",
+  "description": "Four-layer .charpack manifest for Character & Embodiment Protocol v0.1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol_version", "dna", "anchor", "slots", "targets"],
+  "properties": {
+    "protocol_version": {
+      "type": "string",
+      "const": "0.1"
+    },
+    "dna": {
+      "$ref": "#/$defs/IdentityDNA"
+    },
+    "anchor": {
+      "$ref": "#/$defs/VisualAnchor"
+    },
+    "slots": {
+      "$ref": "#/$defs/MutableSlots"
+    },
+    "targets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "avatar_25d": { "$ref": "#/$defs/TargetArtifact" },
+        "live2d": { "$ref": "#/$defs/TargetArtifact" },
+        "sprite_2d": { "$ref": "#/$defs/TargetArtifact" },
+        "model_3d": { "$ref": "#/$defs/TargetArtifact" }
+      }
+    }
+  },
+  "$defs": {
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$"
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "SafeRelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
+    },
+    "IdentityDNA": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "archetype",
+        "palette",
+        "silhouette",
+        "traits_visual",
+        "proportions",
+        "monogram"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "archetype": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "palette": {
+          "type": "object",
+          "minProperties": 1,
+          "required": ["primary", "secondary", "accent"],
+          "additionalProperties": { "$ref": "#/$defs/HexColor" },
+          "properties": {
+            "primary": { "$ref": "#/$defs/HexColor" },
+            "secondary": { "$ref": "#/$defs/HexColor" },
+            "accent": { "$ref": "#/$defs/HexColor" }
+          }
+        },
+        "silhouette": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "traits_visual": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "proportions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 10
+          }
+        },
+        "monogram": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4,
+          "pattern": "^[A-Za-z0-9]{1,4}$"
+        }
+      }
+    },
+    "VisualAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "mime", "width", "height", "style_tag"],
+      "properties": {
+        "path": { "$ref": "#/$defs/SafeRelativePath" },
+        "sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "mime": {
+          "type": "string",
+          "enum": ["image/png", "image/webp", "image/jpeg", "image/svg+xml"]
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "style_tag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "views": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/SafeRelativePath" }
+        }
+      }
+    },
+    "MutableSlots": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "outfit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "default": "default"
+        },
+        "accessories": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48
+          },
+          "default": []
+        },
+        "held_item": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 48,
+          "default": null
+        },
+        "status_badge": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 32,
+          "default": null
+        },
+        "theme_accent": {
+          "oneOf": [
+            { "$ref": "#/$defs/HexColor" },
+            { "type": "null" }
+          ],
+          "default": null
+        }
+      }
+    },
+    "TargetArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entry", "derived_from_anchor_sha256"],
+      "properties": {
+        "entry": { "$ref": "#/$defs/SafeRelativePath" },
+        "derived_from_anchor_sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "sha256": {
+          "oneOf": [
+            { "$ref": "#/$defs/Sha256Hex" },
+            { "type": "null" }
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48
+          }
+        },
+        "license": {
+          "type": ["string", "null"],
+          "maxLength": 80
+        },
+        "source": {
+          "type": ["string", "null"],
+          "maxLength": 160
+        }
+      }
+    }
+  }
+}
