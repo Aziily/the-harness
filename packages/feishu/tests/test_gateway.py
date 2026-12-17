@@ -10,8 +10,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -314,6 +317,162 @@ class WebSocketEventsSubprocess(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(ws_events.run(events_seen.append, online_states.append), timeout=10)
             self.assertEqual(events_seen, [])
             self.assertEqual(online_states, [True, False])
+
+    async def test_idle_gateway_subprocess_exits_when_stdin_closes_without_events(self):
+        """An idle gateway worker exits promptly on stdin EOF without waiting for new events."""
+        fake_sdk = (
+            "import asyncio, json, logging\n"
+            "from types import SimpleNamespace\n"
+            "class _Builder:\n"
+            "    def register_p2_im_message_receive_v1(self, cb):\n"
+            "        self.cb = cb\n"
+            "        return self\n"
+            "    def build(self):\n"
+            "        return self.cb\n"
+            "class _Client:\n"
+            "    def __init__(self, *args, **kwargs):\n"
+            "        self._auto_reconnect = True\n"
+            "    async def _connect(self):\n"
+            "        pass\n"
+            "    async def _disconnect(self):\n"
+            "        pass\n"
+            "    def start(self):\n"
+            "        loop = asyncio.new_event_loop()\n"
+            "        loop.run_until_complete(self._connect())\n"
+            "        loop.call_later(15.0, loop.stop)\n"
+            "        loop.run_forever()\n"
+            "        loop.close()\n"
+            "EventDispatcherHandler = SimpleNamespace(builder=lambda *a: _Builder())\n"
+            "ws = SimpleNamespace(Client=_Client)\n"
+            "LogLevel = SimpleNamespace(ERROR=logging.ERROR)\n"
+            "JSON = SimpleNamespace(marshal=json.dumps)\n"
+        )
+        fake_log = "import logging\nlogger = logging.getLogger('Lark')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "lark_oapi"
+            (pkg / "core").mkdir(parents=True)
+            (pkg / "__init__.py").write_text(fake_sdk, encoding="utf-8")
+            (pkg / "core" / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "core" / "log.py").write_text(fake_log, encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "HARNESS_FEISHU_APP_SECRET": "fixture-secret",
+                "PYTHONPATH": os.pathsep.join([tmp, str(ROOT / "src"), str(Path(__file__).resolve().parents[1])]),
+            }
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "harness_feishu.gateway", "--app-id", "cli_fixture",
+                 "--domain", "feishu", "--watch-stdin"],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                line = await asyncio.to_thread(proc.stdout.readline)
+                if not line:
+                    self.fail(f"gateway exited early: {proc.stderr.read().decode(errors='replace')}")
+                self.assertEqual(json.loads(line), {"type": "online", "online": True})
+                start = time.monotonic()
+                proc.stdin.close()
+                code = await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=5.0)
+                elapsed = time.monotonic() - start
+                self.assertEqual(code, 1)
+                self.assertLess(elapsed, 4.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    async def test_websocket_events_close_sync_reaps_idle_child_and_uses_stdin_pipe(self):
+        """WebSocketEvents opens a stdin sentinel pipe and close_sync() reaps the worker synchronously."""
+        fake_sdk = (
+            "import asyncio, json, logging\n"
+            "from types import SimpleNamespace\n"
+            "class _Builder:\n"
+            "    def register_p2_im_message_receive_v1(self, cb):\n"
+            "        self.cb = cb\n"
+            "        return self\n"
+            "    def build(self):\n"
+            "        return self.cb\n"
+            "class _Client:\n"
+            "    def __init__(self, *args, **kwargs):\n"
+            "        self._auto_reconnect = True\n"
+            "    async def _connect(self):\n"
+            "        pass\n"
+            "    async def _disconnect(self):\n"
+            "        pass\n"
+            "    def start(self):\n"
+            "        loop = asyncio.new_event_loop()\n"
+            "        loop.run_until_complete(self._connect())\n"
+            "        loop.call_later(15.0, loop.stop)\n"
+            "        loop.run_forever()\n"
+            "        loop.close()\n"
+            "EventDispatcherHandler = SimpleNamespace(builder=lambda *a: _Builder())\n"
+            "ws = SimpleNamespace(Client=_Client)\n"
+            "LogLevel = SimpleNamespace(ERROR=logging.ERROR)\n"
+            "JSON = SimpleNamespace(marshal=json.dumps)\n"
+        )
+        fake_log = "import logging\nlogger = logging.getLogger('Lark')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "lark_oapi"
+            (pkg / "core").mkdir(parents=True)
+            (pkg / "__init__.py").write_text(fake_sdk, encoding="utf-8")
+            (pkg / "core" / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "core" / "log.py").write_text(fake_log, encoding="utf-8")
+
+            online_ready = asyncio.Event()
+
+            def on_online(flag):
+                if flag:
+                    online_ready.set()
+
+            ws_events = WebSocketEvents("cli_fixture", "fixture-secret", domain="feishu")
+            with patch.object(sys, "path", [tmp, *sys.path]):
+                task = asyncio.create_task(ws_events.run(lambda _e: None, on_online))
+                try:
+                    await asyncio.wait_for(online_ready.wait(), timeout=5.0)
+                    proc = ws_events.process
+                    self.assertIsNotNone(proc)
+                    self.assertIsNotNone(proc.stdin)
+                    ws_events.close_sync(timeout=3.0)
+                    code = await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    self.assertIsNotNone(code)
+                finally:
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, RuntimeError):
+                        pass
+
+    def test_space_main_calls_events_close_sync_on_exit(self):
+        """harness_feishu.space.main() synchronously reaps gateway child on exit."""
+        from harness_feishu import space
+
+        closed = threading.Event()
+
+        class DummyEvents:
+            def close_sync(self):
+                closed.set()
+
+        class DummySpace:
+            def __init__(self, *args, **kwargs):
+                self.events = DummyEvents()
+
+            async def serve(self, listen, ready=None):
+                raise SystemExit(0)
+
+        with patch.object(space, "FeishuSpace", DummySpace), \
+                patch.object(space.importlib.util, "find_spec", return_value=object()), \
+                patch.dict(os.environ, {"HARNESS_FEISHU_APP_SECRET": "fixture-secret"}):
+            with self.assertRaises(SystemExit):
+                space.main(["--app-id", "cli_fixture", "--domain", "feishu"])
+        self.assertTrue(closed.is_set())
 
 
 if __name__ == "__main__":

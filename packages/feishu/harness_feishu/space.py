@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import secrets
+import signal
 import sys
 import time
 from collections import deque
@@ -553,10 +554,29 @@ def main(argv=None) -> int:
         if address != "stdio":
             print(json.dumps({"space": address}), flush=True)
 
+    previous_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_signum, _frame):
+            raise SystemExit(0)
+
+        try:
+            previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except ValueError:
+            previous_sigterm = None
+
     try:
         asyncio.run(channel.serve(args.listen, ready))
     except KeyboardInterrupt:
         return 0
+    finally:
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except ValueError:
+                pass
+        close_sync = getattr(channel.events, "close_sync", None)
+        if callable(close_sync):
+            close_sync()
     return 0
 
 

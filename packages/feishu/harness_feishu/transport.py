@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -167,17 +169,31 @@ class WebSocketEvents:
             raise ValueError("domain must be feishu or lark")
         self.app_id, self.app_secret, self.domain = app_id, app_secret, domain
         self.process = None
+        self._atexit_registered = False
+
+    def _register_atexit(self):
+        if not self._atexit_registered:
+            atexit.register(self.close_sync)
+            self._atexit_registered = True
+
+    def _unregister_atexit(self):
+        if self._atexit_registered:
+            atexit.unregister(self.close_sync)
+            self._atexit_registered = False
 
     async def run(self, on_event, on_online):
         env = {**os.environ, "HARNESS_FEISHU_APP_SECRET": self.app_secret}
         # Installed Harness packages are activated on sys.path, not necessarily
         # PYTHONPATH. Carry that activation into the SDK child process.
         env["PYTHONPATH"] = os.pathsep.join(str(p) for p in sys.path if p)
-        self.process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "harness_feishu.gateway", "--app-id", self.app_id, "--domain", self.domain,
-            env=env, stdout=asyncio.subprocess.PIPE, limit=4 * 1024 * 1024)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "harness_feishu.gateway", "--app-id", self.app_id,
+            "--domain", self.domain, "--watch-stdin",
+            env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=4 * 1024 * 1024)
+        self.process = process
+        self._register_atexit()
         try:
-            while line := await self.process.stdout.readline():
+            while line := await process.stdout.readline():
                 item = json.loads(line)
                 if item.get("type") == "event":
                     on_event(item["data"])
@@ -185,7 +201,7 @@ class WebSocketEvents:
                     on_online(bool(item["online"]))
                 elif item.get("type") == "error":
                     raise RuntimeError(item["message"])
-            code = await self.process.wait()
+            code = await process.wait()
             raise RuntimeError(f"Feishu WebSocket worker exited ({code})")
         finally:
             on_online(False)
@@ -193,13 +209,66 @@ class WebSocketEvents:
 
     async def close(self):
         process = self.process
-        if process is not None and process.returncode is None:
+        if process is None:
+            self._unregister_atexit()
+            return
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        if process.returncode is None:
             try:
                 process.terminate()
             except ProcessLookupError:
-                return
+                pass
+            else:
+                try:
+                    await asyncio.wait_for(process.wait(), 5)
+                except asyncio.TimeoutError:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+        self.process = None
+        self._unregister_atexit()
+
+    def close_sync(self, timeout=2.0):
+        """Synchronously terminate and reap the gateway worker during process exit."""
+        process = self.process
+        self.process = None
+        self._unregister_atexit()
+        if process is None:
+            return
+        if process.stdin is not None:
             try:
-                await asyncio.wait_for(process.wait(), 5)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                process.stdin.close()
+            except OSError:
+                pass
+        if process.returncode is not None:
+            return
+        transport = getattr(process, "_transport", None)
+        popen = transport.get_extra_info("subprocess") if transport is not None else None
+        if popen is not None and hasattr(popen, "poll") and hasattr(popen, "wait"):
+            if popen.poll() is None:
+                try:
+                    popen.terminate()
+                except OSError:
+                    pass
+                try:
+                    popen.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        popen.kill()
+                    except OSError:
+                        pass
+                    try:
+                        popen.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        pass
+            return
+        try:
+            process.terminate()
+        except (ProcessLookupError, OSError):
+            pass
