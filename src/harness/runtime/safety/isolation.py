@@ -153,9 +153,14 @@ def package_dirs(names=KERNEL_PACKAGES, python: str | None = None) -> list[Path]
 def hidden_roots(paths: list[Path], extra=()) -> list[Path]:
     """The home directory and, for each path, its highest ancestor owned by this
     user (e.g. /data/<user> for a checkout in it): the user's own directories."""
-    roots = {Path.home().resolve()}
+    home = Path.home().resolve()
+    # Never the filesystem root (HOME=/ in some containers): a tmpfs there hides nothing,
+    # and every other root, being inside it, would be dropped below.
+    roots = {home} if home != Path(home.anchor) else set()
     getuid = getattr(os, "getuid", None)
-    if getuid is not None:
+    # Root owns the system directories too (/usr holds the interpreter and mount): for
+    # root, only the home directory is its own.
+    if getuid is not None and getuid() != 0:
         uid = getuid()
         for path in paths:
             owned = None

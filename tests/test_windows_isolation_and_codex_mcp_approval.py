@@ -41,6 +41,31 @@ class _FakePeer:
 
 
 class WindowsIsolationTests(unittest.TestCase):
+    def test_hidden_roots_as_root_hides_only_home_and_extra(self):
+        # Root owns /usr as well, which holds the interpreter and the sandbox's own mount.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            extra_dir = Path(tmp) / "extra-hidden"
+            extra_dir.mkdir()
+            interpreter_prefix = Path(sys.executable).resolve().parents[1]
+            with mock.patch.object(isolation_mod.os, "getuid", return_value=0, create=True), \
+                 mock.patch.object(isolation_mod.Path, "home", return_value=home):
+                roots = isolation_mod.hidden_roots([interpreter_prefix, Path(tmp)], extra=[extra_dir])
+            self.assertEqual(roots, sorted({home.resolve(), extra_dir.resolve()}))
+
+    def test_hidden_roots_leave_out_home_at_the_filesystem_root(self):
+        # HOME=/ in some containers: a tmpfs on / hides nothing, and / would take the place of extra.
+        with tempfile.TemporaryDirectory() as tmp:
+            extra_dir = Path(tmp) / "extra-hidden"
+            extra_dir.mkdir()
+            filesystem_root = Path(Path(tmp).resolve().anchor)
+            for uid in (0, 1000):
+                with self.subTest(uid=uid), \
+                     mock.patch.object(isolation_mod.os, "getuid", return_value=uid, create=True), \
+                     mock.patch.object(isolation_mod.Path, "home", return_value=filesystem_root):
+                    self.assertEqual(isolation_mod.hidden_roots([], extra=[extra_dir]), [extra_dir.resolve()])
+
     def test_hidden_roots_without_os_getuid_preserves_home_and_extra(self):
         with tempfile.TemporaryDirectory() as tmp:
             extra_dir = Path(tmp) / "extra-hidden"
@@ -100,7 +125,9 @@ class WindowsIsolationTests(unittest.TestCase):
 
                 blocked = k.run(f"open({str(outside_file)!r}).read()", 10.0)
                 self.assertEqual(blocked.get("status"), "error", blocked)
-                self.assertIn("PermissionError", str(blocked.get("error") or ""))
+                # In the sandbox, its fresh /tmp hides the file; without it, the file guard refuses it.
+                expected = "FileNotFoundError" if kernel_mod.sandbox_available() else "PermissionError"
+                self.assertIn(expected, str(blocked.get("error") or ""))
             finally:
                 k.close()
 
