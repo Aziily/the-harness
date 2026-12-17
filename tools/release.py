@@ -82,7 +82,16 @@ def clean_install(folder: Path, registry: Path, *, test: bool = True, log=print)
             raise RuntimeError(f"{package.name} installed, but: {row['problem']}")
         installed = Path(row["path"])
         if test and (installed / "tests").is_dir():
-            env["PYTHONPATH"] = os.pathsep.join([str(installed), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
+            pythonpath = [str(installed)]
+            requirements = installed / "requirements.txt"
+            if requirements.is_file():
+                deps = temporary / "pkg-deps"
+                _run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                      "--target", str(deps), "-r", str(requirements)], env, cwd=installed, log=log)
+                pythonpath.append(str(deps))
+            if env.get("PYTHONPATH"):
+                pythonpath.append(env["PYTHONPATH"])
+            env["PYTHONPATH"] = os.pathsep.join(pythonpath)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             _run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], env, cwd=installed, log=log)
         return installed

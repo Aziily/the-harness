@@ -1,5 +1,8 @@
 """Contract and regression tests for `tools/release.py sync-registry` and registry CI wiring."""
 
+import base64
+import hashlib
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -7,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,7 +23,7 @@ import release  # noqa: E402
 
 def _make_package(root: Path, name: str, *, version: str = "0.1.0", harness_req: str = ">=0.1.0,<2",
                   depends: dict[str, str] | None = None, module_code: str = "VALUE = 1\n",
-                  test_code: str | None = None) -> Path:
+                  test_code: str | None = None, requirements: str | None = None) -> Path:
     folder = root / name
     pkg_dir = folder / f"harness_{name.replace('-', '_')}"
     pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -34,11 +38,39 @@ def _make_package(root: Path, name: str, *, version: str = "0.1.0", harness_req:
     )
     (folder / "README.md").write_text(f"# {name}\n", encoding="utf-8")
     (pkg_dir / "__init__.py").write_text(module_code, encoding="utf-8")
+    if requirements is not None:
+        (folder / "requirements.txt").write_text(requirements, encoding="utf-8")
     if test_code is not None:
         tdir = folder / "tests"
         tdir.mkdir(exist_ok=True)
         (tdir / f"test_{name.replace('-', '_')}.py").write_text(test_code, encoding="utf-8")
     return folder
+
+
+def _make_local_wheel(directory: Path, dist_name: str, module_name: str, *,
+                      version: str = "0.1.0", code: str = "ANSWER = 42\n") -> Path:
+    """Build a minimal pure-Python wheel locally using stdlib zipfile (100% offline)."""
+    wheel_path = directory / f"{dist_name}-{version}-py3-none-any.whl"
+    dist_info = f"{dist_name}-{version}.dist-info"
+    entries = {
+        f"{module_name}.py": code.encode("utf-8"),
+        f"{dist_info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: {version}\n"
+        ).encode("utf-8"),
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ).encode("utf-8"),
+    }
+    record_lines = []
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        for arcname, data in entries.items():
+            zf.writestr(arcname, data)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            record_lines.append(f"{arcname},sha256={digest},{len(data)}")
+        record_name = f"{dist_info}/RECORD"
+        record_lines.append(f"{record_name},,")
+        zf.writestr(record_name, ("\n".join(record_lines) + "\n").encode("utf-8"))
+    return wheel_path
 
 
 class SyncRegistryTests(unittest.TestCase):
@@ -197,6 +229,45 @@ class SyncRegistryTests(unittest.TestCase):
             self.assertEqual(report["published"], [])
             self.assertEqual([item["name"] for item in report["failed"]], ["bad-manifest"])
             self.assertFalse((reg / "index.json").exists())
+
+    def test_clean_install_installs_package_requirements_before_running_tests(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            tmp_path = Path(tmp)
+            pkgs = tmp_path / "packages"
+            reg = tmp_path / "registry"
+            wheels = tmp_path / "wheels"
+            pkgs.mkdir()
+            reg.mkdir()
+            wheels.mkdir()
+
+            wheel = _make_local_wheel(
+                wheels,
+                "harness_offline_test_dep",
+                "harness_offline_test_dep",
+                code="MAGIC = 2026\n",
+            )
+            _make_package(
+                pkgs,
+                "req-pkg",
+                module_code="import harness_offline_test_dep\nVALUE = harness_offline_test_dep.MAGIC\n",
+                requirements=f"{wheel.resolve().as_uri()}\n",
+                test_code=(
+                    "import unittest\n"
+                    "import harness_req_pkg\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_uses_requirement(self):\n"
+                    "        self.assertEqual(harness_req_pkg.VALUE, 2026)\n"
+                ),
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = release.main(["sync-registry", "--root", str(pkgs), "--registry", str(reg), "--json"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["failed"], [])
+            self.assertEqual([item["name"] for item in report["published"]], ["req-pkg"])
+            self.assertIsNone(importlib.util.find_spec("harness_offline_test_dep"))
 
     def test_workflows_wire_registry_sync_into_docs_deploy(self):
         registry_wf = (ROOT / ".github" / "workflows" / "registry.yml").read_text(encoding="utf-8")
