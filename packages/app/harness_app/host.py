@@ -1285,6 +1285,47 @@ def rules(server, body):
         except Exception:
             identity_obj = None
 
+    all_projects = []
+    seen_proj_dirs = set()
+    if project_dir is not None and project_dir.is_dir():
+        seen_proj_dirs.add(str(project_dir.resolve()))
+        all_projects.append({
+            "place": place_id or "",
+            "title": place_title or project_dir.name,
+            "folder": project_dir,
+            "active": True,
+        })
+    for pid, pobj in places_map.items():
+        if getattr(pobj, "kind", None) != "folder":
+            continue
+        prow = getattr(pobj, "row", None) or {}
+        raw_f = prow.get("folder")
+        if not raw_f:
+            continue
+        pdir = Path(raw_f)
+        if not pdir.is_dir():
+            continue
+        resolved = str(pdir.resolve())
+        if resolved in seen_proj_dirs:
+            continue
+        seen_proj_dirs.add(resolved)
+        all_projects.append({
+            "place": pid,
+            "title": place_titles.get(pid) or pdir.name,
+            "folder": pdir,
+            "active": False,
+        })
+    base_place_dir = _place_folder(server, row["id"], None, place_id=place_id) if place_id else None
+    is_worktree_copy = bool(
+        chat and place_id and project_dir is not None and base_place_dir is not None
+        and project_dir.resolve() != base_place_dir.resolve()
+    )
+    active_place_id = f"{place_id}@worktree:{chat}" if is_worktree_copy else place_id
+    active_place_title = f"{place_title} (worktree)" if (is_worktree_copy and place_title) else place_title
+    if is_worktree_copy and all_projects and all_projects[0].get("active"):
+        all_projects[0]["place"] = active_place_id
+        all_projects[0]["title"] = active_place_title
+
     action = str(body.get("action") or "").strip().lower()
     if body.get("file") is not None and (body.get("text") is not None or action in ("delete", "archive", "restore")):
         scope = str(body.get("scope") or "")
@@ -1314,9 +1355,20 @@ def rules(server, body):
                     name, str(body["text"]), scope=mem_scope, place=mem_place, visibility=mem_vis,
                 )
         elif scope == "project" and name in ("AGENTS.md", "CLAUDE.md"):
-            if project_dir is None:
+            if is_worktree_copy and raw_place == active_place_id:
+                write_project_dir = project_dir
+            elif raw_place is not None:
+                if raw_place not in places_map:
+                    raise ValueError(f"unknown project place {raw_place!r}")
+                write_project_dir = _place_folder(server, row["id"], None, place_id=raw_place)
+            else:
+                write_project_dir = project_dir
+            if write_project_dir is None or not write_project_dir.is_dir():
                 raise ValueError("this chat has no project folder")
-            (project_dir / name).write_text(str(body["text"]), encoding="utf-8")
+            target_file = write_project_dir / name
+            if target_file.is_symlink() or write_project_dir.resolve() not in target_file.resolve().parents:
+                raise ValueError(f"cannot write rule {name!r} outside project folder")
+            target_file.write_text(str(body["text"]), encoding="utf-8")
         else:
             raise ValueError(f"cannot write rule {name!r} in scope {scope!r}")
 
@@ -1332,7 +1384,26 @@ def rules(server, body):
     items = [_entry("global", global_dir, "AGENTS.md")]
     if project_dir is not None:
         for name in ("AGENTS.md", "CLAUDE.md"):
-            items.append(_entry("project", project_dir, name))
+            items.append(_entry("project", project_dir, name, extra={
+                **({"place": active_place_id} if active_place_id else {}),
+                **({"place_title": active_place_title} if active_place_title else {}),
+            }))
+    projects_payload = [
+        {
+            "place": proj["place"],
+            "title": proj["title"],
+            "folder": str(proj["folder"]),
+            "active": proj["active"],
+            "files": [
+                _entry("project", proj["folder"], name, extra={
+                    "place": proj["place"],
+                    "place_title": proj["title"],
+                })
+                for name in ("AGENTS.md", "CLAUDE.md")
+            ],
+        }
+        for proj in all_projects
+    ]
     for name in PERSONA:
         items.append(_entry("persona", identity_dir, name, readonly=(name == "MEMORY.md")))
 
@@ -1404,6 +1475,7 @@ def rules(server, body):
         "project": project_dir.name if project_dir else None,
         "place": place_id,
         "place_title": place_title,
+        "projects": projects_payload,
         "memory_stats": mem_stats,
         "files": items,
     }
