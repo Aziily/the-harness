@@ -29,6 +29,8 @@ Enable the permissions for each scenario you use:
 | Group mentions | `im:message.group_at_msg:readonly` |
 | All group messages, including replies without an @ | `im:message.group_msg` |
 | Sending and replying | `im:message:send_as_bot` |
+| Adding and removing emoji reactions | `im:message.reactions:write_only` |
+| Creating and streaming CardKit cards | `cardkit:card:write` |
 | Listing the bot's chats | `im:chat:read` |
 
 Publish the application with the approved permissions and make it available to the users
@@ -50,15 +52,20 @@ code to the bot in a private message within ten minutes. No group is entered by 
 | Group `all` | Every supported message addresses the bot |
 
 Text and rich `post` messages are supported. Replies quote the incoming message and stay
-in an existing topic when `thread_id` is present. Entered-group messages without a mention
-are recorded with `addressed=false`; unentered-group messages are discarded. Both event IDs
-and message IDs are deduplicated in a bounded in-memory cache across WebSocket reconnects.
-The cache is reset on process restart.
+in an existing topic when `thread_id` is present. The channel also exposes emoji reactions
+(`feishu.react` / `feishu.unreact`), interactive Card JSON 2.0 sending (`feishu.send_card` /
+`feishu.reply_card`), and CardKit v1 streaming updates (`feishu.stream_start` /
+`feishu.stream_update` / `feishu.stream_finish` with automatic monotonic `sequence`
+tracking). Setting optional `ack_emoji` (or `--ack-emoji`, disabled by default) adds a
+best-effort reaction on addressed incoming messages and removes it once a reply is sent.
+Entered-group messages without a mention are recorded with `addressed=false`; unentered-group
+messages are discarded. Both event IDs and message IDs are deduplicated in a bounded
+in-memory cache across WebSocket reconnects. The cache is reset on process restart.
 
 Tenant tokens refresh in memory before expiry. Account JSON stores `identity`, `app_id`,
-`domain`, `dm`, `groups`, `owner`, `paired`, `pending` and `owner_codes`; it never stores the
-app secret or tenant token. A confirmed API rejection fails the action; a missing delivery
-receipt is an unknown outcome and is not automatically resent.
+`domain`, `dm`, `groups`, `owner`, `paired`, `pending`, `owner_codes` and `ack_emoji`; it
+never stores the app secret or tenant token. A confirmed API rejection fails the action; a
+missing delivery receipt is an unknown outcome and is not automatically resent.
 
 ## Direct space and offline checks
 
@@ -91,10 +98,13 @@ Feishu/Lark round trip additionally requires an app, approved permissions, and a
 默认私聊策略 `pairing` 会给陌生人发送一小时内有效的配对码，由主人批准；`allowlist` 仅接受
 主人和已配对的人，`open` 接受所有人，`off` 忽略陌生人。主人和已配对的人始终可以私聊。
 
-支持文本、富文本 `post`、引用回复和已有话题内回复。已进入群中的非点名消息会被记录为
-`addressed=false`，未进入的群消息直接丢弃。进程内同时按事件 ID 和消息 ID 去重，重连保留，
+支持文本、富文本 `post`、引用回复和已有话题内回复，并支持表情回应（`feishu.react` / `feishu.unreact`）、
+飞书卡片 JSON 2.0 发送与回复（`feishu.send_card` / `feishu.reply_card`）以及 CardKit v1 流式更新
+（`feishu.stream_start` / `feishu.stream_update` / `feishu.stream_finish`，内部自动维护递增序号）。
+可选配置 `ack_emoji`（或 `--ack-emoji`，默认关闭）可在收到点名/私聊消息时立即贴上表情回执，并在回复发出后自动撤销。
+已进入群中的非点名消息会被记录为 `addressed=false`，未进入的群消息直接丢弃。进程内同时按事件 ID 和消息 ID 去重，重连保留，
 进程重启后清空。应用密钥通过凭据或环境变量提供；租户令牌只在内存中刷新，均不写入账号 JSON。
-账号 JSON 保存身份、应用 ID、服务、私聊策略、群策略、主人、配对关系和有效期信息。
+账号 JSON 保存身份、应用 ID、服务、私聊策略、群策略、主人、配对关系、有效期信息和可选 `ack_emoji`。
 平台明确拒绝时返回失败；未收到可靠发送回执时返回未知，不自动重发。
 
 上面的离线命令无需飞书凭据。真实收发验证需要已发布应用、相应权限和用户账号。

@@ -46,6 +46,12 @@ def mention(user="ou_bot", key="@_user_1"):
 class Platform:
     def __init__(self):
         self.sent = []
+        self.cards_sent = []
+        self.reactions = []
+        self.deleted_reactions = []
+        self.created_cards = []
+        self.card_updates = []
+        self.card_settings = []
         self.failure = None
 
     async def bot_info(self):
@@ -58,6 +64,47 @@ class Platform:
         self.sent.append({"chat": chat, "text": text, "reply_to": reply_to,
                           "in_thread": in_thread, "message_id": message_id})
         return {"message_id": message_id}
+
+    async def send_card(self, chat, card, *, reply_to=None, in_thread=False):
+        if self.failure:
+            raise self.failure
+        message_id = f"om_card_{len(self.cards_sent)}"
+        self.cards_sent.append({"chat": chat, "card": card, "reply_to": reply_to,
+                                "in_thread": in_thread, "message_id": message_id})
+        return {"message_id": message_id}
+
+    async def add_reaction(self, message_id, emoji):
+        if self.failure:
+            raise self.failure
+        reaction_id = f"rx_{len(self.reactions)}"
+        self.reactions.append({"message_id": message_id, "emoji": emoji, "reaction_id": reaction_id})
+        return {"reaction_id": reaction_id}
+
+    async def delete_reaction(self, message_id, reaction_id):
+        if self.failure:
+            raise self.failure
+        self.deleted_reactions.append({"message_id": message_id, "reaction_id": reaction_id})
+        return {"reaction_id": reaction_id}
+
+    async def create_card(self, card):
+        if self.failure:
+            raise self.failure
+        card_id = f"card_{len(self.created_cards)}"
+        self.created_cards.append({"card_id": card_id, "card": card})
+        return {"card_id": card_id}
+
+    async def update_card_content(self, card_id, element_id, content, *, sequence, uuid_str=None):
+        if self.failure:
+            raise self.failure
+        self.card_updates.append({"card_id": card_id, "element_id": element_id,
+                                  "content": content, "sequence": sequence})
+        return {}
+
+    async def update_card_settings(self, card_id, settings, *, sequence, uuid_str=None):
+        if self.failure:
+            raise self.failure
+        self.card_settings.append({"card_id": card_id, "settings": settings, "sequence": sequence})
+        return {}
 
     async def groups(self):
         return [{"group": "oc_group", "name": "Research"}, {"group": "oc_other", "name": "Other"}]
@@ -83,16 +130,18 @@ class Events:
 
 
 class World:
-    def __init__(self, *, dm="pairing", groups=None, owner=None, paired=None):
+    def __init__(self, *, dm="pairing", groups=None, owner=None, paired=None, ack_emoji="", api=None):
         self.initial = {"identity": "default", "app_id": "cli_test", "domain": "feishu", "dm": dm,
-                        "groups": groups or {}, "owner": owner, "paired": paired or []}
+                        "groups": groups or {}, "owner": owner, "paired": paired or [], "ack_emoji": ack_emoji}
+        self._custom_api = api
 
     async def __aenter__(self):
         self.folder = tempfile.TemporaryDirectory()
         self.config = Path(self.folder.name) / "feishu.json"
         self.config.write_text(json.dumps(self.initial), encoding="utf-8")
         self.settings = feishu.Settings(self.config)
-        self.api, self.events = Platform(), Events()
+        self.api = self._custom_api if self._custom_api is not None else Platform()
+        self.events = Events()
         self.owner_key = generate_key()
         self.channel = feishu.FeishuSpace("cli_test", app_secret="fixture-secret", settings=self.settings,
                                          api=self.api, events=self.events, owner_identity=self.owner_key.identity)
@@ -473,6 +522,9 @@ class HTTPFixture:
 
             do_GET = handle_request
             do_POST = handle_request
+            do_PUT = handle_request
+            do_PATCH = handle_request
+            do_DELETE = handle_request
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -563,6 +615,226 @@ class HTTPTransport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(uncertain.exception.unconfirmed, ["delivered"])
         self.assertEqual(len(platform.requests), 3)
         self.assertFalse(platform.responses)
+
+    async def test_real_http_reactions_card_json_2_and_cardkit_streaming_requests(self):
+        with HTTPFixture(
+            (200, TOKEN_RECEIPT),
+            (200, {"code": 0, "data": {"reaction_id": "rx_live"}}),
+            (200, {"code": 0, "data": {"reaction_id": "rx_live"}}),
+            (200, {"code": 0, "data": {"card_id": "7371713483664506900"}}),
+            (200, {"code": 0, "data": {"message_id": "om_card_live"}}),
+            (200, {"code": 0, "data": {}}),
+            (200, {"code": 0, "data": {}}),
+        ) as platform:
+            api = FeishuAPI("cli_test", "fixture-secret")
+            added = await api.add_reaction("om_1", "Typing")
+            await api.delete_reaction("om_1", added["reaction_id"])
+            card_json = transport.build_markdown_card("Hello", title="Live", streaming=True, summary="Generating")
+            created = await api.create_card(card_json)
+            sent = await api.send_card("group:oc_group", {"type": "card", "data": {"card_id": created["card_id"]}})
+            await api.update_card_content(created["card_id"], "md_body", "Hello world", sequence=1)
+            await api.update_card_settings(created["card_id"], {"config": {"streaming_mode": False}}, sequence=2)
+        _, add_rx, del_rx, create_req, send_req, put_req, patch_req = platform.requests
+        self.assertEqual((add_rx["method"], add_rx["path"], add_rx["body"]),
+                         ("POST", "/open-apis/im/v1/messages/om_1/reactions",
+                          {"reaction_type": {"emoji_type": "Typing"}}))
+        self.assertEqual((del_rx["method"], del_rx["path"]),
+                         ("DELETE", "/open-apis/im/v1/messages/om_1/reactions/rx_live"))
+        self.assertEqual((create_req["method"], create_req["path"]), ("POST", "/open-apis/cardkit/v1/cards"))
+        self.assertEqual(create_req["body"]["type"], "card_json")
+        self.assertEqual(json.loads(create_req["body"]["data"])["schema"], "2.0")
+        self.assertEqual((send_req["method"], send_req["path"], send_req["body"]["msg_type"]),
+                         ("POST", "/open-apis/im/v1/messages", "interactive"))
+        self.assertEqual(sent["message_id"], "om_card_live")
+        self.assertEqual(json.loads(send_req["body"]["content"]),
+                         {"type": "card", "data": {"card_id": "7371713483664506900"}})
+        self.assertEqual((put_req["method"], put_req["path"]),
+                         ("PUT", "/open-apis/cardkit/v1/cards/7371713483664506900/elements/md_body/content"))
+        self.assertEqual((put_req["body"]["content"], put_req["body"]["sequence"]), ("Hello world", 1))
+        self.assertEqual((patch_req["method"], patch_req["path"]),
+                         ("PATCH", "/open-apis/cardkit/v1/cards/7371713483664506900/settings"))
+        self.assertEqual(json.loads(patch_req["body"]["settings"]), {"config": {"streaming_mode": False}})
+        self.assertEqual(patch_req["body"]["sequence"], 2)
+        self.assertFalse(platform.responses)
+
+
+class ReactionsCardsAndStreaming(unittest.IsolatedAsyncioTestCase):
+    async def test_react_and_unreact_verbs_validate_messages_and_call_platform(self):
+        async with World(groups={"oc_group": "all"}) as w:
+            w.events.push(event("om_react", text="ping"))
+            await w.until(lambda: len(w.messages()) == 1)
+            msg_id = w.messages()[0]["message"]
+            added = await w.member.act("feishu.react", msg_id, {"emoji": "Typing"})
+            self.assertIs(added.end, End.DONE)
+            self.assertEqual(added.result["reaction_id"], "rx_0")
+            self.assertEqual(w.api.reactions, [{"message_id": "om_react", "emoji": "Typing", "reaction_id": "rx_0"}])
+            removed = await w.member.act("feishu.unreact", msg_id, {"reaction_id": "rx_0"})
+            self.assertIs(removed.end, End.DONE)
+            self.assertEqual(w.api.deleted_reactions, [{"message_id": "om_react", "reaction_id": "rx_0"}])
+            missing = await w.member.act("feishu.react", "msg:om_missing", {"emoji": "DONE"})
+            self.assertEqual((missing.end, missing.reason.code), (End.REFUSED, "feishu.unknown_message"))
+
+    async def test_auto_ack_reacts_on_addressed_messages_and_clears_on_reply(self):
+        async with World(groups={"oc_group": "mention"}, ack_emoji="Typing") as w:
+            w.events.push(event("om_unaddressed", text="chatter"))
+            w.events.push(event("om_addressed", text="@_user_1 help", mentions=[mention()]))
+            await w.until(lambda: len(w.messages()) == 2 and len(w.api.reactions) == 1)
+            self.assertEqual(w.api.reactions, [{"message_id": "om_addressed", "emoji": "Typing", "reaction_id": "rx_0"}])
+            replied = await w.member.act("feishu.reply", "msg:om_addressed", {"text": "done"})
+            self.assertIs(replied.end, End.DONE)
+            await w.until(lambda: len(w.api.deleted_reactions) == 1)
+            self.assertEqual(w.api.deleted_reactions, [{"message_id": "om_addressed", "reaction_id": "rx_0"}])
+
+    async def test_send_card_and_reply_card_support_markdown_and_raw_card_and_preserve_thread(self):
+        async with World(groups={"oc_group": "mention"}) as w:
+            w.events.push(event("om_card_topic", mentions=[mention()], thread_id="omt_1", root_id="om_root"))
+            await w.until(lambda: len(w.messages()) == 1)
+
+            sent = await w.member.act("feishu.send_card", "group:oc_group",
+                                      {"markdown": "**Status**: ok", "title": "Report", "template": "green"})
+            self.assertIs(sent.end, End.DONE)
+            card = w.api.cards_sent[-1]["card"]
+            self.assertEqual(card["schema"], "2.0")
+            self.assertEqual(card["header"]["title"]["content"], "Report")
+            self.assertEqual(card["header"]["template"], "green")
+            self.assertEqual(card["body"]["elements"][0]["content"], "**Status**: ok")
+
+            raw_card = {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "custom"}]}}
+            replied = await w.member.act("feishu.reply_card", "msg:om_card_topic", {"card": raw_card})
+            self.assertIs(replied.end, End.DONE)
+            self.assertEqual(w.api.cards_sent[-1]["reply_to"], "om_card_topic")
+            self.assertTrue(w.api.cards_sent[-1]["in_thread"])
+            self.assertEqual(w.api.cards_sent[-1]["card"], raw_card)
+
+            for bad_args in ({}, {"markdown": "hi", "card": raw_card}):
+                rejected = await w.member.act("feishu.send_card", "group:oc_group", bad_args)
+                self.assertEqual((rejected.end, rejected.reason.code), (End.REFUSED, "feishu.invalid_card"))
+
+    async def test_stream_lifecycle_increments_sequence_exposes_card_in_observe_and_blocks_after_finish(self):
+        async with World(groups={"oc_group": "mention"}, ack_emoji="OnIt") as w:
+            w.events.push(event("om_stream_src", mentions=[mention()], thread_id="omt_s"))
+            await w.until(lambda: len(w.messages()) == 1 and len(w.api.reactions) == 1)
+
+            started = await w.member.act("feishu.stream_start", "group:oc_group",
+                                         {"text": "Thinking...", "title": "Assistant", "reply_to": "msg:om_stream_src",
+                                          "summary": "Generating"})
+            self.assertIs(started.end, End.DONE)
+            card_ref = started.result["card"]
+            self.assertEqual(card_ref, "card:card_0")
+            self.assertTrue(w.api.created_cards[0]["card"]["config"]["streaming_mode"])
+            self.assertEqual(w.api.cards_sent[0]["card"], {"type": "card", "data": {"card_id": "card_0"}})
+            self.assertEqual(w.api.cards_sent[0]["reply_to"], "om_stream_src")
+            self.assertTrue(w.api.cards_sent[0]["in_thread"])
+            await w.until(lambda: len(w.api.deleted_reactions) == 1)
+
+            obs = await w.member.observe()
+            cards = [t for t in obs["structure"]["things"] if t["type"] == "feishu.card"]
+            self.assertEqual(len(cards), 1)
+            self.assertTrue(cards[0]["streaming"])
+            self.assertNotIn("sequence", cards[0])
+
+            up1 = await w.member.act("feishu.stream_update", card_ref, {"text": "Step 1"})
+            up2 = await w.member.act("feishu.stream_update", card_ref, {"text": "Step 1\nStep 2"})
+            self.assertEqual((up1.end, up1.result["sequence"]), (End.DONE, 1))
+            self.assertEqual((up2.end, up2.result["sequence"]), (End.DONE, 2))
+
+            done = await w.member.act("feishu.stream_finish", card_ref,
+                                      {"text": "Final answer", "summary": "Final answer"})
+            self.assertEqual((done.end, done.result["sequence"], done.result["streaming"]), (End.DONE, 4, False))
+            self.assertEqual([u["sequence"] for u in w.api.card_updates], [1, 2, 3])
+            self.assertEqual(w.api.card_updates[-1]["content"], "Final answer")
+            self.assertEqual(w.api.card_settings[-1], {
+                "card_id": "card_0",
+                "settings": {"config": {"streaming_mode": False, "summary": {"content": "Final answer"}}},
+                "sequence": 4,
+            })
+
+            after = await w.member.act("feishu.stream_update", card_ref, {"text": "late"})
+            self.assertEqual((after.end, after.reason.code), (End.REFUSED, "feishu.stream_closed"))
+            unknown = await w.member.act("feishu.stream_finish", "card:missing", {})
+            self.assertEqual((unknown.end, unknown.reason.code), (End.REFUSED, "feishu.unknown_card"))
+
+    async def test_stream_cache_evicts_finished_cards_before_active_streams(self):
+        async with World(groups={"oc_group": "all"}) as w:
+            active = await w.member.act("feishu.stream_start", "group:oc_group", {"text": "initial"})
+            self.assertIs(active.end, End.DONE)
+            active_ref = active.result["card"]
+            for i in range(feishu.STREAM_CARD_LIMIT):
+                started = await w.member.act("feishu.stream_start", "group:oc_group", {"text": f"tmp {i}"})
+                self.assertIs(started.end, End.DONE)
+                finished = await w.member.act("feishu.stream_finish", started.result["card"], {})
+                self.assertIs(finished.end, End.DONE)
+            updated = await w.member.act("feishu.stream_update", active_ref, {"text": "still alive"})
+            self.assertEqual((updated.end, updated.result["sequence"]), (End.DONE, 1))
+            finished = await w.member.act("feishu.stream_finish", active_ref, {"text": "done"})
+            self.assertEqual((finished.end, finished.result["sequence"], finished.result["streaming"]),
+                             (End.DONE, 3, False))
+
+    async def test_stream_finish_records_content_update_when_settings_patch_fails_or_is_uncertain(self):
+        cases = (
+            ("forbidden", (403, {"code": 230002, "msg": "forbidden"}), End.FAILED, "feishu.api_error"),
+            ("lost_receipt", (502, "bad gateway"), End.UNKNOWN, "feishu.delivery_unknown"),
+        )
+        for name, patch_response, expected_end, expected_code in cases:
+            with (
+                self.subTest(case=name),
+                HTTPFixture(
+                    (200, TOKEN_RECEIPT),
+                    (200, {"code": 0, "bot": {"open_id": "ou_bot", "app_name": "Test"}}),
+                    (200, {"code": 0, "data": {"card_id": f"card_{name}"}}),
+                    (200, {"code": 0, "data": {"message_id": f"om_{name}"}}),
+                    (200, {"code": 0, "data": {}}),
+                    patch_response,
+                ) as platform,
+            ):
+                api = FeishuAPI("cli_test", "fixture-secret")
+                async with World(groups={"oc_group": "all"}, api=api) as w:
+                    started = await w.member.act("feishu.stream_start", "group:oc_group", {"text": "start"})
+                    self.assertIs(started.end, End.DONE)
+                    card_ref = started.result["card"]
+                    outcome = await w.member.act("feishu.stream_finish", card_ref, {"text": "final text"})
+                    self.assertIs(outcome.end, expected_end)
+                    self.assertEqual(outcome.reason.code, expected_code)
+                    self.assertEqual(len(outcome.effects), 1)
+                    self.assertEqual(outcome.effects[0]["kind"], "content_updated")
+                    self.assertEqual(outcome.effects[0]["card"], card_ref)
+                    self.assertEqual(outcome.effects[0]["sequence"], 1)
+                    if expected_end is End.UNKNOWN:
+                        self.assertEqual(outcome.unconfirmed, ["streaming_stopped"])
+                        self.assertIn("feishu.delivery_unknown",
+                                      feishu.VOCABULARY["verbs"]["feishu.stream_finish"]["reasons"])
+                        self.assertIn("unknown",
+                                      feishu.VOCABULARY["verbs"]["feishu.stream_finish"]["outcomes"])
+                    self.assertFalse(platform.responses)
+
+    async def test_add_reaction_without_reaction_id_is_unknown(self):
+        with HTTPFixture(
+            (200, TOKEN_RECEIPT),
+            (200, {"code": 0, "bot": {"open_id": "ou_bot", "app_name": "Test"}}),
+            (200, {"code": 0, "data": {}}),
+        ) as platform:
+            api = FeishuAPI("cli_test", "fixture-secret")
+            async with World(groups={"oc_group": "all"}, api=api) as w:
+                w.events.push(event("om_no_rx_id", text="ping"))
+                await w.until(lambda: len(w.messages()) == 1)
+                outcome = await w.member.act("feishu.react", w.messages()[0]["message"], {"emoji": "Typing"})
+                self.assertIs(outcome.end, End.UNKNOWN)
+                self.assertEqual(outcome.reason.code, "feishu.delivery_unknown")
+                self.assertEqual(outcome.known, {"accepted": True})
+                self.assertEqual(outcome.unconfirmed, ["reaction_id"])
+                self.assertFalse(platform.responses)
+
+    async def test_invalid_emoji_and_reaction_codes_are_in_vocabulary_and_refused(self):
+        self.assertIn("feishu.invalid_emoji", feishu.VOCABULARY["verbs"]["feishu.react"]["reasons"])
+        self.assertIn("feishu.invalid_reaction", feishu.VOCABULARY["verbs"]["feishu.unreact"]["reasons"])
+        async with World(groups={"oc_group": "all"}) as w:
+            w.events.push(event("om_bad_rx", text="ping"))
+            await w.until(lambda: len(w.messages()) == 1)
+            msg_id = w.messages()[0]["message"]
+            bad_emoji = await w.member.act("feishu.react", msg_id, {"emoji": " "})
+            self.assertEqual((bad_emoji.end, bad_emoji.reason.code), (End.REFUSED, "feishu.invalid_emoji"))
+            bad_rx = await w.member.act("feishu.unreact", msg_id, {"reaction_id": " "})
+            self.assertEqual((bad_rx.end, bad_rx.reason.code), (End.REFUSED, "feishu.invalid_reaction"))
 
 
 class ChannelDeclaration(unittest.TestCase):

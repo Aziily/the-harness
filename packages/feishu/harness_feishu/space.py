@@ -20,20 +20,59 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from agent_space.space import Refused, Space, SqliteStore
+from agent_space.space import Failed, Refused, Space, SqliteStore, Uncertain
 from agent_space.util import now
 
-from .transport import DOMAINS, FeishuAPI, WebSocketEvents
+from .transport import (
+    CARD_HEADER_TEMPLATES,
+    DEFAULT_STREAM_ELEMENT_ID,
+    DOMAINS,
+    FeishuAPI,
+    WebSocketEvents,
+    build_markdown_card,
+)
 
 PAIRING_SECONDS = 3600
 OWNER_CODE_SECONDS = 600
 RECENT = 30
 DEDUP_LIMIT = 4096
+STREAM_CARD_LIMIT = 100
+CARD_TEXT_MAX = 30000
 DM_POLICIES = ("pairing", "allowlist", "open", "off")
 GROUP_MODES = ("mention", "all")
 
 TEXT = {"type": "object", "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 4500}},
         "required": ["text"], "additionalProperties": False}
+REACT = {"type": "object", "properties": {"emoji": {"type": "string", "minLength": 1, "maxLength": 64}},
+         "required": ["emoji"], "additionalProperties": False}
+UNREACT = {"type": "object", "properties": {"reaction_id": {"type": "string", "minLength": 1, "maxLength": 128}},
+           "required": ["reaction_id"], "additionalProperties": False}
+CARD = {"type": "object",
+        "properties": {
+            "markdown": {"type": "string", "minLength": 1, "maxLength": CARD_TEXT_MAX},
+            "title": {"type": "string", "maxLength": 200},
+            "template": {"type": "string", "enum": list(CARD_HEADER_TEMPLATES)},
+            "card": {"type": "object"},
+        },
+        "additionalProperties": False}
+STREAM_START = {"type": "object",
+                "properties": {
+                    "text": {"type": "string", "maxLength": CARD_TEXT_MAX},
+                    "title": {"type": "string", "maxLength": 200},
+                    "template": {"type": "string", "enum": list(CARD_HEADER_TEMPLATES)},
+                    "summary": {"type": "string", "maxLength": 200},
+                    "reply_to": {"type": "string", "minLength": 1},
+                },
+                "additionalProperties": False}
+STREAM_UPDATE = {"type": "object",
+                 "properties": {"text": {"type": "string", "maxLength": CARD_TEXT_MAX}},
+                 "required": ["text"], "additionalProperties": False}
+STREAM_FINISH = {"type": "object",
+                 "properties": {
+                     "text": {"type": "string", "maxLength": CARD_TEXT_MAX},
+                     "summary": {"type": "string", "maxLength": 200},
+                 },
+                 "additionalProperties": False}
 
 VOCABULARY = {
     "namespaces": {"feishu": {"version": "0.1.0", "line": "A Feishu/Lark account: its groups and private chats (WebSocket)"}},
@@ -43,6 +82,8 @@ VOCABULARY = {
                             "mention or all for a group."},
         "feishu.message": {"line": "A message in a chat: `from`, `name`, `text`, `addressed` (it names the account, or "
                                "is meant for it), `reply_to`."},
+        "feishu.card": {"line": "A CardKit streaming card in a chat: `card_id`, `message_id`, `chat`, `element_id`, "
+                            "`streaming`."},
     },
     "verbs": {
         "feishu.reply": {"line": "Reply to a message, in its chat, quoting it.", "object": "feishu.message", "params": TEXT,
@@ -55,6 +96,48 @@ VOCABULARY = {
                     "stale": "allow", "outcomes": ["done", "refused", "failed", "unknown"],
                     "reasons": ["feishu.unknown_chat", "feishu.auth_failed", "feishu.api_error",
                                 "feishu.delivery_unknown"]},
+        "feishu.react": {"line": "Add a Feishu emoji reaction to a message (e.g. Typing, OnIt, DONE, THUMBSUP).",
+                         "object": "feishu.message", "params": REACT, "effect": "change",
+                         "default": {"end": "refused", "reason": {"code": "feishu.unknown_message"}},
+                         "stale": "allow", "outcomes": ["done", "refused", "failed", "unknown"],
+                         "reasons": ["feishu.unknown_message", "feishu.invalid_emoji", "feishu.auth_failed",
+                                     "feishu.api_error", "feishu.delivery_unknown"]},
+        "feishu.unreact": {"line": "Remove an emoji reaction from a message by its reaction_id.",
+                           "object": "feishu.message", "params": UNREACT, "effect": "change",
+                           "default": {"end": "refused", "reason": {"code": "feishu.unknown_message"}},
+                           "stale": "allow", "outcomes": ["done", "refused", "failed"],
+                           "reasons": ["feishu.unknown_message", "feishu.invalid_reaction", "feishu.auth_failed",
+                                       "feishu.api_error", "feishu.transport"]},
+        "feishu.send_card": {"line": "Send an interactive Card JSON 2.0 message to a chat (pass `markdown` or raw `card`).",
+                             "object": "feishu.chat", "params": CARD, "effect": "send",
+                             "default": {"end": "refused", "reason": {"code": "feishu.unknown_chat"}},
+                             "stale": "allow", "outcomes": ["done", "refused", "failed", "unknown"],
+                             "reasons": ["feishu.unknown_chat", "feishu.invalid_card", "feishu.auth_failed",
+                                         "feishu.api_error", "feishu.delivery_unknown"]},
+        "feishu.reply_card": {"line": "Reply to a message with an interactive Card JSON 2.0 message (pass `markdown` or raw `card`).",
+                              "object": "feishu.message", "params": CARD, "effect": "change",
+                              "default": {"end": "refused", "reason": {"code": "feishu.unknown_message"}},
+                              "stale": "allow", "outcomes": ["done", "refused", "failed", "unknown"],
+                              "reasons": ["feishu.unknown_message", "feishu.invalid_card", "feishu.auth_failed",
+                                          "feishu.api_error", "feishu.delivery_unknown"]},
+        "feishu.stream_start": {"line": "Create and send a CardKit streaming card to a chat (optionally replying to a message).",
+                                "object": "feishu.chat", "params": STREAM_START, "effect": "send",
+                                "default": {"end": "refused", "reason": {"code": "feishu.unknown_chat"}},
+                                "stale": "allow", "outcomes": ["done", "refused", "failed", "unknown"],
+                                "reasons": ["feishu.unknown_chat", "feishu.unknown_message", "feishu.auth_failed",
+                                            "feishu.api_error", "feishu.transport", "feishu.delivery_unknown"]},
+        "feishu.stream_update": {"line": "Push the cumulative markdown text to an open CardKit streaming card.",
+                                 "object": "feishu.card", "params": STREAM_UPDATE, "effect": "change",
+                                 "default": {"end": "refused", "reason": {"code": "feishu.unknown_card"}},
+                                 "stale": "allow", "outcomes": ["done", "refused", "failed"],
+                                 "reasons": ["feishu.unknown_card", "feishu.stream_closed", "feishu.auth_failed",
+                                             "feishu.api_error", "feishu.transport"]},
+        "feishu.stream_finish": {"line": "Finalize a CardKit streaming card, optionally writing final text and disabling streaming mode.",
+                                 "object": "feishu.card", "params": STREAM_FINISH, "effect": "change",
+                                 "default": {"end": "refused", "reason": {"code": "feishu.unknown_card"}},
+                                 "stale": "allow", "outcomes": ["done", "refused", "failed", "unknown"],
+                                 "reasons": ["feishu.unknown_card", "feishu.stream_closed", "feishu.auth_failed",
+                                             "feishu.api_error", "feishu.transport", "feishu.delivery_unknown"]},
         "feishu.owner_code": {"line": "A one-time code that binds the owner's Feishu/Lark: the owner sends it to the account in "
                                   "a private message within ten minutes.", "effect": "change",
                           "default": {"end": "done"}, "stale": "allow"},
@@ -93,12 +176,25 @@ VOCABULARY = {
     "pages": {"feishu": {"line": "How to talk in Feishu/Lark",
                      "text": "Reply to the message that named you with feishu.reply(message, text), in its chat. "
                              "feishu.send(chat, text) starts a message in a chat; it counts as sending to someone and "
-                             "may need the owner's approval. A message whose outcome is unknown may have arrived: "
+                             "may need the owner's approval. Use feishu.react / feishu.unreact for emoji acknowledgements, "
+                             "feishu.send_card / feishu.reply_card for Card JSON 2.0 messages, and "
+                             "feishu.stream_start / feishu.stream_update / feishu.stream_finish for progressive CardKit "
+                             "streaming updates. A message whose outcome is unknown may have arrived: "
                              "look at the chat before sending it again."}},
 }
 
 OWNER_VERBS = ["feishu.owner_code", "feishu.pair", "feishu.unpair", "feishu.groups", "feishu.enter_group", "feishu.leave_group"]
-MEMBER_VERBS = ["feishu.reply", "feishu.send"]
+MEMBER_VERBS = [
+    "feishu.reply",
+    "feishu.send",
+    "feishu.react",
+    "feishu.unreact",
+    "feishu.send_card",
+    "feishu.reply_card",
+    "feishu.stream_start",
+    "feishu.stream_update",
+    "feishu.stream_finish",
+]
 
 # Account JSON keys, beside the validator and serializer. Credentials belong only in
 # HARNESS_FEISHU_APP_SECRET; bearer tokens belong only in the API client's memory.
@@ -112,6 +208,7 @@ CONFIG = {
     "paired": "Open IDs allowed to send private messages.",
     "pending": "Pairing codes mapped to user, name and expiry in Unix seconds.",
     "owner_codes": "One-time owner binding codes mapped to Unix expiry seconds.",
+    "ack_emoji": "Optional Feishu emoji type automatically reacted on addressed incoming messages (empty disables).",
 }
 
 
@@ -138,6 +235,12 @@ class Settings:
         self.paired = list(data.get("paired") or [])
         self.pending = dict(data.get("pending") or {})
         self.owner_codes = dict(data.get("owner_codes") or {})
+        ack_emoji = data.get("ack_emoji", "")
+        if ack_emoji is None:
+            ack_emoji = ""
+        if not isinstance(ack_emoji, str):
+            raise ValueError("ack_emoji must be a string")
+        self.ack_emoji = ack_emoji.strip()
 
     def save(self) -> None:
         if self.path is None:
@@ -240,6 +343,9 @@ class FeishuSpace:
         self._seen: set[str] = set()
         self._private: set[str] = set()
         self._group_names: dict[str, str] = {}
+        self._cards: dict[str, dict[str, Any]] = {}
+        self._card_locks: dict[str, asyncio.Lock] = {}
+        self._ack_reactions: dict[str, str | None] = {}
         self._background: set[asyncio.Task] = set()
         self._closing = False
         store = SqliteStore(str(data / "record.db")) if data else None
@@ -250,7 +356,8 @@ class FeishuSpace:
                     "roles": {
                         "owner": {"line": "The account's owner, through the host: every verb.",
                                   "verbs": ["*"], "consent": True},
-                        "member": {"line": "The agent in the chats: reply and send.", "verbs": MEMBER_VERBS},
+                        "member": {"line": "The agent in the chats: reply, send, react, cards and streaming.",
+                                   "verbs": MEMBER_VERBS},
                         "guest": {"line": "Reads only.", "verbs": []},
                     },
                     "default_role": "member", "outside": True, "grace_seconds": 300,
@@ -264,6 +371,10 @@ class FeishuSpace:
         h = self.space.handlers
         h.observe, h.admit = self._observe, self._admit
         h.verbs.update({"feishu.reply": self._reply, "feishu.send": self._send,
+                        "feishu.react": self._react, "feishu.unreact": self._unreact,
+                        "feishu.send_card": self._send_card, "feishu.reply_card": self._reply_card,
+                        "feishu.stream_start": self._stream_start, "feishu.stream_update": self._stream_update,
+                        "feishu.stream_finish": self._stream_finish,
                         "feishu.owner_code": self._owner_code, "feishu.pair": self._pair,
                         "feishu.unpair": self._unpair, "feishu.groups": self._groups,
                         "feishu.enter_group": self._enter_group, "feishu.leave_group": self._leave_group})
@@ -299,7 +410,9 @@ class FeishuSpace:
             account["error"] = self.error
         recent = [self.messages[m] for m in list(self.order)[-RECENT:]
                   if m in self.messages and self._allowed(self.messages[m]["chat"])]
-        out = {"structure": {"things": [account, *self._chats(), *recent]}, "confirmed": account["confirmed"]}
+        cards = [{k: v for k, v in card.items() if k != "sequence"}
+                 for card in self._cards.values() if self._allowed(card["chat"])]
+        out = {"structure": {"things": [account, *self._chats(), *cards, *recent]}, "confirmed": account["confirmed"]}
         if "text" in ctx.forms:
             lines = [f"[{m['chat']}] {m['name']}: {m['text']}" for m in recent]
             out["forms"] = {"text": {"media": "text/plain", "data": "\n".join(lines) or "(no messages)"}}
@@ -323,8 +436,197 @@ class FeishuSpace:
         mid = receipt["message_id"]
         self.sent_ids.append(mid)
         self.sent_count[chat] = self.sent_count.get(chat, 0) + 1
+        if reply_to:
+            self._clear_ack(reply_to)
         ctx.emit("feishu.sent", {"chat": chat, "message_id": mid, "text": text}, things=[chat])
         return {"result": {"message_id": mid, "chat": chat}}
+
+    async def _react(self, ctx):
+        message = self.messages.get(ctx.object or "")
+        if message is None or not self._allowed(message["chat"]):
+            raise Refused("feishu.unknown_message", f"no message {ctx.object} in the chats it is in")
+        emoji = ctx.args["emoji"].strip()
+        if not emoji:
+            raise Refused("feishu.invalid_emoji", "emoji must not be empty")
+        data = await self.api.add_reaction(message["message_id"], emoji)
+        reaction_id = data.get("reaction_id") if isinstance(data, dict) else None
+        if not isinstance(reaction_id, str) or not reaction_id:
+            raise Uncertain("feishu.delivery_unknown", "Feishu accepted the reaction without a reaction_id",
+                            known={"accepted": True}, unconfirmed=["reaction_id"])
+        return {"result": {"message_id": message["message_id"], "emoji": emoji, "reaction_id": reaction_id}}
+
+    async def _unreact(self, ctx):
+        message = self.messages.get(ctx.object or "")
+        if message is None or not self._allowed(message["chat"]):
+            raise Refused("feishu.unknown_message", f"no message {ctx.object} in the chats it is in")
+        reaction_id = ctx.args["reaction_id"].strip()
+        if not reaction_id:
+            raise Refused("feishu.invalid_reaction", "reaction_id must not be empty")
+        await self.api.delete_reaction(message["message_id"], reaction_id)
+        if self._ack_reactions.get(message["message_id"]) == reaction_id:
+            self._ack_reactions.pop(message["message_id"], None)
+        return {"result": {"message_id": message["message_id"], "reaction_id": reaction_id}}
+
+    def _resolve_card(self, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        has_card = "card" in args
+        has_markdown = "markdown" in args
+        if has_card == has_markdown:
+            raise Refused("feishu.invalid_card", "pass either markdown or card, not both")
+        if has_card:
+            card = args["card"]
+            if not isinstance(card, dict) or not card:
+                raise Refused("feishu.invalid_card", "card must be a non-empty JSON object")
+            return card, str(args.get("title") or "[card]")
+        card = build_markdown_card(
+            args["markdown"],
+            title=args.get("title"),
+            template=args.get("template", "blue"),
+        )
+        return card, args["markdown"]
+
+    async def _deliver_card(self, ctx, chat: str, card: dict[str, Any], summary_text: str, *,
+                            reply_to=None, in_thread=False):
+        receipt = await self.api.send_card(chat, card, reply_to=reply_to, in_thread=in_thread)
+        mid = receipt["message_id"]
+        self.sent_ids.append(mid)
+        self.sent_count[chat] = self.sent_count.get(chat, 0) + 1
+        if reply_to:
+            self._clear_ack(reply_to)
+        ctx.emit("feishu.sent", {"chat": chat, "message_id": mid, "text": summary_text, "msg_type": "interactive"},
+                 things=[chat])
+        return {"result": {"message_id": mid, "chat": chat}}
+
+    async def _send_card(self, ctx):
+        chat = ctx.object or ""
+        if not self._allowed(chat):
+            raise Refused("feishu.unknown_chat", f"{chat} is not a chat the account is in")
+        card, summary_text = self._resolve_card(ctx.args)
+        return await self._deliver_card(ctx, chat, card, summary_text)
+
+    async def _reply_card(self, ctx):
+        message = self.messages.get(ctx.object or "")
+        if message is None or not self._allowed(message["chat"]):
+            raise Refused("feishu.unknown_message", f"no message {ctx.object} in the chats it is in")
+        card, summary_text = self._resolve_card(ctx.args)
+        return await self._deliver_card(ctx, message["chat"], card, summary_text,
+                                        reply_to=message["message_id"], in_thread=bool(message.get("thread_id")))
+
+    def _register_card(self, card_id: str, message_id: str, chat: str, element_id: str) -> str:
+        key = f"card:{card_id}"
+        self._cards[key] = {
+            "id": key,
+            "type": "feishu.card",
+            "card_id": card_id,
+            "message_id": message_id,
+            "chat": chat,
+            "element_id": element_id,
+            "streaming": True,
+            "sequence": 0,
+        }
+        self._card_locks[key] = asyncio.Lock()
+        while len(self._cards) > STREAM_CARD_LIMIT:
+            evict = next((k for k, v in self._cards.items() if not v["streaming"]), None)
+            if evict is None:
+                break
+            self._cards.pop(evict, None)
+            self._card_locks.pop(evict, None)
+        return key
+
+    async def _stream_start(self, ctx):
+        chat = ctx.object or ""
+        if not self._allowed(chat):
+            raise Refused("feishu.unknown_chat", f"{chat} is not a chat the account is in")
+        reply_mid = None
+        in_thread = False
+        reply_to = ctx.args.get("reply_to")
+        if reply_to:
+            msg_key = reply_to if reply_to.startswith("msg:") else f"msg:{reply_to}"
+            message = self.messages.get(msg_key)
+            if message is None or message["chat"] != chat:
+                raise Refused("feishu.unknown_message", f"no message {reply_to} in {chat}")
+            reply_mid = message["message_id"]
+            in_thread = bool(message.get("thread_id"))
+        initial_text = ctx.args.get("text", "")
+        card = build_markdown_card(
+            initial_text,
+            title=ctx.args.get("title"),
+            template=ctx.args.get("template", "blue"),
+            streaming=True,
+            element_id=DEFAULT_STREAM_ELEMENT_ID,
+            summary=ctx.args.get("summary"),
+        )
+        created = await self.api.create_card(card)
+        card_id = created["card_id"]
+        receipt = await self.api.send_card(
+            chat,
+            {"type": "card", "data": {"card_id": card_id}},
+            reply_to=reply_mid,
+            in_thread=in_thread,
+        )
+        mid = receipt["message_id"]
+        self.sent_ids.append(mid)
+        self.sent_count[chat] = self.sent_count.get(chat, 0) + 1
+        if reply_mid:
+            self._clear_ack(reply_mid)
+        card_key = self._register_card(card_id, mid, chat, DEFAULT_STREAM_ELEMENT_ID)
+        ctx.emit("feishu.sent", {"chat": chat, "message_id": mid, "card_id": card_id,
+                                 "text": initial_text, "msg_type": "interactive"},
+                 things=[chat, card_key])
+        return {"result": {"card": card_key, "card_id": card_id, "message_id": mid,
+                           "chat": chat, "element_id": DEFAULT_STREAM_ELEMENT_ID}}
+
+    async def _stream_update(self, ctx):
+        card_key = ctx.object or ""
+        state = self._cards.get(card_key)
+        if state is None or not self._allowed(state["chat"]):
+            raise Refused("feishu.unknown_card", f"no streaming card {card_key} in the chats it is in")
+        async with self._card_locks[card_key]:
+            if not state["streaming"]:
+                raise Refused("feishu.stream_closed", f"streaming card {card_key} is already finished")
+            state["sequence"] += 1
+            seq = state["sequence"]
+            await self.api.update_card_content(state["card_id"], state["element_id"], ctx.args["text"], sequence=seq)
+            return {"result": {"card": card_key, "card_id": state["card_id"], "sequence": seq}}
+
+    async def _stream_finish(self, ctx):
+        card_key = ctx.object or ""
+        state = self._cards.get(card_key)
+        if state is None or not self._allowed(state["chat"]):
+            raise Refused("feishu.unknown_card", f"no streaming card {card_key} in the chats it is in")
+        async with self._card_locks[card_key]:
+            if not state["streaming"]:
+                raise Refused("feishu.stream_closed", f"streaming card {card_key} is already finished")
+            effects: list[dict[str, Any]] = []
+            if "text" in ctx.args:
+                state["sequence"] += 1
+                content_seq = state["sequence"]
+                await self.api.update_card_content(state["card_id"], state["element_id"],
+                                                   ctx.args["text"], sequence=content_seq)
+                effects.append({
+                    "kind": "content_updated",
+                    "card": card_key,
+                    "card_id": state["card_id"],
+                    "element_id": state["element_id"],
+                    "sequence": content_seq,
+                })
+            config: dict[str, Any] = {"streaming_mode": False}
+            if "summary" in ctx.args:
+                config["summary"] = {"content": ctx.args["summary"]}
+            state["sequence"] += 1
+            seq = state["sequence"]
+            try:
+                await self.api.update_card_settings(state["card_id"], {"config": config}, sequence=seq)
+            except Failed as error:
+                if effects:
+                    raise Failed(error.code, error.text, effects=[*effects, *error.effects], data=error.data) from None
+                raise
+            except Uncertain as error:
+                if effects:
+                    raise Uncertain(error.code, error.text, known=error.known,
+                                    unconfirmed=error.unconfirmed, effects=[*effects, *error.effects]) from None
+                raise
+            state["streaming"] = False
+            return {"result": {"card": card_key, "card_id": state["card_id"], "sequence": seq, "streaming": False}}
 
     def _owner_code(self, ctx):
         code = f"{secrets.randbelow(10 ** 6):06d}"
@@ -463,6 +765,32 @@ class FeishuSpace:
                                            "message": thing["id"], "named": named, "addressed": addressed,
                                            "owner": user == self.settings.owner},
                         things=[thing["id"], chat], source="outside")
+        if addressed and self.settings.ack_emoji:
+            self._ack_reactions[mid] = None
+            while len(self._ack_reactions) > self.order.maxlen:
+                self._ack_reactions.pop(next(iter(self._ack_reactions)))
+            self._spawn(self._auto_ack(mid, self.settings.ack_emoji))
+
+    async def _auto_ack(self, message_id: str, emoji: str) -> None:
+        try:
+            data = await self.api.add_reaction(message_id, emoji)
+        except Exception:
+            if self._ack_reactions.get(message_id) is None:
+                self._ack_reactions.pop(message_id, None)
+            raise
+        reaction_id = data.get("reaction_id")
+        if not isinstance(reaction_id, str) or not reaction_id:
+            self._ack_reactions.pop(message_id, None)
+            return
+        if message_id not in self._ack_reactions:
+            await self.api.delete_reaction(message_id, reaction_id)
+            return
+        self._ack_reactions[message_id] = reaction_id
+
+    def _clear_ack(self, message_id: str) -> None:
+        reaction_id = self._ack_reactions.pop(message_id, None)
+        if isinstance(reaction_id, str) and reaction_id:
+            self._spawn(self.api.delete_reaction(message_id, reaction_id))
 
     def _spawn(self, coro) -> None:
         async def notify():
@@ -525,6 +853,7 @@ def main(argv=None) -> int:
     parser.add_argument("--init", action="store_true", help="write --config with --identity and --dm and exit")
     parser.add_argument("--identity", help="the identity this account belongs to (with --init)")
     parser.add_argument("--dm", choices=DM_POLICIES, default="pairing", help="the private-chat policy (with --init)")
+    parser.add_argument("--ack-emoji", help="optional Feishu emoji type for automatic ACK reactions on addressed messages")
     args = parser.parse_args(argv)
     try:
         settings = Settings(Path(args.config) if args.config else None)
@@ -532,6 +861,8 @@ def main(argv=None) -> int:
         parser.error(str(error))
     settings.app_id = args.app_id or settings.app_id
     settings.domain = args.domain or settings.domain
+    if args.ack_emoji is not None:
+        settings.ack_emoji = args.ack_emoji.strip()
     if args.init:
         if not args.config:
             parser.error("--init needs --config")
