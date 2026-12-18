@@ -45,11 +45,12 @@ workspace, or the windows handed over): two models acting on one embodiment at t
 time is not supported.
 """
 
-from copy import copy
+from copy import copy, deepcopy
 from pathlib import Path
 import threading
 import time
 
+from harness import access as access_mod
 from harness.runtime.status import live
 
 
@@ -228,6 +229,10 @@ class Agents:
         task = " ".join(str(task or "").split()) if task is not None else ""
         if not task:
             raise ValueError("say what the sub-agent is to do")
+        parent_rt = getattr(getattr(parent, "config", None), "runtime", None) or {}
+        parent_access = parent_rt.get("access") if isinstance(parent_rt.get("access"), dict) else None
+        if parent_access is not None and not access_mod.allows_capability(parent_access, "subagents"):
+            raise ValueError("sub-agents are disabled by this identity's access policy")
         depth = parent.depth + 1
         if depth > self.max_depth:
             raise ValueError(f"agents at depth {parent.depth} cannot start sub-agents (the nesting depth setting is "
@@ -245,6 +250,8 @@ class Agents:
             raise ValueError(self.place.why_not if not self.place.kinds else
                              f"this session's workspace ({kind or 'its own worker'}) is not one sub-agents can get "
                              f"here ({', '.join(self.place.kinds)})")
+        if parent_access is not None and kind is not None and not access_mod.allows_environment_kind(parent_access, kind):
+            raise ValueError(f"workspace kind {kind!r} is disabled by this identity's access policy")
         budget = self._budget(parent, _clean_budget(budget))
         session = (parent.identity or {}).get("session")
         windows = []
@@ -275,6 +282,12 @@ class Agents:
                 approvals = parent.config.runtime.get("approvals")
                 if approvals:
                     config.runtime["approvals"] = dict(approvals)
+                if parent_access is not None:
+                    config.runtime["access"] = deepcopy(access_mod.normalize_access(parent_access))
+                    if not access_mod.allows_capability(parent_access, "web_search"):
+                        config.runtime["search"] = None
+                    if not access_mod.allows_capability(parent_access, "desktop"):
+                        config.runtime["physical"] = {"level": "never"}
                 config.environment = dict(config.environment)
                 config.max_model_calls = budget["calls"]
                 config.max_cost_usd = budget["cost"]

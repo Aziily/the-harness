@@ -22,12 +22,13 @@ import * as safety from './pages/safety.js'
 import * as integrations from './pages/integrations.js'
 import * as about from './pages/about.js'
 import * as profile from './pages/profile.js'
+import * as access from './pages/access.js'
 import * as budget from './pages/budget.js'
 import * as usage from './pages/usage.js'
 import * as channels from './pages/channels.js'
 import * as learned from './pages/learned.js'
 
-const PAGES = { general, model, safety, integrations, about, profile, budget, usage, channels, learned }
+const PAGES = { general, model, safety, integrations, about, profile, access, budget, usage, channels, learned }
 
 // What the pages read, by request; kept while the window is open.
 const seen = new Map()

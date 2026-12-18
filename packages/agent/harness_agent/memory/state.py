@@ -50,6 +50,45 @@ from harness_agent.safety import keys
 
 _log = logging.getLogger(__name__)
 
+_ACCESS_LOCK_GUARD = threading.Lock()
+_ACCESS_DIR_LOCKS: dict[str, threading.RLock] = {}
+_ACCESS_LOCK_DEPTH = threading.local()
+
+
+@contextlib.contextmanager
+def access_policy_lock(ident):
+    """Re-entrant per-identity lock serializing `[access]` policy read-modify-write across
+    threads and processes (shared by `/api/agent/access`, `/api/agent/settings`, and migration)."""
+    directory = ident.directory if hasattr(ident, "directory") else ident
+    resolved = Path(directory).expanduser().resolve()
+    key = str(resolved)
+    with _ACCESS_LOCK_GUARD:
+        rlock = _ACCESS_DIR_LOCKS.get(key)
+        if rlock is None:
+            rlock = threading.RLock()
+            _ACCESS_DIR_LOCKS[key] = rlock
+    depths = getattr(_ACCESS_LOCK_DEPTH, "depths", None)
+    if depths is None:
+        depths = {}
+        _ACCESS_LOCK_DEPTH.depths = depths
+    with rlock:
+        depth = depths.get(key, 0)
+        depths[key] = depth + 1
+        try:
+            if depth == 0:
+                resolved.mkdir(parents=True, exist_ok=True)
+                with file_lock(resolved / ".access-policy.lock"):
+                    yield
+            else:
+                yield
+        finally:
+            rem = depths.get(key, 1) - 1
+            if rem <= 0:
+                depths.pop(key, None)
+            else:
+                depths[key] = rem
+
+
 FORMAT = 2
 # learning.admission's level that only an identity has: as each environment says.
 OWN_ADMISSION = "by_environment"
@@ -4848,6 +4887,34 @@ class Identity:
         own[name] = values
         atomic_write(self.directory / "settings.toml", toml_dumps(own))
 
+    def access_policy(self) -> dict:
+        """Per-identity capability access policy SSOT, validated through `check_setting`."""
+        from harness.sdk import access as access_mod, check_setting
+
+        raw = self.settings_section("access")
+        if not isinstance(raw, dict):
+            return access_mod.normalize_access(None)
+        validated: dict = {}
+        for key in ("mode", "mcp", "skills", "capabilities"):
+            if key in raw:
+                try:
+                    validated[key] = check_setting("access", key, raw[key])
+                except ValueError:
+                    pass
+        return access_mod.normalize_access(validated)
+
+    def set_access_policy(self, policy: dict) -> dict:
+        """Validate via `check_setting` and persist this identity's capability access policy."""
+        from harness.sdk import access as access_mod, check_setting
+
+        normalized = access_mod.normalize_access(policy)
+        checked = {
+            key: check_setting("access", key, normalized[key])
+            for key in ("mode", "mcp", "skills", "capabilities")
+        }
+        self.set_section("access", checked)
+        return checked
+
     def account(self):
         """Its spending account, with today's limits from its settings."""
         from harness.sdk import spending
@@ -5021,7 +5088,7 @@ def write_persona_md(directory: Path, filename: str, text: str) -> None:
 
 
 def create(name, *, display=None, source=None, card=None, root=None, clone=None, settings=None,
-           soul=None, user=None, avatar_preset=None, avatar_bytes=None) -> Identity:
+           soul=None, user=None, avatar_preset=None, avatar_bytes=None, access_mode=None) -> Identity:
     """A new identity `name`: display name `display`, optionally cloned from `source`
     (`clone` toggles {persona, skills, memory}; default copies persona + skills, not memory),
     or from a character `card`, with optional initial identity-scoped `settings`, `soul`,
@@ -5089,9 +5156,19 @@ def create(name, *, display=None, source=None, card=None, root=None, clone=None,
                 if isinstance(index, dict):
                     save(identity.library / "index.json", {key: value for key, value in index.items()
                                                             if str(key).startswith(("skills/", "reactive/"))})
+                try:
+                    origin_access = Identity(source, root=root, create=False).settings_section("access")
+                    if origin_access:
+                        identity.set_access_policy(origin_access)
+                except Exception:
+                    pass
             if clone_opts["memory"] and (origin / "memory").is_dir():
                 shutil.copytree(origin / "memory", identity.directory / "memory", dirs_exist_ok=True)
                 identity._index(identity._entries())
+        if access_mode is not None and str(access_mode).strip():
+            cur_access = identity.access_policy()
+            cur_access["mode"] = "selected" if str(access_mode).strip().lower() == "selected" else "all"
+            identity.set_access_policy(cur_access)
         if card is not None:
             identity.apply_card(card)
         if soul is not None and str(soul).strip():

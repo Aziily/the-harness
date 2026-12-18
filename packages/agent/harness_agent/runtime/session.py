@@ -3263,11 +3263,19 @@ class Session:
         out: dict = {"life": self._life_tools()}
         target_run = run if run is not None else self._task_run
         acquirer = getattr(target_run, "browser_acquirer", None) if target_run is not None else None
+        browser_allowed = True
+        try:
+            from harness.sdk import access as access_mod
+
+            browser_allowed = access_mod.allows_capability(self.identity.access_policy(), "browser")
+        except Exception:
+            browser_allowed = True
         if (
             not self._is_worker()
             and not self._is_maintenance()
             and self.authority != "other"
             and not self._is_shared_room()
+            and browser_allowed
             and callable(acquirer)
         ):
             from harness.sdk import environment_tools

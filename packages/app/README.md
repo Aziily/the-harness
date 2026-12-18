@@ -23,7 +23,7 @@ desktop shell (`shell/`, a Tauri window) is installed, it opens the shell's wind
 | Calendar | Day, week, month, year, and schedule views of agent activity, refusals, sleep windows, and scheduled events |
 | Commons | Local multi-agent rooms and shared files (`Rooms`), passive creations (`Showcase`), and RSS/Atom/JSON/webpage subscriptions (`Feeds`) |
 | Customizations | Two-pane workbench for `Skills`, `Rules`, `Memory`, `Behavior Tree` (with 0-LLM dry-run simulator), `MCP & Connectors`, and `Packages` |
-| Settings | SSOT `CATALOG_PAGES` split into **Global** (`General`, `Models & Providers`, `Safety & Defaults`, `Integrations`, `Data & About`) and **Ghost Bot** (`Profile & Persona`, `Budget & Autonomy`, `Usage`, `Channels & Sources`, `Learning & Memory`), with live cross-page search |
+| Settings | SSOT `CATALOG_PAGES` split into **Global** (`General`, `Models & Providers`, `Safety & Defaults`, `Integrations`, `Data & About`) and **Ghost Bot** (`Profile & Persona`, `Budget & Autonomy`, `Usage`, `Channels & Sources`, `Tools & Access`, `Learning & Memory`), with live cross-page search |
 | Ghost Bot wizard | Switch, import from OpenClaw or Hermes, or create/onboard via the 3-step progressive-disclosure wizard (identity & limits, model provider, channels) |
 
 The desktop shell raises system notifications from `/api/agent/notifications` (approvals, the

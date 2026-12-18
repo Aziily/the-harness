@@ -862,6 +862,7 @@ class SettingsTests(Driven):
 
         self.assertNotIn("Not Hermes's /learn", COMMANDS["learn"].note)
         self.assertIn("rules", COMMANDS)
+        self.assertIn("access", COMMANDS)
         self.assertIn("customizations", COMMANDS)
 
         class Wave2Host(Host):
@@ -1016,6 +1017,46 @@ class SettingsTests(Driven):
         release.set()
         await asyncio.sleep(0.15)
         self.assertEqual(invalidated, [])
+
+    async def test_config_access_boolean_rejects_invalid_strings(self):
+        from unittest import mock
+        from harness.tui.commands import Commands
+
+        posted = []
+        problems = []
+        notes = []
+
+        class _FakeClient:
+            def __init__(self, host, ident_id):
+                self.host = host
+                self.ident_id = ident_id
+
+            def post(self, path, payload):
+                posted.append((path, payload))
+                return {"ok": True}
+
+        cmd = Commands.__new__(Commands)
+        cmd._agent_mode = lambda: True
+        cmd.host = object()
+        cmd.identity = {"id": "default"}
+        cmd.conversation = None
+        cmd.problem = lambda err: problems.append(str(err))
+        cmd.note = lambda msg, *a, **k: notes.append(msg)
+        cmd._read_settings = lambda: None
+
+        with mock.patch("harness.tui.commands.life.Client", _FakeClient):
+            cmd.do_config("access.capability.desktop=flase")
+            cmd.do_config("access.capability.desktop=maybe")
+            cmd.do_config("access.capability.desktop=false")
+            cmd.do_config("access.capability.desktop=on")
+        self.assertEqual(len(problems), 2)
+        self.assertEqual(
+            posted,
+            [
+                ("settings", {"key": "access.capability.desktop", "value": False}),
+                ("settings", {"key": "access.capability.desktop", "value": True}),
+            ],
+        )
 
 
 if __name__ == "__main__":

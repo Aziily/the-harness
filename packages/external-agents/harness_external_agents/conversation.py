@@ -59,7 +59,12 @@ from .codex_config import (
     resolve_codex_home,
     resolve_harness_instructions_max_bytes,
 )
-from .tool_bridge import ConnectorBridgeServer, HostToolServer, session_meta
+from .tool_bridge import (
+    ConnectorBridgeServer,
+    HostToolServer,
+    access_disallowed_builtin_tools,
+    session_meta,
+)
 
 CONVERSATION_FILE = "conversation.json"
 MAX_INLINE_ATTACHMENT_BYTES = 4 * 1024 * 1024
@@ -1089,6 +1094,20 @@ class AcpConversationRun:
                     self._reply_permission(identifier, reject_id)
                 return
 
+            access_refusal = self._access_policy_refusal(tool)
+            if access_refusal:
+                with self._lock:
+                    self._turn_refusals.append(
+                        {
+                            "id": str(tool.get("toolCallId") or identifier),
+                            "target": self._tool_refusal_target(tool, "ACP tool"),
+                            "effect": "",
+                            "reason": access_refusal,
+                        }
+                    )
+                self._reply_permission(identifier, reject_id)
+                return
+
             raw_input = tool.get("rawInput")
             norm_input = _extract_canonical_input(raw_input) if isinstance(raw_input, dict) else raw_input
             tool_summary = str(norm_input.get("toolSummary") or "").strip() if isinstance(norm_input, dict) else ""
@@ -1239,6 +1258,117 @@ class AcpConversationRun:
             hook_session.close()
         return status
 
+    def _access_policy(self) -> dict | None:
+        rt = getattr(getattr(self, "config", None), "runtime", None)
+        pol = rt.get("access") if isinstance(rt, dict) else None
+        return pol if isinstance(pol, dict) else None
+
+    def _access_disallowed_builtin_tools(self) -> tuple[str, ...]:
+        return access_disallowed_builtin_tools(self._access_policy())
+
+    _ACCESS_WEB_TOOL_NAMES = frozenset({
+        "websearch",
+        "webfetch",
+        "web_search",
+        "web_fetch",
+        "search_web",
+        "fetch_web",
+        "fetch_url",
+        "read_url_content",
+        "google_web_search",
+        "internet_search",
+        "online_search",
+    })
+    _ACCESS_SUBAGENT_TOOL_NAMES = frozenset({
+        "agent",
+        "task",
+        "subagent",
+        "subagents",
+        "sub_agent",
+        "invoke_subagent",
+        "spawn_agent",
+        "delegate",
+        "delegate_task",
+    })
+    _ACCESS_LOCAL_TOOL_KINDS = frozenset({"read", "edit", "write", "delete", "move", "execute"})
+
+    @staticmethod
+    def _normalize_access_tool_token(raw: Any) -> tuple[str, str]:
+        text = str(raw or "").strip().lower()
+        if not text:
+            return "", ""
+        for prefix in ("default_api:", "functions.", "tools.", "run mcp tool ", "mcp tool ", "run ", "call ", "tool "):
+            if text.startswith(prefix):
+                text = text[len(prefix):].strip()
+                break
+        snake = re.sub(r"[^a-z0-9_]+", "_", text).strip("_")
+        compact = re.sub(r"[^a-z0-9]+", "", text)
+        return snake, compact
+
+    def _access_policy_refusal(self, tool: dict) -> str | None:
+        disallowed = self._access_disallowed_builtin_tools()
+        if not disallowed:
+            return None
+        block_web = "WebSearch" in disallowed or "WebFetch" in disallowed
+        block_sub = "Agent" in disallowed or "Task" in disallowed
+        kind = str(tool.get("kind") or "").strip().lower()
+        if block_web and kind == "fetch":
+            return "web search is disabled by this identity's access policy"
+        if block_sub and kind in ("agent", "subagent", "delegate"):
+            return "sub-agents are disabled by this identity's access policy"
+
+        raw_input = tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {}
+        explicit_candidates: list[str] = []
+        for field in (
+            tool.get("name"),
+            tool.get("tool"),
+            raw_input.get("toolName"),
+            raw_input.get("ToolName"),
+        ):
+            if isinstance(field, str) and field.strip():
+                explicit_candidates.append(field.strip())
+
+        is_local_kind = kind in self._ACCESS_LOCAL_TOOL_KINDS
+        title = str(tool.get("title") or "").strip()
+        if title:
+            stripped = title
+            for prefix in ("Run MCP Tool ", "run mcp tool ", "MCP Tool ", "mcp tool ", "Run ", "run ", "Call ", "call ", "Tool ", "tool "):
+                if stripped.startswith(prefix):
+                    stripped = stripped[len(prefix):].strip()
+                    break
+            head_match = re.match(r"^([A-Za-z0-9_.:-]+)", stripped)
+            if head_match:
+                head = head_match.group(1).rstrip(":")
+                if head:
+                    explicit_candidates.append(head)
+            for sep in (":", "("):
+                if sep in stripped:
+                    lead = stripped.split(sep, 1)[0].strip()
+                    if lead and len(lead.split()) <= 3:
+                        explicit_candidates.append(lead)
+
+        for cand in explicit_candidates:
+            snake, compact = self._normalize_access_tool_token(cand)
+            if block_web and (
+                snake in self._ACCESS_WEB_TOOL_NAMES
+                or compact in self._ACCESS_WEB_TOOL_NAMES
+                or (snake == "fetch" and not is_local_kind)
+            ):
+                return "web search is disabled by this identity's access policy"
+            if block_sub and (
+                snake in self._ACCESS_SUBAGENT_TOOL_NAMES
+                or compact in self._ACCESS_SUBAGENT_TOOL_NAMES
+            ):
+                return "sub-agents are disabled by this identity's access policy"
+
+        if title and not is_local_kind and not tool.get("locations"):
+            spaced = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+            if block_web and any(phrase in spaced for phrase in ("web search", "web fetch", "fetch url", "read url")):
+                return "web search is disabled by this identity's access policy"
+            if block_sub and any(phrase in spaced for phrase in ("subagent", "sub agent", "spawn agent", "delegate task")):
+                return "sub-agents are disabled by this identity's access policy"
+        return None
+
     def _session_meta(self) -> dict[str, Any]:
         """Vendor-scoped ACP `_meta` options for session creation/resumption.
 
@@ -1262,13 +1392,15 @@ class AcpConversationRun:
             if claude_settings
             else None
         )
+        disallowed = self._access_disallowed_builtin_tools()
         if self._tool_server is None:
             if self._is_restricted_session():
-                return session_meta(self.agent, (), restrict_builtin_tools=True)
-            if claude_settings:
+                return session_meta(self.agent, (), restrict_builtin_tools=True, disallowed_tools=disallowed)
+            if claude_settings or disallowed:
                 return session_meta(
                     self.agent,
                     (),
+                    disallowed_tools=disallowed,
                     claude_settings=claude_settings,
                     claude_env=claude_env,
                 )
@@ -1279,10 +1411,12 @@ class AcpConversationRun:
                 self.agent,
                 sorted(OTHER_AUTHORITY_HOST_TOOLS & registered.keys()),
                 restrict_builtin_tools=True,
+                disallowed_tools=disallowed,
             )
         return session_meta(
             self.agent,
             ("*",),
+            disallowed_tools=disallowed,
             claude_settings=claude_settings,
             claude_env=claude_env,
         )
@@ -1294,6 +1428,7 @@ class AcpConversationRun:
             or self._host_tools
             or self.workspace_tools
             or self.mcp_servers
+            or self._access_disallowed_builtin_tools()
             or self._should_enable_bt_hooks()
             or self._bt_hook_session is not None
         )
@@ -1316,6 +1451,7 @@ class AcpConversationRun:
             self._host_tools
             or self.workspace_tools
             or self.mcp_servers
+            or self._access_disallowed_builtin_tools()
             or self._should_enable_bt_hooks()
             or self._bt_hook_session is not None
         ):

@@ -13,7 +13,7 @@ import os
 from types import SimpleNamespace
 from urllib.parse import quote
 
-from .. import model_list
+from .. import access as access_mod, model_list
 from ..core import format as formats
 from ..settings import CATALOG_PAGES, page_of as _catalog_page_of, resolve_page as _catalog_resolve_page
 from . import views
@@ -41,6 +41,10 @@ LEGACY_PAGE_ALIASES = {
     "profile": "profile",
     "profile & persona": "profile",
     "data": "profile",
+    "access": "access",
+    "tools & access": "access",
+    "capabilities": "access",
+    "tools": "access",
     "budget": "budget",
     "budget & autonomy": "budget",
     "usage": "usage",
@@ -1143,6 +1147,68 @@ async def config_view(directory, client=None, pages=None, title="Settings", host
                         "page": "budget",
                         "shown": True,
                     }
+                try:
+                    access_snap = await asyncio.to_thread(
+                        resolved_host.get,
+                        f"/api/agent/access?identity={quote(str(active_identity), safe='')}",
+                    )
+                except Exception:  # noqa: BLE001
+                    access_snap = None
+                if isinstance(access_snap, dict) and isinstance(access_snap.get("access"), dict):
+                    pol = access_mod.normalize_access(access_snap.get("access"))
+                    own["access.mode"] = pol["mode"]
+                    # `access.mode` schema already comes from settings.described() SSOT;
+                    # per-capability and per-item toggles derive from `access_mod.CAPABILITY_SPECS`.
+                    for spec in access_mod.CAPABILITY_SPECS:
+                        cap_id = spec["id"]
+                        cap_key = f"capability.{cap_id}"
+                        cap_full = spec["key"]
+                        own[cap_full] = access_mod.allows_capability(pol, cap_id)
+                        schema.setdefault("access", {})[cap_key] = {
+                            "name": cap_full,
+                            "title": dict(spec["title"]),
+                            "about": {"en": "", "zh": ""},
+                            "type": "bool",
+                            "default": True,
+                            "scope": "identity",
+                            "page": "access",
+                            "shown": True,
+                        }
+                    for srv in access_snap.get("mcp_servers") or ():
+                        sname = str(srv.get("name") or "").strip()
+                        if not sname:
+                            continue
+                        label = str(srv.get("title") or sname)
+                        mkey = f"mcp.{sname}"
+                        mfull = f"access.{mkey}"
+                        own[mfull] = bool(srv.get("enabled", True)) and access_mod.allows_item(pol, "mcp", sname)
+                        schema.setdefault("access", {})[mkey] = {
+                            "name": mfull,
+                            "title": {"en": f"MCP · {label}", "zh": f"MCP · {label}"},
+                            "about": {"en": "", "zh": ""},
+                            "type": "bool",
+                            "default": True,
+                            "scope": "identity",
+                            "page": "access",
+                            "shown": True,
+                        }
+                    for sk in access_snap.get("global_skills") or ():
+                        sname = str(sk.get("name") or "").strip()
+                        if not sname or sk.get("locked"):
+                            continue
+                        skey = f"skill.{sname}"
+                        sfull = f"access.{skey}"
+                        own[sfull] = bool(sk.get("on", True)) and access_mod.allows_item(pol, "skills", sname)
+                        schema.setdefault("access", {})[skey] = {
+                            "name": sfull,
+                            "title": {"en": f"Skill · {sname}", "zh": f"技能 · {sname}"},
+                            "about": {"en": "", "zh": ""},
+                            "type": "bool",
+                            "default": True,
+                            "scope": "identity",
+                            "page": "access",
+                            "shown": True,
+                        }
             except Exception:
                 own = None
         elif client is not None:

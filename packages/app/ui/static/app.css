@@ -967,6 +967,13 @@ button.sb:hover, button.sb[aria-expanded="true"] { color: var(--ar-fg); backgrou
 .pg-settings nav button.on { color: var(--ar-fg); background: var(--ar-raise); font-weight: 500; }
 .pg-settings .pane, .cu-page { flex: 1; min-width: 0; min-height: 0; padding: 24px 36px 40px; overflow-y: auto; overflow-x: hidden; }
 .pg-settings .pane > *, .cu-page > * { max-width: 980px; }
+
+/* Bidirectional per-bot access dropdown pill (MCP & Skills) */
+.ba-pill { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: var(--r-pill, 999px); border: 1px solid var(--ar-line); background: var(--ar-surface); color: var(--ar-fg); font: 500 11.5px var(--ar-body); white-space: nowrap; cursor: pointer; flex: none; }
+.ba-pill:hover:not(:disabled) { border-color: var(--ar-accent); background: var(--ar-raise); }
+.ba-pill.is-none { color: var(--ar-muted); }
+.ba-pill:disabled { opacity: .45; cursor: not-allowed; }
+.ba-pill .ba-lbl { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
 .pg-settings .lt { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; font: 500 20px var(--ar-display); }
 .pg-settings .lt h2 { margin: 0; font: inherit; }
 .pg-settings .lt-opt { margin-left: auto; display: inline-flex; align-items: center; }

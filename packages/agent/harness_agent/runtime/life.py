@@ -306,6 +306,7 @@ class Life(
         self.workers = {}
         self.sessions = {}
         self.busy = set()
+        self._stale_access_sessions: set[str] = set()
         self.bodies = {}                       # single-body place -> lock
         self.closing = threading.Event()
         self.alive = False
@@ -2861,6 +2862,30 @@ class Life(
                 pass
         return self._route(chat, event)
 
+    def invalidate_sessions_for_access(self) -> None:
+        """Close idle warm sessions under `self._ready` and mark busy sessions stale so they
+        are closed and rebuilt as soon as their current turn settles."""
+        to_close = []
+        with self._ready:
+            stale = getattr(self, "_stale_access_sessions", None)
+            if stale is None:
+                stale = set()
+                self._stale_access_sessions = stale
+            settling = getattr(self, "_settling", ())
+            for cid in list(self.sessions.keys()):
+                if cid in self.busy or cid in settling:
+                    stale.add(cid)
+                    continue
+                stale.discard(cid)
+                sess = self.sessions.pop(cid, None)
+                if sess is not None:
+                    to_close.append(sess)
+        for sess in to_close:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
     def notify_model_changed(
         self,
         chat: str,
@@ -3430,7 +3455,18 @@ class Life(
         return lambda request: self._mediate_approval(chat, row, request)
 
     def _session(self, chat):
-        session = self.sessions.get(chat)
+        stale_sess = None
+        with self._ready:
+            stale = getattr(self, "_stale_access_sessions", None)
+            if stale and chat in stale and chat not in self.busy:
+                stale.discard(chat)
+                stale_sess = self.sessions.pop(chat, None)
+            session = self.sessions.get(chat)
+        if stale_sess is not None:
+            try:
+                stale_sess.close()
+            except Exception:
+                pass
         if session is None:
             meta = self.chats.meta(chat)
             row = self.places.get(meta.get("place")).row if meta.get("place") in self.places else None
@@ -3895,8 +3931,18 @@ class Life(
                 try:
                     self._live(chat, None, None)
                     self._forget(job)
+                    stale_sess = None
                     with self._ready:
                         self.busy.discard(chat)
+                        stale = getattr(self, "_stale_access_sessions", None)
+                        if stale and chat in stale:
+                            stale.discard(chat)
+                            stale_sess = self.sessions.pop(chat, None)
+                    if stale_sess is not None:
+                        try:
+                            stale_sess.close()
+                        except Exception:
+                            pass
                     if acquired_body:
                         body.release()
                     self._over(chat, job, notify=False)
@@ -5606,6 +5652,14 @@ class Service:
                     extra_rt["granted"] = ["*"]
                 allow_envs = (mode != "plan")
                 allow_agents = (mode != "plan")
+            from harness.sdk import access as access_mod
+
+            access_pol = identity.access_policy() if hasattr(identity, "access_policy") else access_mod.normalize_access(None)
+            if not access_mod.allows_environment_kind(access_pol, workspace):
+                workspace, folder, ssh_spec = "none", None, None
+                extra_rt.pop("physical", None)
+                extra_rt.pop("privacy", None)
+            allow_agents = bool(allow_agents and access_mod.allows_capability(access_pol, "subagents"))
             lmode = str((identity.effective() or {}).get("learning.mode")
                         or (identity.settings_section("learning") or {}).get("mode", "on"))
             library = None if lmode == "off" else {
@@ -5620,7 +5674,7 @@ class Service:
                 model_entry=eff_model,
                 reasoning_effort=eff_effort,
                 model_options=eff_options or None,
-                runtime={"identity": identity.id, "lazy_kernel": True, **extra_rt},
+                runtime={"identity": identity.id, "lazy_kernel": True, "access": access_pol, **extra_rt},
                 library=library, restore=restore, chat=chat, account=account,
                 allow_environments=allow_envs, allow_agents=allow_agents,
                 authority=authority, mode=mode,

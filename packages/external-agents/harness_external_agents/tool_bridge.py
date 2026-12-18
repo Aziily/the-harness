@@ -254,12 +254,37 @@ SHARED_ROOM_DISALLOWED_BUILTIN_TOOLS: tuple[str, ...] = (
     "WebSearch",
 )
 
+WEB_SEARCH_BUILTIN_TOOLS: tuple[str, ...] = ("WebSearch", "WebFetch")
+SUBAGENT_BUILTIN_TOOLS: tuple[str, ...] = ("Agent", "Task")
+
+
+def access_disallowed_builtin_tools(access_policy: dict | None) -> tuple[str, ...]:
+    """Built-in ACP tools disabled by an identity's per-bot access policy."""
+    if not isinstance(access_policy, dict):
+        return ()
+    try:
+        from harness.sdk import access as access_mod
+
+        allow_web = access_mod.allows_capability(access_policy, "web_search")
+        allow_sub = access_mod.allows_capability(access_policy, "subagents")
+    except Exception:
+        caps = access_policy.get("capabilities") if isinstance(access_policy.get("capabilities"), dict) else {}
+        allow_web = bool(caps.get("web_search", True))
+        allow_sub = bool(caps.get("subagents", True))
+    blocked: list[str] = []
+    if not allow_web:
+        blocked.extend(WEB_SEARCH_BUILTIN_TOOLS)
+    if not allow_sub:
+        blocked.extend(SUBAGENT_BUILTIN_TOOLS)
+    return tuple(blocked)
+
 
 def session_meta(
     agent: str,
     names,
     *,
     restrict_builtin_tools: bool = False,
+    disallowed_tools=(),
     claude_settings: str | None = None,
     claude_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -273,37 +298,48 @@ def session_meta(
     `disallowedTools`, `allowDangerouslySkipPermissions: False`, `strictMcpConfig: True`,
     `settingSources: []`, `plugins: []`, and `_meta.disableBuiltInTools: True`) so only
     `mcpServers` passed in `session/new` (`harness-host`) are loaded in shared rooms.
+    When `disallowed_tools` is provided (e.g. per-bot access policy disabling `web_search`
+    or `subagents`), those built-in tools are passed in `disallowedTools`.
     When `claude_settings` is given (Tier 2B session-isolated 0-LLM pre-tool hook),
     forwards it via `options.settings` (and optional `options.env`) without touching
     `settingSources` or user `~/.claude` configs.
     """
     allowed = [f"mcp__harness-host__{name}" for name in names]
+    extra_disallowed = tuple(dict.fromkeys(str(t).strip() for t in (disallowed_tools or ()) if str(t or "").strip()))
     is_claude = "claude" in str(agent or "").lower()
     if is_claude:
         has_hook_settings = bool(claude_settings and not restrict_builtin_tools)
-        if not allowed and not restrict_builtin_tools and not has_hook_settings:
+        if not allowed and not restrict_builtin_tools and not extra_disallowed and not has_hook_settings:
             return {}
         options: dict[str, Any] = {}
         if allowed:
             options["allowedTools"] = allowed
         if restrict_builtin_tools:
             options["tools"] = []
-            options["disallowedTools"] = list(SHARED_ROOM_DISALLOWED_BUILTIN_TOOLS)
+            options["disallowedTools"] = list(dict.fromkeys((*SHARED_ROOM_DISALLOWED_BUILTIN_TOOLS, *extra_disallowed)))
             options["allowDangerouslySkipPermissions"] = False
             options["strictMcpConfig"] = True
             options["settingSources"] = []
             options["plugins"] = []
-        elif has_hook_settings:
-            options["settings"] = str(claude_settings)
-            if isinstance(claude_env, dict) and claude_env:
-                options["env"] = dict(claude_env)
+        else:
+            if extra_disallowed:
+                options["disallowedTools"] = list(extra_disallowed)
+            if has_hook_settings:
+                options["settings"] = str(claude_settings)
+                if isinstance(claude_env, dict) and claude_env:
+                    options["env"] = dict(claude_env)
         meta: dict[str, Any] = {"claudeCode": {"options": options}}
         if restrict_builtin_tools:
             meta["disableBuiltInTools"] = True
+        if extra_disallowed:
+            meta["disallowedTools"] = list(extra_disallowed)
         return meta
+    meta_out: dict[str, Any] = {}
     if restrict_builtin_tools:
-        return {"disableBuiltInTools": True}
-    return {}
+        meta_out["disableBuiltInTools"] = True
+    if extra_disallowed:
+        meta_out["disallowedTools"] = list(extra_disallowed)
+    return meta_out
 
 
 def _write_bridge_file(path: Path, url: str, token: str) -> None:

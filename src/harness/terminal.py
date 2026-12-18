@@ -75,7 +75,8 @@ COMMANDS = {
     "memory": Command(words="[N]", aliases=("instructions",),
                       note="The instruction files (AGENTS.md) and what it remembers; N: open that file"),
     "rules": Command(words="[name]", note="View global, project, and persona rules"),
-    "customizations": Command(note="Library, skills, memory, rules, and MCP"),
+    "access": Command(note="Configure this identity's Tools & Access"),
+    "customizations": Command(note="Library, skills, memory, rules, MCP, and Tools & Access"),
     "skills": Command(words="[sources]", note="The skills it has: each is also a command, /name; sources: where "
                                              "skills come from"),
     "library": Command(note="What it learned: an identity's skills, its tree of reactions and its memory; this "

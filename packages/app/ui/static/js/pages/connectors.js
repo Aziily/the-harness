@@ -14,10 +14,12 @@ import { $, $$, on, dialog, closeDialog, refocus, press, confirm, said, toast, s
 import { icon } from '../icons.js'
 import { clearOfferedCache } from '../models.js'
 import { said as words } from '../names.js'
+import { botAccessPillHtml, openBotAccessMenu } from '../bot_access.js'
 
 export const identity = true
 let c = null
 let kinds = [] // the channel kinds the installed packages declare
+let accessIdentities = [] // per-bot access snapshots from /api/agent/access
 const openTools = new Set() // MCP servers whose tools are shown
 // The MCP page of Customizations: which half it shows, what is searched, the directory as
 // last loaded, and the registry's answer to the last search.
@@ -42,14 +44,16 @@ export async function draw(ctx, { only = 'all', mcp: withMcp = true } = {}) {
     c = ctx
     const wantIdentity = only === 'all' || only === 'identity'
     const wantGlobal = only === 'all' || only === 'global'
-    const [ch, mcp, acp, sources, listed] = await Promise.all([
+    const [ch, mcp, acp, sources, listed, accessSnap] = await Promise.all([
         wantIdentity ? ctx.get('/api/agent/channels', { identity: ctx.id }) : null,
         wantGlobal && withMcp ? ctx.get('/api/app/mcp') : null,
         wantGlobal ? ctx.get('/api/app/acp') : null,
         wantIdentity ? ctx.get('/api/agent/skill_sources', { identity: ctx.id }) : null,
         wantGlobal && withMcp ? ctx.get('/api/app/mcp_directory') : null,
+        wantGlobal && withMcp ? ctx.get('/api/agent/access') : null,
     ])
     if (listed) dir = listed
+    if (accessSnap && Array.isArray(accessSnap.identities)) accessIdentities = accessSnap.identities
     kinds = (ch && ch.kinds) || []
     // ── channels ──
     let channels
@@ -335,8 +339,9 @@ function mcpRow(s) {
     const more = ch && !ch.ok && !(s.auth && !s.auth.signed_in) ? `<div class="ld"><p class="c-failed">${esc(ch.error)}</p>${ch.fix ? `<small class="fix">${esc(ch.fix)}</small>` : ''}</div>`
         : listed && listed.length ? `<details class="ld mcp-tools" data-tools-of="${esc(s.name)}"${openTools.has(s.name) ? ' open' : ''}><summary>${tt('工具', 'Tools')}</summary><ul>${listed.map((t) => `<li>${toggle(!off.has(t.name), t.name, `data-act="mcp-tool" data-arg="${esc(s.name)}" data-tool="${esc(t.name)}"`)}<span><code>${esc(t.name)}</code>${t.description ? ` <small>${esc(t.description)}</small>` : ''}</span></li>`).join('')}</ul></details>` : ''
     const signIn = s.auth && !s.auth.signed_in && s.enabled !== false ? act(tt('登录…', 'Sign in…'), 'mcp-signin', s.name) : ''
+    const botPill = accessIdentities.length ? botAccessPillHtml(accessIdentities, 'mcp', s.name, { disabled: s.enabled === false }) : ''
     return `<div class="li mcp-li" data-mcp="${esc(s.name)}"${s.auth ? ` data-auth="oauth" data-signed-in="${s.auth.signed_in ? 1 : 0}"` : ''}>${mcpIcon(e && e.icon, s.title || s.name)}<div class="lm"><b>${esc(s.title || s.name)}</b><small title="${esc(s.target)}">${esc(where(s))}</small></div>`
-        + `<div class="lk">${mark(state, kind)}</div><div class="la">${signIn}${toggle(s.enabled !== false, tt('启用', 'Enabled'), `data-act="mcp-enable" data-arg="${esc(s.name)}"`)}${ic('more', tt('更多', 'More'), { act: 'mcp-more', attrs: `data-arg="${esc(s.name)}"` })}</div>${more}</div>`
+        + `<div class="lk">${mark(state, kind)}</div><div class="la">${signIn}${botPill}${toggle(s.enabled !== false, tt('启用', 'Enabled'), `data-act="mcp-enable" data-arg="${esc(s.name)}"`)}${ic('more', tt('更多', 'More'), { act: 'mcp-more', attrs: `data-arg="${esc(s.name)}"` })}</div>${more}</div>`
 }
 // What a directory entry asks to be added: a sign-in, a key, nothing, or a program here.
 function asks(e) {
@@ -771,7 +776,22 @@ function browse() {
 
 // Which servers show their tools stays as the page is drawn again; the page's search.
 export function wire(ctx, pane) {
+    c = ctx
     $$('details[data-tools-of]', pane).forEach((d) => d.addEventListener('toggle', () => { if (d.open) openTools.add(d.dataset.toolsOf); else openTools.delete(d.dataset.toolsOf) }))
+    if (pane && !pane._baWired) {
+        pane._baWired = true
+        pane.addEventListener?.('click', (e) => {
+            const baBtn = e.target && e.target.closest ? e.target.closest('[data-bot-access="mcp"]') : null
+            if (!baBtn || baBtn.disabled) return
+            openBotAccessMenu(baBtn, {
+                identities: accessIdentities,
+                currentId: c && c.app && c.app.identity && c.app.identity.id,
+                domain: 'mcp',
+                name: baBtn.dataset.item,
+                onUpdated: () => c && c.reload && c.reload(),
+            })
+        })
+    }
     wirePage(pane)
 }
 

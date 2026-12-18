@@ -336,6 +336,7 @@ async function runSlashAction(app, name, arg = '') {
     if (cmd === 'ghost' || cmd === 'agent' || cmd === 'profile') { app.openSettings && app.openSettings('profile'); return true }
     if (cmd === 'settings' || cmd === 'config') { app.openSettings && app.openSettings('general'); return true }
     if (cmd === 'permissions') { app.openSettings && app.openSettings('permissions'); return true }
+    if (cmd === 'access') { app.openSettings && app.openSettings('access'); return true }
     if (cmd === 'customizations') { app.openCustomizations && app.openCustomizations(); return true }
     if (cmd === 'help') { app.openHelp && app.openHelp(); return true }
     if (await plugins.runSlash(cmd, rest)) return true

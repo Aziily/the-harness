@@ -415,6 +415,7 @@ def identity_change(server, body):
             user=combined_user or None,
             avatar_preset=avatar_preset,
             avatar_bytes=avatar_bytes,
+            access_mode=body.get("access_mode"),
         )
         if body.get("name") or body.get("soul") or combined_user:
             state.save(created.directory / "named.json", {"at": _time.time(), "source": "new"})
@@ -1434,6 +1435,39 @@ def settings(server, body):
                         live_place.row.pop("proactive", None)
                     else:
                         live_place.row["proactive"] = value
+        elif section == "access":
+            from harness.sdk import access as access_mod, connectors as connectors_mod, data as harness_data
+
+            data_dir = getattr(getattr(server, "app", None), "directory", None) or harness_data()
+            with _access_policy_lock(identity):
+                cur = identity.access_policy()
+                try:
+                    if key == "mode":
+                        known_mcp = [r["name"] for r in connectors_mod.mcp_servers(data_dir) if r.get("name")]
+                        app_obj = getattr(server, "app", None)
+                        known_skills = [
+                            r["name"]
+                            for r in ((app_obj.skills().get("skills") or ()) if app_obj is not None and hasattr(app_obj, "skills") else ())
+                            if r.get("name") and not r.get("locked")
+                        ]
+                        nxt = access_mod.set_mode(cur, str(value or "all"), known_mcp=known_mcp, known_skills=known_skills)
+                    elif key.startswith("capability."):
+                        cap = key.removeprefix("capability.")
+                        nxt = access_mod.set_capability(cur, cap, _require_access_bool(value, "value"))
+                    elif key.startswith("mcp."):
+                        sname = key.removeprefix("mcp.")
+                        nxt = access_mod.set_item_access(cur, "mcp", sname, _require_access_bool(value, "value"))
+                    elif key.startswith("skill."):
+                        sname = key.removeprefix("skill.")
+                        nxt = access_mod.set_item_access(cur, "skills", sname, _require_access_bool(value, "value"))
+                    else:
+                        raise ValueError(f"no access setting {section}.{key}")
+                except ValueError as error:
+                    raise Problem(str(error), "use access.mode, access.capability.<name>, access.mcp.<name>, or access.skill.<name>",
+                                  code="setting_value") from None
+                identity.set_access_policy(nxt)
+            if hasattr(found, "invalidate_sessions_for_access"):
+                found.invalidate_sessions_for_access()
         else:
             from harness.sdk import check_setting, data as harness_data, model_list
 
@@ -2052,7 +2086,233 @@ def feeds(server, body):
     raise Problem(f"unknown feeds action {action!r}", "use subscribe, unsubscribe, or poll", code="no_action")
 
 
-api = {"dialogue": dialogue, "tree": tree, "own": own, "learned": learned, "take": take, "calendar": calendar, "summary": summary,
+def _all_global_skills(server, data_dir):
+    app_obj = getattr(server, "app", None)
+    if app_obj is not None and hasattr(app_obj, "skills"):
+        got = app_obj.skills() or {}
+        return list(got.get("skills") or ()), list(got.get("shared_libraries") or ())
+    return [], []
+
+
+def _capabilities_status(server, data_dir) -> dict:
+    from pathlib import Path
+    from harness.sdk import Settings, access as access_mod
+
+    values = Settings(Path(data_dir)).get()
+    search_provider = str((values.get("search") or {}).get("provider") or "auto").strip().lower()
+    agent_depth = int((values.get("limits") or {}).get("agent_depth") or 0)
+    app_obj = getattr(server, "app", None)
+    installed_pkgs = set()
+    if app_obj is not None and hasattr(app_obj, "packages"):
+        try:
+            installed_pkgs = {row["name"] for row in app_obj.packages.installed() if row.get("enabled", True)}
+        except Exception:
+            installed_pkgs = set()
+    has_browser = (
+        bool(app_obj._has_browser_provider())
+        if (app_obj is not None and hasattr(app_obj, "_has_browser_provider"))
+        else ("browser" in installed_pkgs or not installed_pkgs)
+    )
+    has_desktop = (
+        any(access_mod.is_desktop_kind(e.get("value")) for e in (app_obj.workspaces.environments() or ()))
+        if (app_obj is not None and hasattr(app_obj, "workspaces"))
+        else ("computer" in installed_pkgs or not installed_pkgs)
+    )
+    return {
+        "web_search": {"global_on": search_provider != "off", "provider": search_provider},
+        "browser": {"global_on": has_browser},
+        "desktop": {"global_on": has_desktop},
+        "subagents": {"global_on": agent_depth > 0, "depth": agent_depth},
+    }
+
+
+def _require_access_bool(raw, field: str = "allowed") -> bool:
+    if not isinstance(raw, bool):
+        raise ValueError(f"{field} must be a boolean")
+    return raw
+
+
+def _access_policy_lock(ident):
+    return state.access_policy_lock(ident)
+
+
+def _invalidate_live_access(server, identity_id: str) -> None:
+    service = (getattr(server, "background", None) or {}).get("agent")
+    if service is None:
+        return
+    try:
+        live = None
+        if hasattr(service, "lives") and isinstance(service.lives, dict):
+            live = service.lives.get(identity_id)
+        elif hasattr(service, "life"):
+            live = service.life(identity_id)
+        if live is not None and hasattr(live, "invalidate_sessions_for_access"):
+            live.invalidate_sessions_for_access()
+    except Exception:
+        pass
+
+
+def access(server, body):
+    """GET/POST /api/agent/access: per-bot access policy & SSOT capability catalog."""
+    from pathlib import Path
+    from harness.sdk import access as access_mod, connectors as connectors_mod, data as harness_data
+    from harness_agent.memory.learning import Learning
+
+    app_dir = getattr(getattr(server, "app", None), "directory", None)
+    data_dir = Path(app_dir) if app_dir else Path(harness_data())
+    ag_root = state.agents_root()
+
+    action = str(_one(body.get("action")) or "").strip().lower()
+    raw_id = _one(body.get("identity"))
+
+    def _load_identity(ident_id: str):
+        return Identity(ident_id, root=ag_root, create=False)
+
+    mcp_rows = connectors_mod.mcp_servers(data_dir)
+    global_skills, shared_libs = _all_global_skills(server, data_dir)
+    known_mcp = [r["name"] for r in mcp_rows if r.get("name")]
+    known_skills = [r["name"] for r in global_skills if r.get("name") and not r.get("locked")]
+
+    result = None
+    if action:
+        try:
+            if action == "set_mode":
+                if not raw_id:
+                    raise ValueError("identity is required")
+                ident = _load_identity(raw_id)
+                with _access_policy_lock(ident):
+                    nxt = access_mod.set_mode(
+                        ident.access_policy(),
+                        str(body.get("mode") or "all"),
+                        known_mcp=known_mcp,
+                        known_skills=known_skills,
+                    )
+                    ident.set_access_policy(nxt)
+                _invalidate_live_access(server, ident.id)
+                result = {"identity": ident.id, "access": nxt}
+            elif action == "set_item":
+                if not raw_id:
+                    raise ValueError("identity is required")
+                ident = _load_identity(raw_id)
+                domain = str(body.get("domain") or "").strip().lower()
+                name = str(body.get("name") or "").strip()
+                allowed = _require_access_bool(body.get("allowed"), "allowed")
+                with _access_policy_lock(ident):
+                    nxt = access_mod.set_item_access(ident.access_policy(), domain, name, allowed)
+                    ident.set_access_policy(nxt)
+                _invalidate_live_access(server, ident.id)
+                result = {"identity": ident.id, "access": nxt}
+            elif action == "set_item_bots":
+                domain = str(body.get("domain") or "").strip().lower()
+                name = str(body.get("name") or "").strip()
+                bots_raw = body.get("bots")
+                if not isinstance(bots_raw, list):
+                    raise ValueError("bots must be a list of identity ids")
+                wanted = {str(b).strip() for b in bots_raw if str(b).strip()}
+                updated_ids = []
+                for bid in state.identities(ag_root):
+                    ident = _load_identity(bid)
+                    if (ident.directory / state.RETIRED).exists():
+                        continue
+                    with _access_policy_lock(ident):
+                        nxt = access_mod.set_item_access(ident.access_policy(), domain, name, bid in wanted)
+                        ident.set_access_policy(nxt)
+                    _invalidate_live_access(server, bid)
+                    updated_ids.append(bid)
+                result = {"domain": domain, "name": name, "bots": sorted(wanted), "updated": updated_ids}
+            elif action == "set_capability":
+                if not raw_id:
+                    raise ValueError("identity is required")
+                ident = _load_identity(raw_id)
+                cap = str(body.get("capability") or "").strip().lower()
+                allowed = _require_access_bool(body.get("allowed"), "allowed")
+                with _access_policy_lock(ident):
+                    nxt = access_mod.set_capability(ident.access_policy(), cap, allowed)
+                    ident.set_access_policy(nxt)
+                _invalidate_live_access(server, ident.id)
+                result = {"identity": ident.id, "access": nxt}
+            else:
+                raise Problem(
+                    f"no action {action!r} for access",
+                    "the actions are set_mode, set_item, set_item_bots and set_capability",
+                    code="no_action",
+                )
+        except Problem:
+            raise
+        except ValueError as error:
+            raise Problem(str(error), "check identity, domain, item name, and mode", code="bad_access") from None
+
+    current_id = None
+    try:
+        current_id = state.current(ag_root)
+    except Exception:
+        current_id = None
+    all_ids = state.identities(ag_root)
+    identities_rows = []
+    target_ident = None
+
+    def _learned_for(ident_obj):
+        from types import SimpleNamespace
+
+        service = (getattr(server, "background", None) or {}).get("agent")
+        live = None
+        if service is not None:
+            if hasattr(service, "lives") and isinstance(service.lives, dict):
+                live = service.lives.get(ident_obj.id)
+            elif hasattr(service, "life"):
+                try:
+                    live = service.life(ident_obj.id)
+                except Exception:
+                    live = None
+        if live is not None and hasattr(live, "learning"):
+            rows = live.learning.skills()
+            for r in rows:
+                src = r.get("source") or {}
+                if src.get("chat") and src.get("time"):
+                    src["expired"] = live.chats.expired(src["chat"], src["time"])
+            return rows
+        return Learning(SimpleNamespace(identity=ident_obj, clock=time.time)).skills()
+
+    for bid in all_ids:
+        ident = _load_identity(bid)
+        is_retired = (ident.directory / state.RETIRED).exists()
+        pol = ident.access_policy()
+        identities_rows.append({
+            "id": ident.id,
+            "name": ident.name,
+            "moved": is_retired,
+            "current": ident.id == current_id,
+            **ident.avatar_info(),
+            "access": pol,
+        })
+        if raw_id and ident.id == raw_id:
+            target_ident = ident
+
+    if target_ident is None and raw_id:
+        raise Problem(f"no identity {raw_id!r}", "choose an existing Ghost Bot", code="no_identity")
+    if target_ident is None and identities_rows:
+        chosen_row = next((r for r in identities_rows if r.get("current") and not r.get("moved")), identities_rows[0])
+        target_ident = _load_identity(chosen_row["id"])
+
+    target_access = target_ident.access_policy() if target_ident is not None else access_mod.normalize_access(None)
+    learned_skills = _learned_for(target_ident) if target_ident is not None else []
+    caps = _capabilities_status(server, data_dir)
+
+    return {
+        "identity": target_ident.id if target_ident is not None else None,
+        "access": target_access,
+        "catalog": access_mod.describe_catalog(),
+        "identities": identities_rows,
+        "mcp_servers": mcp_rows,
+        "global_skills": global_skills,
+        "shared_libraries": shared_libs,
+        "learned_skills": learned_skills,
+        "capabilities": caps,
+        **({"result": result} if result is not None else {}),
+    }
+
+
+api = {"dialogue": dialogue, "tree": tree, "own": own, "learned": learned, "access": access, "take": take, "calendar": calendar, "summary": summary,
        "settings": settings, "optimize": optimize, "approvals": approvals, "notifications": notifications, "life": life, "chats": chats, "chat": chat, "stream": stream, "say": say, "steer": steer, "react": react, "commons": commons, "showcase": showcase, "feeds": feeds, "opened": opened,
        "queue": queue, "stop": stop, "background/stop": background_stop, "attach": attach, "compact": compact, "context": context, "commands": commands, "worktree": worktree,
        "new_chat": new_chat, "pause": pause, "resume": resume, "places": places, "memory": memory, "identities": identities, "identity": identity_change, "presets": presets, "avatar": avatar, "usage": usage,

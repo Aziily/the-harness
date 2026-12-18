@@ -153,6 +153,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_antigravity_acp_host_bridge",
     "test_consolidation_anti_bloat",
     "test_multi_project_rules",
+    "test_per_bot_access_policy",
     "test_persist_tool_commentary",
     "test_channel_owner_commands",
 )

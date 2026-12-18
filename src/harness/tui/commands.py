@@ -99,6 +99,23 @@ class Commands:
                     self.problem(error)
                     continue
                 self.note(f"set {name} = {value}")
+            elif section == "access" and client is not None:
+                try:
+                    if key == "mode":
+                        parsed = value
+                    else:
+                        low = value.strip().lower()
+                        if low in ("true", "on", "yes", "1"):
+                            parsed = True
+                        elif low in ("false", "off", "no", "0"):
+                            parsed = False
+                        else:
+                            raise ValueError(f"{name} expects true/false (or on/off/yes/no/1/0), got {value!r}")
+                    client.post("settings", {"key": name, "value": parsed})
+                except Exception as error:  # noqa: BLE001
+                    self.problem(error)
+                    continue
+                self.note(f"set {name} = {value}")
             elif section in SCHEMA and key in SCHEMA[section]:
                 spec = SCHEMA[section][key]
                 kind = spec.kind
@@ -133,6 +150,10 @@ class Commands:
     def do_permissions(self, _):
         """/permissions: what waits for your approval and what is allowed (Safety & Defaults)."""
         self._settings(pages=("safety",), title="Permissions")
+
+    def do_access(self, _):
+        """/access: per-identity Tools & Access (default policy, MCP, global skills, capabilities)."""
+        self._settings(pages=("access",), title="Tools & Access")
 
     def do_mode(self, words):
         """/mode [plan | ask | auto | full]: show or switch the 4-level execution mode for this chat."""
@@ -2104,13 +2125,14 @@ class Commands:
         self.app.create_background_task(self._guarded(show))
 
     def do_customizations(self, _):
-        """/customizations: menu for library/behavior tree, skills, memory, rules, and MCP."""
+        """/customizations: menu for library/behavior tree, skills, memory, rules, MCP, and Tools & Access."""
         items = (
             ("Library / Behavior tree", lambda: self.do_library("")),
             ("Skills", lambda: self.do_skills("")),
             ("Memory", lambda: self.do_memory("")),
             ("Rules", lambda: self.do_rules("")),
             ("MCP / Connectors", lambda: self.do_mcp("")),
+            ("Tools & Access", lambda: self.do_access("")),
         )
 
         async def pick():
