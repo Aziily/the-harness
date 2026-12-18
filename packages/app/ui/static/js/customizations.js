@@ -50,6 +50,7 @@ import {
 } from './skill_tree.js'
 import * as connectors from './pages/connectors.js'
 import * as packages from './pages/packages.js'
+import { openPersonalityEditor } from './bot_wizard.js'
 
 export const TABS = [
     ['skills', '技能', 'Skills', 'command'],
@@ -413,7 +414,7 @@ async function renderRules(app, body) {
         <div class="cu-right">
             ${cur ? `<div class="cu-ins-head">
                 <div><h3>${esc(cur.title || cur.name)}</h3><p class="cu-sub">${esc(cur.path)}</p></div>
-                <div class="cu-ins-acts"><span class="cu-dirty" data-dirty hidden>${tt('未保存', 'Unsaved')}</span><button type="button" class="b" data-rl-save>${tt('保存', 'Save')}</button></div>
+                <div class="cu-ins-acts"><span class="cu-dirty" data-dirty hidden>${tt('未保存', 'Unsaved')}</span>${cur.scope === 'persona' && cur.name === 'SOUL.md' ? `<button type="button" class="b" data-rl-personality>${tt('性格设置…', 'Personality…')}</button>` : ''}<button type="button" class="b" data-rl-save>${tt('保存', 'Save')}</button></div>
             </div>
             <textarea class="cu-editor" data-rl-text spellcheck="false" placeholder="# ${esc(cur.name)}">${esc(cur.text || '')}</textarea>` : empty(tt('暂无规则文件', 'No rule files'))}
         </div>
@@ -427,6 +428,19 @@ async function renderRules(app, body) {
             if (!(await guardUnsaved())) return
             selectedRule = sel.dataset.rlSel
             renderRules(app, body)
+            return
+        }
+        const personalityBtn = e.target.closest('[data-rl-personality]')
+        if (personalityBtn && cur && cur.scope === 'persona' && cur.name === 'SOUL.md') {
+            if (!(await guardUnsaved())) return
+            openPersonalityEditor(app, {
+                identityId: app.identity.id,
+                identityName: app.identity.name,
+                onSaved: async () => {
+                    if (app.reloadIdentities) await app.reloadIdentities()
+                    renderRules(app, body)
+                },
+            })
             return
         }
         const save = e.target.closest('[data-rl-save]')

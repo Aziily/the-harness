@@ -279,6 +279,238 @@ class BotCreatorSsotTests(unittest.TestCase):
         self.assertEqual(ident2.settings()["proactive"], "off")
         self.assertTrue(ident2.avatar_info()["has_avatar"])
 
+    def test_parse_soul_roundtrip_standard_empty_legacy_mixed_and_custom(self):
+        from harness_agent.identity import presets
+
+        # 1. Empty / template-only SOUL.md
+        empty_p = presets.parse_soul(
+            "# Soul\n\n<!-- Personality, tone and limits. Read at the start of every turn; edit freely. -->\n",
+            current_proactive="learn_only",
+            lang="en",
+        )
+        self.assertEqual(empty_p["status"], "empty")
+        self.assertTrue(empty_p["detected"])
+        self.assertFalse(empty_p["needs_normalize"])
+        self.assertEqual(empty_p["spec"]["proactive_mode"], "learn_only")
+        self.assertEqual(empty_p["spec"]["characteristics"]["emoji"], "less")
+
+        # 2. Standard ZH & EN round-trips, including emoji="default" (omitted line) vs "less" vs "more"
+        zh_spec = {
+            "proactive_mode": "quiet",
+            "base_style": "professional",
+            "characteristics": {"warmth": "more", "length": "less", "pushback": "more", "emoji": "default"},
+            "traits": ["calm", "rigorous", "tsundere"],
+        }
+        zh_soul = "# Soul\n\n" + presets.synthesize_soul(zh_spec, name="小幽", lang="zh") + "\n"
+        zh_parsed = presets.parse_soul(zh_soul, lang="en")
+        self.assertEqual(zh_parsed["status"], "standard")
+        self.assertTrue(zh_parsed["detected"])
+        self.assertFalse(zh_parsed["needs_normalize"])
+        self.assertFalse(zh_parsed["has_custom_lines"])
+        self.assertEqual(zh_parsed["lang"], "zh")
+        self.assertEqual(zh_parsed["detected_name"], "小幽")
+        self.assertEqual(zh_parsed["spec"], zh_spec)
+        self.assertEqual(
+            presets.synthesize_soul(zh_parsed["spec"], name=zh_parsed["detected_name"], lang=zh_parsed["lang"]),
+            presets.synthesize_soul(zh_spec, name="小幽", lang="zh"),
+        )
+
+        en_spec = {
+            "proactive_mode": "active",
+            "base_style": "candid",
+            "characteristics": {"warmth": "less", "length": "more", "pushback": "default", "emoji": "less"},
+            "traits": ["direct", "curious"],
+        }
+        en_soul = presets.synthesize_soul(en_spec, name="", lang="en")
+        en_parsed = presets.parse_soul(en_soul, lang="zh")
+        self.assertEqual(en_parsed["status"], "standard")
+        self.assertEqual(en_parsed["lang"], "en")
+        self.assertEqual(en_parsed["detected_name"], "")
+        self.assertEqual(en_parsed["spec"], en_spec)
+
+        # 3. Legacy pre-#283 multi-line proactive preset still parses cleanly as standard
+        legacy_soul = (
+            "# Soul\n\nYou are Atlas.\n"
+            "- Stay quiet during routine startup or background observations (end silently with end_turn_silent) instead of interrupting.\n"
+            "- Speak up only when something breaks, owner confirmation is needed, or the owner messages you directly.\n"
+            "- Be direct and straightforward; lead with clear judgments and skip filler.\n"
+            "- Avoid using emoji.\n"
+        )
+        legacy_p = presets.parse_soul(legacy_soul, lang="en")
+        self.assertEqual(legacy_p["status"], "standard")
+        self.assertTrue(legacy_p["legacy"])
+        self.assertEqual(legacy_p["detected_name"], "Atlas")
+        self.assertEqual(legacy_p["spec"]["proactive_mode"], "quiet")
+        self.assertEqual(legacy_p["spec"]["base_style"], "candid")
+        self.assertEqual(legacy_p["spec"]["characteristics"]["emoji"], "less")
+
+        # 4. Mixed: standard lines + multi-paragraph custom notes preserved verbatim
+        mixed_soul = (
+            "# Soul\n\n"
+            + presets.synthesize_soul(en_spec, name="Nova", lang="en")
+            + "\n\n## Project rules\n\nAlways run ruff before committing.\n"
+        )
+        mixed_p = presets.parse_soul(mixed_soul, lang="en")
+        self.assertEqual(mixed_p["status"], "mixed")
+        self.assertTrue(mixed_p["detected"])
+        self.assertTrue(mixed_p["has_custom_lines"])
+        self.assertFalse(mixed_p["needs_normalize"])
+        self.assertEqual(mixed_p["custom_lines"], ["## Project rules", "Always run ruff before committing."])
+        self.assertEqual(mixed_p["custom_text"], "## Project rules\n\nAlways run ruff before committing.")
+        resynth = presets.synthesize_soul(
+            {**mixed_p["spec"], "base_style": "efficient"},
+            name=mixed_p["detected_name"],
+            lang=mixed_p["lang"],
+            extra_text=mixed_p["custom_text"],
+        )
+        reparsed = presets.parse_soul(resynth, lang="en")
+        self.assertEqual(reparsed["status"], "mixed")
+        self.assertEqual(reparsed["spec"]["base_style"], "efficient")
+        self.assertEqual(reparsed["custom_text"], "## Project rules\n\nAlways run ruff before committing.")
+
+        # 5. Custom SOUL.md (even starting with "You are ...") must NOT false-positive as standard
+        custom_soul = "# Soul\n\nYou are a grizzled pirate captain.\nSpeak tersely and love Rust.\n"
+        custom_p = presets.parse_soul(custom_soul, current_proactive="off", lang="en")
+        self.assertEqual(custom_p["status"], "custom")
+        self.assertFalse(custom_p["detected"])
+        self.assertTrue(custom_p["needs_normalize"])
+        self.assertEqual(custom_p["detected_name"], "")
+        self.assertEqual(custom_p["spec"]["proactive_mode"], "off")
+        self.assertEqual(custom_p["custom_lines"], ["You are a grizzled pirate captain.", "Speak tersely and love Rust."])
+
+        # 6. Conflicting duplicate style bullets move the extra line into custom_lines instead of guessing
+        conflict_soul = (
+            "- Proactive, outgoing, and curious; naturally takes initiative.\n"
+            "- Keep communication professional, composed, and well-structured.\n"
+            "- Be direct and straightforward; lead with clear judgments and skip filler.\n"
+        )
+        conflict_p = presets.parse_soul(conflict_soul, lang="en")
+        self.assertEqual(conflict_p["status"], "mixed")
+        self.assertEqual(conflict_p["spec"]["base_style"], "professional")
+        self.assertEqual(len(conflict_p["custom_lines"]), 1)
+
+    def test_presets_host_inspect_and_apply_with_confirm_guard(self):
+        from harness.problems import Problem
+        from harness_agent import host
+        from harness_agent.identity import presets
+        from harness_agent.memory import state
+
+        server = SimpleNamespace(background={}, app=None)
+
+        # Standard identity: inspect + direct edit + proactive sync
+        ident_std = state.create(
+            "std-bot",
+            display="Nova",
+            soul=presets.synthesize_soul(
+                {"proactive_mode": "active", "base_style": "friendly", "traits": ["witty"]},
+                name="Nova",
+                lang="en",
+            ),
+            settings={"agent.proactive": "on"},
+        )
+        insp = host.presets(server, {"action": "inspect", "identity": "std-bot", "lang": "en"})
+        self.assertEqual(insp["status"], "standard")
+        self.assertEqual(insp["spec"]["base_style"], "friendly")
+        self.assertEqual(insp["spec"]["traits"], ["witty"])
+
+        applied = host.presets(server, {
+            "action": "apply",
+            "identity": "std-bot",
+            "lang": "en",
+            "spec": {
+                "proactive_mode": "off",
+                "base_style": "efficient",
+                "characteristics": {"warmth": "default", "length": "less", "pushback": "default", "emoji": "default"},
+                "traits": ["rigorous"],
+            },
+        })
+        self.assertTrue(applied["ok"])
+        self.assertEqual(applied["proactive"], "off")
+        self.assertEqual(state.Identity("std-bot", create=False).settings()["proactive"], "off")
+        self.assertEqual(applied["parsed"]["status"], "standard")
+        self.assertEqual(applied["parsed"]["spec"]["base_style"], "efficient")
+        self.assertEqual(applied["parsed"]["spec"]["characteristics"]["emoji"], "default")
+        self.assertEqual((ident_std.directory / "SOUL.md").read_text(encoding="utf-8").count("# Soul"), 1)
+
+        # Mixed identity: keep_custom preserves custom lines; dropping custom lines requires confirm_overwrite
+        ident_mix = state.create(
+            "mix-bot",
+            display="Mix",
+            soul=presets.synthesize_soul({"proactive_mode": "active"}, name="Mix", lang="en") + "\n\nCustom rule stays.",
+        )
+        res_keep = host.presets(server, {
+            "action": "apply",
+            "identity": "mix-bot",
+            "lang": "en",
+            "spec": {"proactive_mode": "quiet", "base_style": "candid"},
+            "keep_custom": True,
+        })
+        self.assertEqual(res_keep["parsed"]["status"], "mixed")
+        self.assertIn("Custom rule stays.", (ident_mix.directory / "SOUL.md").read_text(encoding="utf-8"))
+
+        with self.assertRaises(Problem) as mix_err:
+            host.presets(server, {
+                "action": "apply",
+                "identity": "mix-bot",
+                "lang": "en",
+                "spec": {"proactive_mode": "quiet"},
+                "normalize": True,
+                "keep_custom": False,
+            })
+        self.assertEqual(mix_err.exception.code, "confirm_required")
+        self.assertIn("Custom rule stays.", (ident_mix.directory / "SOUL.md").read_text(encoding="utf-8"))
+
+        # Custom identity: blocked without confirm_overwrite, succeeds cleanly with confirm_overwrite=True
+        ident_cust = state.create("cust-bot", display="CustomBot", soul="Hand-written persona.\nDo not lose me.")
+        insp_cust = host.presets(server, {"action": "inspect", "identity": "cust-bot", "lang": "en"})
+        self.assertEqual(insp_cust["status"], "custom")
+        self.assertTrue(insp_cust["needs_normalize"])
+
+        with self.assertRaises(Problem) as cust_err:
+            host.presets(server, {
+                "action": "apply",
+                "identity": "cust-bot",
+                "lang": "en",
+                "spec": {"proactive_mode": "learn_only", "base_style": "professional"},
+                "normalize": True,
+            })
+        self.assertEqual(cust_err.exception.code, "confirm_required")
+        self.assertIn("Hand-written persona.", (ident_cust.directory / "SOUL.md").read_text(encoding="utf-8"))
+
+        # Normalize with confirm_overwrite=True and keep_custom=True preserves old text below standard block
+        norm_keep = host.presets(server, {
+            "action": "apply",
+            "identity": "cust-bot",
+            "lang": "en",
+            "spec": {"proactive_mode": "learn_only", "base_style": "professional"},
+            "normalize": True,
+            "keep_custom": True,
+            "confirm_overwrite": True,
+        })
+        self.assertEqual(norm_keep["parsed"]["status"], "mixed")
+        self.assertEqual(norm_keep["proactive"], "learn_only")
+        self.assertIn("Hand-written persona.", (ident_cust.directory / "SOUL.md").read_text(encoding="utf-8"))
+
+        # Full destructive normalize with confirm_overwrite=True and keep_custom=False
+        norm_clean = host.presets(server, {
+            "action": "apply",
+            "identity": "cust-bot",
+            "lang": "en",
+            "spec": {"proactive_mode": "active", "base_style": "candid", "traits": ["calm"]},
+            "normalize": True,
+            "keep_custom": False,
+            "confirm_overwrite": True,
+        })
+        self.assertEqual(norm_clean["parsed"]["status"], "standard")
+        self.assertNotIn("Hand-written persona.", (ident_cust.directory / "SOUL.md").read_text(encoding="utf-8"))
+        self.assertEqual(norm_clean["proactive"], "on")
+
+        # Community locale codes (e.g. 'ja') fall back to English, matching #662
+        ja_inspected = host.presets(server, {"action": "inspect", "text": "", "lang": "ja"})
+        self.assertEqual(ja_inspected["lang"], "en")
+        ja_synth = host.presets(server, {"action": "synthesize", "name": "Nova", "lang": "ja", "spec": {"proactive_mode": "quiet"}})
+        self.assertIn("You are Nova.", ja_synth["soul"])
+
 
 if __name__ == "__main__":
     unittest.main()

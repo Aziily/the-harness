@@ -7,6 +7,7 @@ import * as models from '../models.js'
 import * as dataPage from './data.js'
 import { renderAvatarPickerHtml, wireAvatarPicker } from '../avatars.js'
 import { fetchStarStatus } from '../star_prompt.js'
+import { openPersonalityEditor } from '../bot_wizard.js'
 
 export const identity = true
 let c = null
@@ -79,13 +80,16 @@ export async function draw(ctx) {
                 ? personaFiles.map((f) => {
                     const raw = (f.text || '').trim()
                     const lines = raw ? raw.split(/\r?\n/).length : 0
-                    const action = isCurrentActive
+                    const editAction = isCurrentActive
                         ? `<button type="button" class="lb" data-act="customizations-jump" data-arg="rules" data-rule="${esc(`persona:${f.name}`)}">${tt('编辑…', 'Edit…')}</button>`
                         : `<button type="button" class="lb" data-act="persona-modal-edit" data-arg="${esc(f.name)}">${tt('编辑…', 'Edit…')}</button>`
+                    const wizardAction = f.name === 'SOUL.md'
+                        ? `<button type="button" class="lb" data-act="persona-wizard">${tt('性格设置…', 'Personality…')}</button>`
+                        : ''
                     return row({
                         title: esc(f.name),
                         marks: raw ? `<span class="fv">${tt(`${lines} 行`, `${lines} line${lines === 1 ? '' : 's'}`)}</span>` : mark(tt('空', 'empty'), 'off'),
-                        actions: action,
+                        actions: wizardAction + editAction,
                     })
                 }).join('')
                 : empty(tt('暂无人设文件', 'No persona files')))
@@ -296,8 +300,7 @@ export function wire(ctx, pane) {
 }
 
 export function actions(app) {
-    on('persona-modal-edit', (n) => {
-        const name = n.dataset.arg
+    const openPersonaModalEdit = (name) => {
         const entry = ((lastPersona && lastPersona.files) || []).find((f) => f.name === name)
         const currentText = (entry && entry.text) || ''
         const d = dialog(`<h5>${esc(name)} · ${esc((c && c.name) || '')}</h5>`
@@ -317,6 +320,26 @@ export function actions(app) {
             c.reload()
         })
         if (area) area.focus()
+    }
+    on('persona-modal-edit', (n) => openPersonaModalEdit(n.dataset.arg))
+    on('persona-wizard', () => {
+        if (!c) return
+        const isCurrentActive = c.id === (app && app.identity && app.identity.id) && !dataPage.isIdentityRetired(c)
+        return openPersonalityEditor(app, {
+            identityId: c.id,
+            identityName: c.name,
+            onOpenRaw: () => {
+                if (isCurrentActive && app && app.openCustomizations) {
+                    app.openCustomizations('rules', { rule: 'persona:SOUL.md' })
+                } else {
+                    openPersonaModalEdit('SOUL.md')
+                }
+            },
+            onSaved: async () => {
+                if (app && app.reloadIdentities) await app.reloadIdentities()
+                c.reload()
+            },
+        })
     })
     dataPage.actions(app)
 }

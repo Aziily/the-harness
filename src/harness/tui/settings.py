@@ -493,6 +493,291 @@ def _fetch_optimize(host, identity_id: str, lang: str) -> dict | None:
     return host.get(f"/api/agent/optimize?identity={quote(str(identity_id), safe='')}&lang={quote(str(lang or 'en'), safe='')}")
 
 
+def _fetch_personality_inspect(host, identity_id: str, lang: str) -> dict | None:
+    if host is None or not identity_id:
+        return None
+    got = host.post("/api/agent/presets", {"action": "inspect", "identity": str(identity_id), "lang": str(lang or "en")})
+    if isinstance(got, dict) and got.get("status") in ("empty", "standard", "mixed", "custom"):
+        return got
+    return None
+
+
+def _preset_label(item: dict | str | None, lang: str) -> str:
+    if isinstance(item, dict):
+        return str(item.get(lang) or item.get("en") or item.get("zh") or "")
+    return str(item or "")
+
+
+async def personality_view(host, identity_id: str, *, lang: str = "en") -> list[str]:
+    """Interactive Ghost Bot Personality view backed by `/api/agent/presets` SSOT.
+    Detects wizard-generated standard lines for direct editing; when SOUL.md is custom,
+    offers a double-checked Normalize flow (gate -> options -> Before/After confirm)."""
+    if host is None or not identity_id:
+        return []
+    try:
+        catalog = await asyncio.to_thread(host.get, "/api/agent/presets") or {}
+        inspected = await asyncio.to_thread(
+            host.post,
+            "/api/agent/presets",
+            {"action": "inspect", "identity": str(identity_id), "lang": lang},
+        )
+    except Exception as error:  # noqa: BLE001
+        await views.failed(t("无法加载人设信息", "Could not inspect SOUL.md", lang), error)
+        return []
+    if not isinstance(inspected, dict) or inspected.get("status") not in ("empty", "standard", "mixed", "custom"):
+        await views.failed(
+            t("无法加载人设信息", "Could not inspect SOUL.md", lang),
+            t("后端未返回人设解析状态。", "Host did not return SOUL.md inspection data.", lang),
+        )
+        return []
+
+    status = str(inspected["status"])
+    display_name = str(inspected.get("name") or identity_id)
+    soul_lang = str(inspected.get("lang") or lang) if status in ("standard", "mixed") else lang
+    synth_name = (
+        str(inspected.get("detected_name") or "")
+        if status in ("standard", "mixed")
+        else ("" if display_name == "default" else display_name)
+    )
+    proactive_modes = list(catalog.get("proactive_modes") or ())
+    base_styles = list(catalog.get("base_styles") or ())
+    characteristics_cat = list(catalog.get("characteristics") or ())
+    trait_tags = list(catalog.get("trait_tags") or ())
+    max_traits = int(catalog.get("max_trait_tags") or 5)
+
+    raw_spec = inspected.get("spec") if isinstance(inspected.get("spec"), dict) else {}
+    spec: dict = {
+        "proactive_mode": str(raw_spec.get("proactive_mode") or "active"),
+        "base_style": str(raw_spec.get("base_style") or "default"),
+        "characteristics": {
+            "warmth": "default",
+            "length": "default",
+            "pushback": "default",
+            "emoji": "default",
+            **(raw_spec.get("characteristics") if isinstance(raw_spec.get("characteristics"), dict) else {}),
+        },
+        "traits": list(raw_spec.get("traits") or ()),
+    }
+
+    normalizing = False
+    if status == "custom":
+        current_body = str(inspected.get("body_text") or inspected.get("raw_text") or "").strip()
+        preview = formats.clip(current_body.replace("\n", " / "), 240)
+        picked = await views.choose(
+            t(f"性格与主动性 · {display_name}", f"Personality · {display_name}", lang),
+            [
+                t("标准化为标准选项…", "Normalize to standard options…", lang),
+                t("取消", "Cancel", lang),
+            ],
+            current=1,
+            about=[
+                t(
+                    f"未检测到标准选项。\n当前 SOUL.md：{preview}",
+                    f"Standard options not detected.\nCurrent SOUL.md: {preview}",
+                    lang,
+                ),
+                t("保持当前自定义 SOUL.md 不变", "Keep current custom SOUL.md unchanged", lang),
+            ],
+            hint=t("↑↓ 移动 · Enter 选择 · Esc 返回", "↑↓ move · Enter select · Esc cancel", lang),
+        )
+        if picked != 0:
+            return []
+        normalizing = True
+
+    def label_for(items: list[dict], item_id: str) -> str:
+        hit = next((it for it in items if it.get("id") == item_id), None)
+        return _preset_label((hit or {}).get("label"), lang) or item_id
+
+    at = 0
+    while True:
+        rows: list[str] = []
+        actions: list[tuple[str, str]] = []
+        about_rows: list[str] = []
+
+        rows.append(f"{t('自主运行', 'Autonomous mode', lang):<22} {label_for(proactive_modes, spec['proactive_mode'])}")
+        actions.append(("proactive", ""))
+        about_rows.append(t("控制自主唤醒与主动推进风格", "Autonomous wake and initiative style", lang))
+
+        rows.append(f"{t('基础风格', 'Base style', lang):<22} {label_for(base_styles, spec['base_style'])}")
+        actions.append(("style", ""))
+        about_rows.append(t("整体表达语气与沟通风格", "Base voice and communication tone", lang))
+
+        for ch in characteristics_cat:
+            cid = str(ch.get("id") or "")
+            cur_val = str(spec["characteristics"].get(cid) or ch.get("default") or "default")
+            opts = list(ch.get("options") or ())
+            val_lbl = label_for(opts, cur_val)
+            rows.append(f"{_preset_label(ch.get('label'), lang):<22} {val_lbl}")
+            actions.append(("char", cid))
+            about_rows.append(t("三档风格微调", "3-way characteristic toggle", lang))
+
+        trait_labels = ", ".join(label_for(trait_tags, tid) for tid in spec["traits"]) or t("无", "None", lang)
+        rows.append(f"{t('性格标签', 'Traits', lang):<22} {trait_labels} ({len(spec['traits'])}/{max_traits})")
+        actions.append(("traits", ""))
+        about_rows.append(t("切换可选性格标签", "Toggle optional trait tags", lang))
+
+        if normalizing:
+            rows.append(t("▸ 预览并替换 SOUL.md…", "▸ Review & replace SOUL.md…", lang))
+            actions.append(("confirm_normalize", ""))
+            about_rows.append(t("核对替换前后内容并确认", "Review current vs normalized SOUL.md before replacing", lang))
+        else:
+            save_lbl = (
+                t(
+                    f"▸ 保存（保留 {len(inspected.get('custom_lines') or ())} 行自定义内容）",
+                    f"▸ Save (keep {len(inspected.get('custom_lines') or ())} custom line(s))",
+                    lang,
+                )
+                if status == "mixed"
+                else t("▸ 保存", "▸ Save", lang)
+            )
+            rows.append(save_lbl)
+            actions.append(("save", ""))
+            about_rows.append(t("写入 SOUL.md 并同步自主运行模式", "Write SOUL.md and sync autonomous mode", lang))
+            if status == "mixed":
+                rows.append(t("▸ 标准化（替换自定义内容）…", "▸ Normalize (replace custom lines)…", lang))
+                actions.append(("enter_normalize", ""))
+                about_rows.append(t("清除自定义行并替换为纯标准选项（需二次确认）", "Replace custom lines with pure standard options (requires confirmation)", lang))
+
+        title = (
+            t(f"标准化 SOUL.md · {display_name}", f"Normalize SOUL.md · {display_name}", lang)
+            if normalizing
+            else t(f"性格与主动性 · {display_name}", f"Personality · {display_name}", lang)
+        )
+        picked = await views.choose(
+            title,
+            rows,
+            current=min(at, len(rows) - 1),
+            about=about_rows,
+            hint=t("↑↓ 移动 · Enter 修改 · Esc 返回", "↑↓ move · Enter edit · Esc cancel", lang),
+        )
+        if picked is None:
+            return []
+        at = picked
+        kind, arg = actions[picked]
+
+        if kind == "proactive" and proactive_modes:
+            cur_i = next((i for i, m in enumerate(proactive_modes) if m.get("id") == spec["proactive_mode"]), 0)
+            chosen = await views.choose(
+                t("自主运行", "Autonomous mode", lang),
+                [f"{_preset_label(m.get('label'), lang)}\t{_preset_label(m.get('hint'), lang)}" for m in proactive_modes],
+                current=cur_i,
+            )
+            if chosen is not None:
+                spec["proactive_mode"] = str(proactive_modes[chosen]["id"])
+        elif kind == "style" and base_styles:
+            cur_i = next((i for i, s in enumerate(base_styles) if s.get("id") == spec["base_style"]), 0)
+            chosen = await views.choose(
+                t("基础风格", "Base style", lang),
+                [_preset_label(s.get("label"), lang) for s in base_styles],
+                current=cur_i,
+            )
+            if chosen is not None:
+                spec["base_style"] = str(base_styles[chosen]["id"])
+        elif kind == "char":
+            ch = next((c for c in characteristics_cat if c.get("id") == arg), None)
+            opts = list((ch or {}).get("options") or ())
+            if opts:
+                cur_val = str(spec["characteristics"].get(arg) or (ch or {}).get("default") or "default")
+                cur_i = next((i for i, o in enumerate(opts) if o.get("id") == cur_val), 0)
+                chosen = await views.choose(
+                    _preset_label((ch or {}).get("label"), lang),
+                    [_preset_label(o.get("label"), lang) for o in opts],
+                    current=cur_i,
+                )
+                if chosen is not None:
+                    spec["characteristics"][arg] = str(opts[chosen]["id"])
+        elif kind == "traits" and trait_tags:
+            while True:
+                t_rows = [
+                    f"{'✓' if tg.get('id') in spec['traits'] else ' '} {_preset_label(tg.get('label'), lang)}"
+                    for tg in trait_tags
+                ]
+                t_rows.append(t("完成", "Done", lang))
+                chosen = await views.choose(
+                    t(f"性格标签 ({len(spec['traits'])}/{max_traits})", f"Traits ({len(spec['traits'])}/{max_traits})", lang),
+                    t_rows,
+                    current=0,
+                )
+                if chosen is None or chosen == len(trait_tags):
+                    break
+                tid = str(trait_tags[chosen]["id"])
+                if tid in spec["traits"]:
+                    spec["traits"].remove(tid)
+                elif len(spec["traits"]) < max_traits:
+                    spec["traits"].append(tid)
+        elif kind == "enter_normalize":
+            normalizing = True
+            at = 0
+        elif kind == "save":
+            try:
+                await asyncio.to_thread(
+                    host.post,
+                    "/api/agent/presets",
+                    {
+                        "action": "apply",
+                        "identity": str(identity_id),
+                        "spec": spec,
+                        "lang": soul_lang,
+                        "normalize": False,
+                        "keep_custom": True,
+                    },
+                )
+            except Exception as error:  # noqa: BLE001
+                await views.failed(t("保存失败", "Failed to save", lang), error)
+                continue
+            return [f"SOUL.md ({identity_id})"]
+        elif kind == "confirm_normalize":
+            try:
+                synth = await asyncio.to_thread(
+                    host.post,
+                    "/api/agent/presets",
+                    {
+                        "action": "synthesize",
+                        "name": synth_name,
+                        "lang": soul_lang,
+                        "spec": spec,
+                    },
+                )
+            except Exception as error:  # noqa: BLE001
+                await views.failed(t("生成预览失败", "Could not synthesize preview", lang), error)
+                continue
+            new_soul = str((synth or {}).get("soul") or "")
+            old_body = str(inspected.get("body_text") or inspected.get("raw_text") or "").strip()
+            detail = (
+                t("替换 SOUL.md 将覆盖下方自定义内容，且无法撤销。\n\n", "Replacing SOUL.md overwrites the custom lines below and cannot be undone.\n\n", lang)
+                + t("当前 SOUL.md:\n", "Current SOUL.md:\n", lang)
+                + f"{old_body}\n\n"
+                + t("标准化后的 SOUL.md:\n", "Normalized SOUL.md:\n", lang)
+                + new_soul
+            )
+            ok = await views.confirm(
+                t(f"确认标准化 {display_name}？", f"Replace SOUL.md for {display_name}?", lang),
+                detail,
+                yes=t("替换 SOUL.md", "Replace SOUL.md", lang),
+            )
+            if not ok:
+                continue
+            try:
+                await asyncio.to_thread(
+                    host.post,
+                    "/api/agent/presets",
+                    {
+                        "action": "apply",
+                        "identity": str(identity_id),
+                        "spec": spec,
+                        "soul": new_soul,
+                        "lang": soul_lang,
+                        "normalize": True,
+                        "keep_custom": False,
+                        "confirm_overwrite": True,
+                    },
+                )
+            except Exception as error:  # noqa: BLE001
+                await views.failed(t("替换失败", "Failed to replace SOUL.md", lang), error)
+                continue
+            return [f"SOUL.md ({identity_id}, normalized)"]
+
+
 def _optimize_values_equal(a, b) -> bool:
     if a == b:
         return True
@@ -897,6 +1182,26 @@ async def config_view(directory, client=None, pages=None, title="Settings", host
             about.append(t("在 全部 / 仅本机 / 仅身份 之间切换", "Cycle between All / Global only / Identity only", lang))
         if pages is None and active_identity and resolved_host is not None:
             try:
+                pers_snap = await asyncio.to_thread(_fetch_personality_inspect, resolved_host, active_identity, lang)
+            except Exception:  # noqa: BLE001
+                pers_snap = None
+            if isinstance(pers_snap, dict):
+                p_status = str(pers_snap.get("status") or "")
+                p_badge = (
+                    t("自定义 SOUL.md · 可标准化", "Custom SOUL.md · normalize", lang)
+                    if p_status == "custom"
+                    else t("已识别标准选项", "Standard options", lang)
+                    if p_status in ("standard", "mixed")
+                    else t("空", "Empty", lang)
+                )
+                entries.append({"_action": "personality"})
+                lines.append(t(
+                    f"[性格与风格] {p_badge}  ▸ Enter 编辑",
+                    f"[Personality] {p_badge}  ▸ Enter to edit",
+                    lang,
+                ))
+                about.append(t(f"身份 {active_identity} · SOUL.md", f"identity {active_identity} · SOUL.md", lang))
+            try:
                 opt_snap = await asyncio.to_thread(_fetch_optimize, resolved_host, active_identity, lang)
             except Exception:  # noqa: BLE001
                 opt_snap = None
@@ -963,6 +1268,10 @@ async def config_view(directory, client=None, pages=None, title="Settings", host
             order = ("all", "global", "identity")
             scope_filter = order[(order.index(scope_filter) + 1) % len(order)]
             at = 0
+            continue
+        if picked.get("_action") == "personality":
+            applied = await personality_view(resolved_host, active_identity, lang=lang)
+            changed.extend(applied)
             continue
         if picked.get("_action") == "optimize":
             applied = await optimize_view(resolved_host, active_identity, lang=lang)
@@ -1050,10 +1359,10 @@ async def identities_view(host, current: str | None):
             here = t("（当前对话）", "(open here)", lang) if row["id"] == current else ""
             rows.append(f"{mark} {row['id'][:14]:<14} {str(row.get('name') or '')[:16]:<16} {model_text:<18} {summary_text} {here}".rstrip())
         picked = await views.browse(
-            t("Ghost Bot 管理", "Ghost Bots", lang), rows, keys=["n", "r", "o", "x"], current=min(at, max(len(rows) - 1, 0)),
+            t("Ghost Bot 管理", "Ghost Bots", lang), rows, keys=["n", "r", "p", "o", "x"], current=min(at, max(len(rows) - 1, 0)),
             top=t("● 当前 Ghost Bot · 排序：当前 → 最近活跃 → 名称", "● current Ghost Bot · sorted: active → recent → name", lang),
-            hint=t("↑↓ 移动 · Enter 切换 · n 新建 · r 重命名 · o 优化 · x 删除 · Esc 返回",
-                   "↑↓ move · Enter use · n new · r rename · o optimize · x delete · esc back", lang),
+            hint=t("↑↓ 移动 · Enter 切换 · n 新建 · r 重命名 · p 性格 · o 优化 · x 删除 · Esc 返回",
+                   "↑↓ move · Enter use · n new · r rename · p personality · o optimize · x delete · esc back", lang),
             empty=t("暂无 Ghost Bot", "No Ghost Bots.", lang),
         )
         if picked is None:
@@ -1169,6 +1478,8 @@ async def identities_view(host, current: str | None):
                                        hint=t("Enter 保存 · Esc 取消", "Enter save · Esc cancel", lang))
                 if name and name.strip():
                     await asyncio.to_thread(change, {"action": "rename", "id": row["id"], "name": name.strip()})
+            elif key == "p":
+                await personality_view(host, row["id"], lang=lang)
             elif key == "o":
                 await optimize_view(host, row["id"], lang=lang)
             elif key == "x":

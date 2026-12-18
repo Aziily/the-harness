@@ -214,17 +214,117 @@ def avatar(server, body):
 def presets(server, body):
     """GET: SSOT presets catalog (8 cute ghost avatars, proactivity modes, base styles,
     3-way characteristics, trait tags, defaults, global owner_name).
-    POST {action: 'synthesize', spec, name?, lang?}: synthesize a SOUL.md draft."""
+    POST actions:
+    - `synthesize`: synthesize a SOUL.md draft from `{spec, name?, lang?, custom_text?, custom_lines?}`.
+    - `inspect`: detect whether an identity's (or raw text's) SOUL.md uses standard generated lines.
+    - `apply`: update an existing identity's SOUL.md and `agent.proactive` (enforcing explicit
+      `confirm_overwrite=True` whenever custom lines would be replaced)."""
     from harness_agent.identity import presets as presets_mod
 
-    if body.get("action") == "synthesize":
+    action = _one(body.get("action"))
+    if action == "synthesize":
         spec = body.get("spec") if isinstance(body.get("spec"), dict) else {}
+        extra_text = str(body.get("custom_text") or "")
+        extra_lines = body.get("custom_lines") if isinstance(body.get("custom_lines"), list) else None
         return {
             "soul": presets_mod.synthesize_soul(
                 spec,
                 name=str(body.get("name") or ""),
                 lang=str(body.get("lang") or "zh"),
+                extra_text=extra_text,
+                extra_lines=extra_lines,
             )
+        }
+    if action == "inspect":
+        lang = str(_one(body.get("lang")) or "zh")
+        if body.get("text") is not None and not _one(body.get("identity")):
+            raw_text = str(body.get("text") or "")
+            proactive = str(_one(body.get("proactive")) or "").strip() or None
+            parsed = presets_mod.parse_soul(raw_text, current_proactive=proactive, lang=lang)
+            return {**parsed, "raw_text": raw_text, "proactive": proactive or "on"}
+        target = _identity(body, allow_retired=True)
+        soul_path = target.directory / "SOUL.md"
+        raw_text = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
+        current_proactive = str(target.settings().get("proactive") or "on")
+        parsed = presets_mod.parse_soul(raw_text, current_proactive=current_proactive, lang=lang)
+        return {
+            **parsed,
+            "identity": target.id,
+            "name": target.name,
+            "raw_text": raw_text,
+            "proactive": current_proactive,
+        }
+    if action == "apply":
+        from harness.sdk import atomic_write
+
+        target = _identity(body, allow_retired=True)
+        req_lang = _one(body.get("lang"))
+        soul_path = target.directory / "SOUL.md"
+        raw_before = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
+        current_proactive = str(target.settings().get("proactive") or "on")
+        before = presets_mod.parse_soul(
+            raw_before,
+            current_proactive=current_proactive,
+            lang=str(req_lang or "zh"),
+        )
+        normalize = bool(body.get("normalize"))
+        keep_custom = bool(body.get("keep_custom", not normalize))
+        confirm_overwrite = bool(body.get("confirm_overwrite"))
+        if before["status"] == "custom" and not confirm_overwrite:
+            raise Problem(
+                "Custom SOUL.md requires confirmation before normalizing",
+                "Review the replacement and confirm before saving.",
+                code="confirm_required",
+            )
+        if before["status"] == "mixed" and not keep_custom and not confirm_overwrite:
+            raise Problem(
+                "Replacing custom lines in SOUL.md requires confirmation",
+                "Keep custom lines or confirm normalization before saving.",
+                code="confirm_required",
+            )
+
+        spec = body.get("spec") if isinstance(body.get("spec"), dict) else None
+        effective_lang = str(
+            req_lang if req_lang else (before["lang"] if before["status"] in ("standard", "mixed") else "zh")
+        )
+        soul_override = body.get("soul")
+        if isinstance(soul_override, str):
+            final_soul = soul_override
+        else:
+            if body.get("name") is not None:
+                name_val = str(body.get("name") or "")
+            elif before["status"] in ("standard", "mixed"):
+                name_val = before["detected_name"]
+            else:
+                name_val = "" if (target.name == "default" and target.id == "default") else target.name
+            extra_text = before["custom_text"] if (keep_custom and before["has_custom_lines"]) else ""
+            final_soul = presets_mod.synthesize_soul(
+                spec or before["spec"],
+                name=name_val,
+                lang=effective_lang,
+                extra_text=extra_text,
+            )
+
+        if final_soul.strip():
+            state.write_persona_md(target.directory, "SOUL.md", final_soul)
+        else:
+            atomic_write(soul_path, state.TEMPLATES["SOUL.md"])
+
+        proactive_mode = (spec or {}).get("proactive_mode") or _one(body.get("proactive_mode"))
+        if proactive_mode:
+            target.set_setting("proactive", presets_mod.proactive_setting_for(str(proactive_mode)), "agent")
+        elif _one(body.get("proactive")) in ("on", "learn_only", "off"):
+            target.set_setting("proactive", str(_one(body.get("proactive"))), "agent")
+
+        written = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
+        updated_proactive = str(target.settings().get("proactive") or "on")
+        return {
+            "ok": True,
+            "identity": target.id,
+            "name": target.name,
+            "proactive": updated_proactive,
+            "soul": written,
+            "parsed": presets_mod.parse_soul(written, current_proactive=updated_proactive, lang=effective_lang),
         }
     return presets_mod.catalog_payload()
 

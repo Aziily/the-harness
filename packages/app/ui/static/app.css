@@ -2759,10 +2759,21 @@ details.act[open] + .task-live { display: none; }
 .bw-ta-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .bw-link { border: 0; background: transparent; color: var(--ar-accent); font: 500 12px var(--ar-body); cursor: pointer; padding: 2px 4px; }
 .bw-link:hover { text-decoration: underline; }
-.dlg textarea.bw-ta-sm, .dlg textarea.bw-ta-lg { width: 100%; box-sizing: border-box; resize: vertical; padding: 8px 10px; font: 400 13px/1.5 var(--ar-body); background: var(--ar-bg); color: var(--ar-fg); border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); }
+.dlg textarea.bw-ta-sm, .dlg textarea.bw-ta-md, .dlg textarea.bw-ta-lg { width: 100%; box-sizing: border-box; resize: vertical; padding: 8px 10px; font: 400 13px/1.5 var(--ar-body); background: var(--ar-bg); color: var(--ar-fg); border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); }
 .dlg textarea.bw-ta-sm { min-height: 68px; }
+.dlg textarea.bw-ta-md { min-height: 152px; font-family: var(--ar-mono); font-size: 12.5px; }
 .dlg textarea.bw-ta-lg { min-height: 176px; font-family: var(--ar-mono); font-size: 12.5px; }
-.dlg textarea.bw-ta-sm:focus, .dlg textarea.bw-ta-lg:focus { outline: none; border-color: var(--ar-accent); }
+.dlg textarea.bw-ta-sm:focus, .dlg textarea.bw-ta-md:focus, .dlg textarea.bw-ta-lg:focus { outline: none; border-color: var(--ar-accent); }
+
+.bw-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; margin: 4px 0 6px; border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); background: color-mix(in srgb, var(--ar-surface) 60%, var(--ar-bg)); font: 500 12px var(--ar-body); color: var(--ar-muted); }
+.bw-status.is-ok { border-color: color-mix(in srgb, var(--ar-outcome-done) 45%, var(--ar-line)); color: var(--ar-outcome-done); }
+.bw-status.is-custom { border-color: color-mix(in srgb, var(--ar-outcome-refused) 50%, var(--ar-line)); color: var(--ar-outcome-refused); }
+.bw-warn { margin: 4px 0 8px; padding: 7px 10px; border: 1px solid color-mix(in srgb, var(--ar-outcome-failed) 45%, var(--ar-line)); border-radius: var(--r-sm, 6px); background: color-mix(in srgb, var(--ar-outcome-failed) 8%, var(--ar-bg)); font: 500 12.5px/1.45 var(--ar-body); color: var(--ar-fg); }
+.bw-pre { margin: 0; padding: 8px 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 400 12px/1.5 var(--ar-mono); background: var(--ar-bg); color: var(--ar-fg); border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); }
+.bw-pre-old { max-height: 120px; color: var(--ar-muted); }
+.bw-keep-custom { margin-top: 10px; }
+.bw-confirm-chk { margin-top: 10px; font-weight: 500; }
+.dlg .btn.danger:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .dlg .bw-foot .res:empty { display: none; }
 .dlg .bw-foot .res { flex: 1 0 100%; }

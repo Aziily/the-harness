@@ -283,10 +283,12 @@ test('Settings › Integrations, Channels, Learning, and Profile render policy c
     assert.doesNotMatch(profActive, /class="file"/)
     assert.match(profActive, /IDENTITY\.md/)
     assert.match(profActive, /2 lines/)
+    assert.match(profActive, /data-act="persona-wizard"/)
     assert.match(profActive, /data-act="customizations-jump" data-arg="rules" data-rule="persona:SOUL\.md"/)
 
     const profOther = await profile.draw(baseProfileCtx('researcher', [{ id: 'default' }, { id: 'researcher' }]))
     assert.doesNotMatch(profOther, /MEMORY\.md/)
+    assert.match(profOther, /data-act="persona-wizard"/)
     assert.match(profOther, /data-act="persona-modal-edit" data-arg="SOUL\.md"/)
 
     // Inspector header & actions must wrap cleanly instead of crushing title/metadata to 0px or overflowing horizontally

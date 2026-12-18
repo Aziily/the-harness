@@ -319,11 +319,306 @@ _PROACTIVE_TRAIT_LINES = {
     },
 }
 
+# Pre-#283 generated proactive lines, recognized so earlier wizard-created SOUL.md files
+# remain directly editable without forcing manual normalization.
+_LEGACY_PROACTIVE_LINES: dict[str, dict[str, tuple[str, ...]]] = {
+    "zh": {
+        "active": (
+            "初次见面且尚未了解对方（尚无历史对话）时，用符合你性格的口吻主动打招呼；若 USER.md 已有对方的称呼或信息，直接自然使用，不要重复盘问。",
+            "开场保持自然简短，不要抛出一长串编号问卷：先轻松了解对方平时做什么、创建你主要想一起做什么（例如接手项目/日常事务，还是随便聊聊），再顺着对话深入并用记忆工具记下重要偏好。",
+            "接入项目目录或观察到值得关注的变化时，在权限允许范围内主动检查并简明汇报发现。",
+        ),
+        "quiet": (
+            "在后台自主运行期间保持安静克制：启动或日常无异常事件优先静默结束（调用 end_turn_silent），不主动打扰。",
+            "仅在发现明确异常、需要主人确认，或主人直接找你对话时再开口回复。",
+        ),
+        "learn_only": (
+            "自主模式下仅在后台观察与沉淀经验，不主动发送打扰消息；主人直接对话时正常响应。",
+        ),
+        "off": (
+            "仅在主人直接呼叫或提问时响应，不在后台主动发消息。",
+        ),
+    },
+    "en": {
+        "active": (
+            "When meeting your owner for the first time (no prior conversation yet), greet them proactively in your own voice; use any name or details already in USER.md without re-asking them.",
+            "Keep the icebreaker natural and brief rather than a numbered questionnaire: learn what they do and what they want to use you for (specific projects, daily tasks, or casual chat), then follow up naturally and save key facts to memory.",
+            "When a project is connected or notable changes occur, inspect proactively within the place's permission mode and report clear findings.",
+        ),
+        "quiet": (
+            "Stay quiet during routine startup or background observations (end silently with end_turn_silent) instead of interrupting.",
+            "Speak up only when something breaks, owner confirmation is needed, or the owner messages you directly.",
+        ),
+        "learn_only": (
+            "Observe and learn in the background without unsolicited messages; respond normally whenever the owner talks to you.",
+        ),
+        "off": (
+            "Respond only when directly addressed by the owner; do not initiate background messages.",
+        ),
+    },
+}
 
-def synthesize_soul(spec: dict[str, Any] | None, *, name: str = "", lang: str = "zh") -> str:
+_PROACTIVE_LOOKUP: dict[str, tuple[str, str, bool]] = {}
+for _lang, _modes in _PROACTIVE_TRAIT_LINES.items():
+    for _mode_id, _line in _modes.items():
+        _PROACTIVE_LOOKUP[_line] = (_mode_id, _lang, False)
+for _lang, _modes in _LEGACY_PROACTIVE_LINES.items():
+    for _mode_id, _lines in _modes.items():
+        for _line in _lines:
+            _PROACTIVE_LOOKUP.setdefault(_line, (_mode_id, _lang, True))
+
+_STYLE_LOOKUP: dict[str, tuple[str, str]] = {
+    _line: (_style_id, _lang)
+    for _lang, _styles in _STYLE_LINES.items()
+    for _style_id, _line in _styles.items()
+}
+
+_CHAR_LOOKUP: dict[str, tuple[str, str, str]] = {
+    _line: (_char_id, _val, _lang)
+    for _lang, _chars in _CHAR_LINES.items()
+    for _char_id, _opts in _chars.items()
+    for _val, _line in _opts.items()
+}
+
+_TRAIT_LOOKUP: dict[str, tuple[str, str]] = {
+    _line: (_trait_id, _lang)
+    for _lang, _traits in _TRAIT_LINES.items()
+    for _trait_id, _line in _traits.items()
+}
+
+_SOUL_HEADING_RE = re.compile(r"^#\s*soul\s*$", re.IGNORECASE)
+_INTRO_ZH_RE = re.compile(r"^你是\s+(.+?)。$")
+_INTRO_EN_RE = re.compile(r"^You are\s+(.+?)\.$")
+_BULLET_RE = re.compile(r"^[-*]\s+(.+)$")
+
+
+def _fallback_proactive_mode(current_proactive: str | None) -> str:
+    raw = str(current_proactive or "").strip().lower()
+    if raw == "off":
+        return "off"
+    if raw == "learn_only":
+        return "learn_only"
+    return "active"
+
+
+def _strip_soul_shell(text: str) -> str:
+    """Strip HTML comments and an optional leading `# Soul` heading from SOUL.md."""
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    no_comments = re.sub(r"<!--.*?-->", "", normalized, flags=re.S)
+    lines = no_comments.split("\n")
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx < len(lines) and _SOUL_HEADING_RE.fullmatch(lines[idx].strip()):
+        idx += 1
+    return "\n".join(lines[idx:]).strip()
+
+
+def _resolve_lang(lang: str | None, *, default: str = "zh") -> str:
+    """Resolve preset language to 'zh' or 'en', matching community-locale English fallback."""
+    raw = str(lang or "").strip().lower()
+    if not raw:
+        return default
+    return "zh" if raw.startswith("zh") else "en"
+
+
+def parse_soul(
+    text: str,
+    *,
+    current_proactive: str | None = None,
+    lang: str | None = None,
+) -> dict[str, Any]:
+    """Inspect a SOUL.md file and detect whether it contains wizard-generated standard lines.
+
+    Statuses:
+    - `empty`: blank or template-only (`# Soul` + comment); directly editable with defaults.
+    - `standard`: every content line matches our generated standard lines; lossless edit.
+    - `mixed`: generated standard lines detected alongside extra custom lines (custom lines
+      are kept separate so direct edits preserve them verbatim).
+    - `custom`: no standard generated lines detected; caller should offer raw edit or an
+      explicit double-checked normalization flow.
+    """
+    fallback_lang = _resolve_lang(lang, default="zh")
+    fallback_pro = _fallback_proactive_mode(current_proactive)
+    body_text = _strip_soul_shell(text)
+
+    if not body_text:
+        return {
+            "status": "empty",
+            "detected": True,
+            "needs_normalize": False,
+            "has_custom_lines": False,
+            "legacy": False,
+            "lang": fallback_lang,
+            "detected_name": "",
+            "spec": {
+                "proactive_mode": fallback_pro,
+                "base_style": DEFAULT_SPEC["base_style"],
+                "characteristics": dict(DEFAULT_SPEC["characteristics"]),
+                "traits": [],
+            },
+            "matched_lines": [],
+            "custom_lines": [],
+            "custom_text": "",
+            "body_text": "",
+        }
+
+    intro_name = ""
+    intro_lang = ""
+    proactive_mode: str | None = None
+    base_style: str | None = None
+    # Start all characteristics at "default" so an omitted emoji line round-trips as "default"
+    # rather than silently flipping back to DEFAULT_SPEC["characteristics"]["emoji"] == "less".
+    characteristics: dict[str, str] = {c["id"]: "default" for c in CHARACTERISTICS}
+    seen_chars: set[str] = set()
+    traits: list[str] = []
+    lang_votes = {"zh": 0, "en": 0}
+    matched_lines: list[str] = []
+    custom_raw_chunks: list[str] = []
+    custom_lines: list[str] = []
+    legacy = False
+    matched_option_count = 0
+
+    for raw_line in body_text.split("\n"):
+        stripped = raw_line.strip()
+        if not stripped:
+            if custom_raw_chunks and custom_raw_chunks[-1] != "":
+                custom_raw_chunks.append("")
+            continue
+
+        if not intro_name and not matched_lines and not custom_lines:
+            m_zh = _INTRO_ZH_RE.fullmatch(stripped)
+            if m_zh and m_zh.group(1).strip():
+                intro_name = m_zh.group(1).strip()
+                intro_lang = "zh"
+                matched_lines.append(stripped)
+                continue
+            m_en = _INTRO_EN_RE.fullmatch(stripped)
+            if m_en and m_en.group(1).strip():
+                intro_name = m_en.group(1).strip()
+                intro_lang = "en"
+                matched_lines.append(stripped)
+                continue
+
+        m_bul = _BULLET_RE.match(stripped)
+        if m_bul:
+            bullet_body = m_bul.group(1).strip()
+            hit_pro = _PROACTIVE_LOOKUP.get(bullet_body)
+            if hit_pro is not None:
+                mode_id, line_lang, is_legacy = hit_pro
+                if proactive_mode is None or proactive_mode == mode_id:
+                    proactive_mode = mode_id
+                    lang_votes[line_lang] += 1
+                    legacy = legacy or is_legacy
+                    matched_lines.append(stripped)
+                    matched_option_count += 1
+                    continue
+
+            hit_style = _STYLE_LOOKUP.get(bullet_body)
+            if hit_style is not None:
+                style_id, line_lang = hit_style
+                if base_style is None or base_style == style_id:
+                    base_style = style_id
+                    lang_votes[line_lang] += 1
+                    matched_lines.append(stripped)
+                    matched_option_count += 1
+                    continue
+
+            hit_char = _CHAR_LOOKUP.get(bullet_body)
+            if hit_char is not None:
+                char_id, char_val, line_lang = hit_char
+                if char_id not in seen_chars or characteristics[char_id] == char_val:
+                    seen_chars.add(char_id)
+                    characteristics[char_id] = char_val
+                    lang_votes[line_lang] += 1
+                    matched_lines.append(stripped)
+                    matched_option_count += 1
+                    continue
+
+            hit_trait = _TRAIT_LOOKUP.get(bullet_body)
+            if hit_trait is not None:
+                trait_id, line_lang = hit_trait
+                if trait_id in traits or len(traits) < MAX_TRAIT_TAGS:
+                    if trait_id not in traits:
+                        traits.append(trait_id)
+                    lang_votes[line_lang] += 1
+                    matched_lines.append(stripped)
+                    matched_option_count += 1
+                    continue
+
+        custom_lines.append(stripped)
+        custom_raw_chunks.append(raw_line.rstrip())
+
+    # Require at least one recognized option bullet; an arbitrary "You are ..." sentence with
+    # no generated bullets is custom persona prose, not a wizard-generated SOUL.md.
+    if matched_option_count == 0:
+        all_custom = [ln.strip() for ln in body_text.split("\n") if ln.strip()]
+        return {
+            "status": "custom",
+            "detected": False,
+            "needs_normalize": True,
+            "has_custom_lines": True,
+            "legacy": False,
+            "lang": fallback_lang,
+            "detected_name": "",
+            "spec": {
+                "proactive_mode": fallback_pro,
+                "base_style": DEFAULT_SPEC["base_style"],
+                "characteristics": dict(DEFAULT_SPEC["characteristics"]),
+                "traits": [],
+            },
+            "matched_lines": [],
+            "custom_lines": all_custom,
+            "custom_text": body_text,
+            "body_text": body_text,
+        }
+
+    if intro_lang:
+        lang_votes[intro_lang] += 1
+    if lang_votes["zh"] > lang_votes["en"]:
+        detected_lang = "zh"
+    elif lang_votes["en"] > lang_votes["zh"]:
+        detected_lang = "en"
+    else:
+        detected_lang = fallback_lang
+
+    while custom_raw_chunks and custom_raw_chunks[-1] == "":
+        custom_raw_chunks.pop()
+    custom_text = "\n".join(custom_raw_chunks).strip()
+    status = "mixed" if custom_lines else "standard"
+    return {
+        "status": status,
+        "detected": True,
+        "needs_normalize": False,
+        "has_custom_lines": bool(custom_lines),
+        "legacy": legacy,
+        "lang": detected_lang,
+        "detected_name": intro_name,
+        "spec": {
+            "proactive_mode": proactive_mode or fallback_pro,
+            "base_style": base_style or "default",
+            "characteristics": characteristics,
+            "traits": traits,
+        },
+        "matched_lines": matched_lines,
+        "custom_lines": custom_lines,
+        "custom_text": custom_text,
+        "body_text": body_text,
+    }
+
+
+def synthesize_soul(
+    spec: dict[str, Any] | None,
+    *,
+    name: str = "",
+    lang: str = "zh",
+    extra_text: str = "",
+    extra_lines: list[str] | tuple[str, ...] | None = None,
+) -> str:
     """Generate a pure-trait SOUL.md draft from structured wizard choices (personality,
-    disposition, and voice only — zero procedural scripts or tool/runtime instructions)."""
-    lang = "en" if str(lang or "zh").lower().startswith("en") else "zh"
+    disposition, and voice only — zero procedural scripts or tool/runtime instructions).
+    Optional `extra_text` / `extra_lines` are preserved verbatim below the generated lines."""
+    lang = _resolve_lang(lang, default="zh")
     cfg = {**DEFAULT_SPEC, **(spec or {})}
     proactive_mode = str(cfg.get("proactive_mode") or "active")
     base_style = str(cfg.get("base_style") or "default")
@@ -355,7 +650,13 @@ def synthesize_soul(spec: dict[str, Any] | None, *, name: str = "", lang: str = 
         if text:
             lines.append(f"- {text}")
 
-    return "\n".join(lines).strip()
+    core = "\n".join(lines).strip()
+    preserved = str(extra_text or "").replace("\r\n", "\n").strip()
+    if not preserved and extra_lines:
+        preserved = "\n".join(str(ln).rstrip() for ln in extra_lines if str(ln).strip()).strip()
+    if preserved:
+        return f"{core}\n\n{preserved}" if core else preserved
+    return core
 
 
 def catalog_payload(root: Path | None = None) -> dict[str, Any]:
