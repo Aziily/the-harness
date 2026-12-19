@@ -454,6 +454,7 @@ class Life(
         self._observed_seq: dict[str, int] = dict(self._commons_seen_seq)
         self.novelty = SelfWakeNoveltyGuard(identity.directory / NOVELTY_STATE_FILENAME, clock=clock)
         self.contagion = ContagionMonitor(clock=clock)
+        self._last_body_frame: dict | None = None
         self._last_room_to_personal_wake_at: float | None = None
         self.feeds = FeedWatch(identity.directory, clock=clock, fetcher=feed_fetcher)
         self.showcase_store = Showcase(identity, clock=clock)
@@ -1752,7 +1753,7 @@ class Life(
             if pres_id:
                 self.commons_space.bind_presence(pres_id, self.identity.id, self.identity.name)
         own = self._own(place, entry)
-        if not own and kind in ("commons.message", "commons.reaction", "commons.presence"):
+        if not own and kind in ("commons.message", "commons.reaction", "commons.presence", "commons.body", "commons.board_updated"):
             sender_tag = str(data.get("sender") or data.get("from") or "").strip()
             if sender_tag and sender_tag == self.identity.id:
                 own = True
@@ -1960,6 +1961,8 @@ class Life(
         "turn.settled",
         "commons.reaction",
         "commons.presence",
+        "commons.body",
+        "commons.board_updated",
         "commons.room_created",
         "commons.room_renamed",
         "commons.room_deleted",
@@ -2818,12 +2821,7 @@ class Life(
                 self.chats.record(chat, "learned", kind="reaction", name=taken["node"], evidence="demoted")
             return ok
         elif "body" in answer:
-            body_hook = self.hooks.get("body")
-            if body_hook is not None:
-                try:
-                    body_hook(chat, dict(answer["body"]), event, taken)
-                except Exception:
-                    pass
+            self._apply_body_frame(chat, dict(answer["body"]), event, taken)
             ctx_cseqs = tick_ctx.get("consume_seqs") if isinstance(tick_ctx, dict) else None
             ev_seqs = self._valid_seqs(event.get("coalesced_seqs")) if isinstance(event, dict) else []
             if isinstance(event, dict) and event.get("seq") is not None and event["seq"] not in ev_seqs:

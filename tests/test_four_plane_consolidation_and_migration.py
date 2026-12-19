@@ -440,9 +440,10 @@ class FourPlaneConsolidationAndMigrationTests(TestCase):
         # Simulate a legacy pre-4-plane Format 8 tree: move builtin context leaves back to root
         # and remove the new 4-plane nodes, plus add 62 custom nodes (including custom Selector children!).
         for name in (
-            "experience_curation", "memory_consolidation", "tree_evolution", "own_consolidation",
-            "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
+            "experience_curation", "memory_consolidation", "tree_evolution", "evolution_blank_maintenance",
+            "own_consolidation", "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
             "experience_context", "shadow_habits_ctx", "hot_memory_context", "wake_spaces_context", "context_assembly",
+            "body_idle_settle", "cognitive_branches",
         ):
             p = tree_dir / "nodes" / f"{name}.json"
             if p.exists():
@@ -782,9 +783,10 @@ class FourPlaneConsolidationAndMigrationTests(TestCase):
         tree = Tree(ident)
         tree_dir = ident.directory / "tree"
         for name in (
-            "experience_curation", "memory_consolidation", "tree_evolution", "own_consolidation",
-            "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
+            "experience_curation", "memory_consolidation", "tree_evolution", "evolution_blank_maintenance",
+            "own_consolidation", "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
             "experience_context", "shadow_habits_ctx", "hot_memory_context", "wake_spaces_context", "context_assembly",
+            "body_idle_settle", "cognitive_branches",
         ):
             p = tree_dir / "nodes" / f"{name}.json"
             if p.exists():
@@ -914,9 +916,10 @@ class FourPlaneConsolidationAndMigrationTests(TestCase):
         tree = Tree(ident)
         tree_dir = ident.directory / "tree"
         for name in (
-            "experience_curation", "memory_consolidation", "tree_evolution", "own_consolidation",
-            "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
+            "experience_curation", "memory_consolidation", "tree_evolution", "evolution_blank_maintenance",
+            "own_consolidation", "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
             "experience_context", "shadow_habits_ctx", "hot_memory_context", "wake_spaces_context", "context_assembly",
+            "body_idle_settle", "cognitive_branches",
         ):
             p = tree_dir / "nodes" / f"{name}.json"
             if p.exists():
@@ -1063,9 +1066,10 @@ class FourPlaneConsolidationAndMigrationTests(TestCase):
         tree = Tree(ident)
         tree_dir = ident.directory / "tree"
         for name in (
-            "experience_curation", "memory_consolidation", "tree_evolution", "own_consolidation",
-            "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
+            "experience_curation", "memory_consolidation", "tree_evolution", "evolution_blank_maintenance",
+            "own_consolidation", "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
             "experience_context", "shadow_habits_ctx", "hot_memory_context", "wake_spaces_context", "context_assembly",
+            "body_idle_settle", "cognitive_branches",
         ):
             p = tree_dir / "nodes" / f"{name}.json"
             if p.exists():
@@ -1162,9 +1166,10 @@ class FourPlaneConsolidationAndMigrationTests(TestCase):
         tree = Tree(ident)
         tree_dir = ident.directory / "tree"
         for name in (
-            "experience_curation", "memory_consolidation", "tree_evolution", "own_consolidation",
-            "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
+            "experience_curation", "memory_consolidation", "tree_evolution", "evolution_blank_maintenance",
+            "own_consolidation", "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
             "experience_context", "shadow_habits_ctx", "hot_memory_context", "wake_spaces_context", "context_assembly",
+            "body_idle_settle", "cognitive_branches",
         ):
             p = tree_dir / "nodes" / f"{name}.json"
             if p.exists():
@@ -1287,9 +1292,10 @@ class FourPlaneConsolidationAndMigrationTests(TestCase):
         tree = Tree(ident)
         tree_dir = ident.directory / "tree"
         for nname in (
-            "experience_curation", "memory_consolidation", "tree_evolution", "own_consolidation",
-            "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
+            "experience_curation", "memory_consolidation", "tree_evolution", "evolution_blank_maintenance",
+            "own_consolidation", "context_compaction", "self_maintenance", "shared_room_exp", "private_exp",
             "experience_context", "shadow_habits_ctx", "hot_memory_context", "wake_spaces_context", "context_assembly",
+            "body_idle_settle", "cognitive_branches",
         ):
             p = tree_dir / "nodes" / f"{nname}.json"
             if p.exists():

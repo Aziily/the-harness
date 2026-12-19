@@ -969,6 +969,40 @@ COMMONS_ETIQUETTE_NODE: dict[str, Any] = {
     },
 }
 
+EXT_NEXTGEN_NODES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "cognitive_branches",
+        "parent": "dispatch",
+        "order": 650.0,
+        "kind": "selector",
+        "selection": "modulated",
+        "invariant": "soft",
+        "about": "dynamic modulated competition selector for emerging soft branches",
+        "when": {"fact": "asleep", "is": False},
+        "do": None,
+    },
+    {
+        "name": "body_idle_settle",
+        "parent": "cognitive_branches",
+        "order": 100.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "high-drive idle moment -> settle embodied posture at zero model cost",
+        "when": {"all": [{"event": "world.idle"}, {"drive_gte": 1.15}]},
+        "do": {"body": {"mood": "calm", "activity": "idle", "gesture": "rest"}},
+    },
+    {
+        "name": "evolution_blank_maintenance",
+        "parent": "self_maintenance",
+        "order": 300.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "settled evolution event -> blank-model maintenance entry",
+        "when": {"event": ["evolution.maintain_settled", "evolution.split_counterexample"]},
+        "do": {"wake": {"whose": "own", "mode": "wake"}},
+    },
+)
+
 T_MIN_HARD_NODES: dict[str, dict[str, Any]] = {
     n["name"]: _canonical_node_payload(n)
     for n in T_MIN_NODES
@@ -983,6 +1017,7 @@ _ALL_SEED_NODES: tuple[dict[str, Any], ...] = (
     *EXT_PLAN_MODE_NODES,
     *EXT_LEARNING_NODES,
     *RULE_AUTONOMOUS_NODES,
+    *EXT_NEXTGEN_NODES,
     THOUGHT_MOMENTUM_NODE,
     PRACTICE_DUE_NODE,
     NATURAL_VOICE_NODE,
@@ -1033,6 +1068,8 @@ BUILTIN_NODE_LABELS: dict[str, dict[str, str]] = {
     "owner_calendar_due": {"zh": "主人日程到期唤醒", "en": "Owner calendar due"},
     "named": {"zh": "被点名或提及唤醒", "en": "Wake when addressed"},
     "action_failed": {"zh": "动作失败通知与复盘", "en": "Failed action review"},
+    "cognitive_branches": {"zh": "动态竞争分支", "en": "Modulated cognitive branches"},
+    "body_idle_settle": {"zh": "空闲具身舒展", "en": "Idle posture settle"},
     "awake_own": {"zh": "自主额度可用", "en": "Awake with own budget"},
     "deferred_wakeup": {"zh": "额度恢复后处理积压", "en": "Catch up deferred events"},
     "skill_escalated": {"zh": "技能求助模型唤醒", "en": "Skill escalation wake"},
@@ -1056,6 +1093,7 @@ BUILTIN_NODE_LABELS: dict[str, dict[str, str]] = {
     "experience_curation": {"zh": "经历摘要归整", "en": "Experience curation"},
     "memory_consolidation": {"zh": "静默后记忆整合", "en": "Memory consolidation"},
     "tree_evolution": {"zh": "空闲候选习惯演化", "en": "Tree habit evolution"},
+    "evolution_blank_maintenance": {"zh": "白模独立维护入口", "en": "Blank-model maintenance entry"},
     # Legacy aliases
     "sleep_notice": {"zh": "自主额度用尽通知", "en": "Asleep budget notice"},
     "failed": {"zh": "动作失败通知与复盘", "en": "Failed action review"},
@@ -1131,6 +1169,7 @@ def _seed_signature() -> str:
             "ext_plan_mode": EXT_PLAN_MODE_NODES,
             "ext_learning": EXT_LEARNING_NODES,
             "rule_autonomous": RULE_AUTONOMOUS_NODES,
+            "ext_nextgen": EXT_NEXTGEN_NODES,
             "thought_momentum": THOUGHT_MOMENTUM_NODE,
             "practice_due": PRACTICE_DUE_NODE,
             "natural_voice": NATURAL_VOICE_NODE,
@@ -1223,6 +1262,8 @@ def _build_seed_template() -> Path:
             write_node_file(tmp, ACTION_BEFORE_REPLY_NODE)
             write_node_file(tmp, COMMONS_SIDEBAR_QUIET_NODE)
             write_node_file(tmp, COMMONS_ETIQUETTE_NODE)
+            for node in EXT_NEXTGEN_NODES:
+                write_node_file(tmp, node)
             _run_git(tmp, "add", "nodes")
             _run_git(tmp, "commit", "-q", "-m", "agent/ghost-bot: include thought_momentum, practice_due, natural_voice, conversational_presence, action_before_reply, and commons ergonomics")
 
@@ -1285,6 +1326,8 @@ def init_tree_repo(repo_dir: Path, *, initial_branch: str = "main") -> None:
     all_nodes[ACTION_BEFORE_REPLY_NODE["name"]] = deepcopy(ACTION_BEFORE_REPLY_NODE)
     all_nodes[COMMONS_SIDEBAR_QUIET_NODE["name"]] = deepcopy(COMMONS_SIDEBAR_QUIET_NODE)
     all_nodes[COMMONS_ETIQUETTE_NODE["name"]] = deepcopy(COMMONS_ETIQUETTE_NODE)
+    for n in EXT_NEXTGEN_NODES:
+        all_nodes[n["name"]] = deepcopy(n)
     for n in all_nodes.values():
         write_node_file(repo_dir, n)
 

@@ -170,6 +170,11 @@ class _LifeTreeMixin:
                 else {}
             ),
             "presence": self.identity.presence(),
+            "body": (
+                dict(self._last_body_frame)
+                if isinstance(getattr(self, "_last_body_frame", None), dict)
+                else None
+            ),
             "facts": view_facts,
             "places": [
                 {

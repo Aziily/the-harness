@@ -52,6 +52,8 @@ DEFAULT_PROACTIVE = {"folder": "do", "ssh": "do", "browser": "off", "desktop": "
 LOOK_SECONDS, QUIET_SECONDS = 3.0, 2.0
 # A space's action outcome is waited for ACT; a space not there is tried again after RETRY, doubling up to RETRY_MAX.
 ACT_SECONDS, RETRY_SECONDS, RETRY_MAX = 90.0, 10.0, 300.0
+DEFAULT_MAX_CASCADE_EVENTS = 16
+DEFAULT_MAX_ENTITIES = 256
 IGNORED = frozenset({
     ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     "node_modules", ".venv", "venv", ".tox", ".nox", ".harness",
@@ -696,6 +698,36 @@ class Place:
     def __init__(self, row, tell):
         self.row, self.id, self.kind, self.tell = row, row["id"], row["kind"], tell
         self.online = False
+        self.max_cascade_events = max(1, int(row.get("max_cascade_events") or DEFAULT_MAX_CASCADE_EVENTS))
+        self.max_entities = max(1, int(row.get("max_entities") or DEFAULT_MAX_ENTITIES))
+        self.cascade_truncations = 0
+        self.capacity_rejections = 0
+
+    def bound_cascade_events(self, events) -> tuple[list, int]:
+        """Enforce `max_cascade_events` conservation cap on a single propagation batch."""
+        items = list(events or ())
+        if len(items) <= self.max_cascade_events:
+            return items, 0
+        truncated = len(items) - self.max_cascade_events
+        self.cascade_truncations += 1
+        return items[: self.max_cascade_events], truncated
+
+    def check_entity_capacity(self, current_count: int, *, adding: int = 1) -> tuple[bool, dict | None]:
+        """Enforce `max_entities` conservation cap before inserting entities into this place."""
+        cur = max(0, int(current_count))
+        req = cur + max(0, int(adding))
+        if req <= self.max_entities:
+            return True, None
+        self.capacity_rejections += 1
+        return False, {
+            "ok": False,
+            "error": "capacity_exceeded",
+            "reason": "max_entities_exceeded",
+            "place": self.id,
+            "limit": self.max_entities,
+            "current": cur,
+            "requested": req,
+        }
 
     def start(self) -> None:
         self.online = True

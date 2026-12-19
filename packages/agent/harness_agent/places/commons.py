@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+from copy import deepcopy
 import hashlib
 import json
 import mimetypes
@@ -42,6 +43,9 @@ REACTION_MAX_LEN = 16
 MESSAGE_MAX_LEN = 4000
 SHARED_FILE_MAX_BYTES = 512 * 1024
 SHARED_DIR_MAX_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_BOARD_ENTRIES = 256
+DEFAULT_MAX_CASCADE_EVENTS = 16
+BODY_FRAME_FIELDS = ("mood", "activity", "gesture", "note")
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _MENTION_RE = re.compile(r"(?:^|(?<=[\s(\[「（，、。！？:：]))@([A-Za-z0-9_\-\u4e00-\u9fff]{1,48})")
 _EXT_KINDS: dict[str, str] = {
@@ -84,7 +88,7 @@ VOCABULARY: dict[str, Any] = {
     "types": {
         "commons.room": {"line": "A shared room identified by slug (`id`), `title`, and recent messages."},
         "commons.message": {"line": "A message in a room: `id`, `room`, `sender`, `name`, `text`, `time`, `reactions`."},
-        "commons.member": {"line": "A participant present in Commons with optional ambient `presence`."},
+        "commons.member": {"line": "A participant present in Commons with optional ambient `presence` and embodied `body`."},
     },
     "verbs": {
         "commons.send": {
@@ -262,6 +266,8 @@ VOCABULARY: dict[str, Any] = {
         "commons.room_deleted": {"line": "A Commons room was deleted.", "perceived": "all"},
         "commons.message_deleted": {"line": "A message was deleted from a Commons room.", "perceived": "all"},
         "commons.presence": {"line": "A participant updated their ambient presence in Commons.", "perceived": "all"},
+        "commons.body": {"line": "A participant updated their embodied body state in Commons.", "perceived": "all"},
+        "commons.board_updated": {"line": "A shared coordination board in Commons was updated.", "perceived": "all"},
         "commons.file_updated": {"line": "A shared file in Commons was created, updated, or removed.", "perceived": "all"},
     },
     "forms": {"text": {"media": "text/plain", "line": "Recent room messages, one per line."}},
@@ -457,20 +463,58 @@ def _replay_reaction(state: dict, row: dict) -> None:
     state[key] = {"reaction": token, "sender": sender, "name": row.get("name") or sender, "time": ts}
 
 
+def normalize_body_frame(body_frame: dict[str, Any] | None, *, now: float) -> dict[str, Any]:
+    """Normalize a 0-LLM embodied body frame aligned with `packages/avatar` (`mood`, `activity`, `gesture`, `note`)."""
+    if not isinstance(body_frame, dict):
+        raise ValueError("body_frame must be a dict")
+    mood = " ".join(str(body_frame.get("mood") or "neutral").split()).strip()[:64] or "neutral"
+    activity = " ".join(str(body_frame.get("activity") or "idle").split()).strip()[:64] or "idle"
+    gesture = " ".join(str(body_frame.get("gesture") or "none").split()).strip()[:64] or "none"
+    note = " ".join(str(body_frame.get("note") or "").split()).strip()[:160]
+    return {
+        "mood": mood,
+        "activity": activity,
+        "gesture": gesture,
+        "note": note,
+        "updated": float(now),
+    }
+
+
+def _raw_file_sha256(path: Path) -> tuple[bytes, str]:
+    """Read raw file bytes and compute SHA-256 directly (immune to Windows CRLF/LF text translation)."""
+    raw = path.read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
 class CommonsSpace:
     """Persistent zero-config local multi-agent Commons server speaking ASP v0."""
 
-    def __init__(self, root: Path, *, clock=time.time, feed_fetcher=None, article_fetcher=None):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        clock=time.time,
+        feed_fetcher=None,
+        article_fetcher=None,
+        max_board_entries: int = DEFAULT_MAX_BOARD_ENTRIES,
+        max_cascade_events: int = DEFAULT_MAX_CASCADE_EVENTS,
+    ):
         self.root = Path(root)
         self.rooms_dir = self.root / "rooms"
         self.rooms_dir.mkdir(parents=True, exist_ok=True)
         self.files_dir = self.root / "files"
         self.files_dir.mkdir(parents=True, exist_ok=True)
+        self.boards_dir = self.root / "boards"
+        self.boards_dir.mkdir(parents=True, exist_ok=True)
         self._locks_dir = self.root / ".locks"
         self._locks_dir.mkdir(parents=True, exist_ok=True)
         self.meta_path = self.root / "rooms.json"
         self.files_meta_path = self.root / "files.json"
         self.clock = clock
+        self.max_board_entries = max(1, int(max_board_entries))
+        self.max_cascade_events = max(1, int(max_cascade_events))
+        self.cascade_truncations = 0
+        self.capacity_rejections = 0
         self._lock = threading.RLock()
         self.feeds = FeedWatch(
             self.root,
@@ -488,7 +532,8 @@ class CommonsSpace:
         self._idempotency_index: dict[str, dict[str, dict[str, Any]]] = {}
         self._room_file_sizes: dict[str, int] = {}
         self._files_meta: dict[str, dict[str, Any]] = {}
-        self._members: dict[str, dict[str, Any]] = {}  # sender_id -> {id, name, presence, online, updated}
+        self._boards: dict[str, dict[str, Any]] = {}
+        self._members: dict[str, dict[str, Any]] = {}  # sender_id -> {id, name, presence, online, updated, body?}
         self._room_presence: dict[str, dict[str, str]] = {}  # room_slug -> {sender_id: coarse presence override}
         self._presence_map: dict[str, tuple[str, str]] = {}  # asp presence -> (sender_id, sender_name)
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -657,6 +702,308 @@ class CommonsSpace:
         with file_lock(self._locks_dir / f"room-{lock_key}.lock"):
             yield
 
+    @contextlib.contextmanager
+    def _board_lock(self, slug: str):
+        """Per-board cross-process lock serializing CAS updates and atomic claims."""
+        self._locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_key = hashlib.sha256(str(slug).encode("utf-8")).hexdigest()[:24]
+        with file_lock(self._locks_dir / f"board-{lock_key}.lock"):
+            yield
+
+    @staticmethod
+    def _board_slug(board_id: str) -> str:
+        norm = str(board_id or "default").strip()
+        if norm.startswith("board:"):
+            norm = norm.split(":", 1)[1].strip()
+        if not norm:
+            return "default"
+        return slugify_room(norm)
+
+    def _load_board_unlocked(self, slug: str) -> dict[str, Any]:
+        path = self.boards_dir / f"{slug}.json"
+        if path.is_file():
+            try:
+                raw = path.read_bytes()
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    entries = parsed.get("entries")
+                    return {
+                        "board_id": slug,
+                        "version": max(0, int(parsed.get("version") or 0)),
+                        "claimed_by": str(parsed.get("claimed_by") or "").strip(),
+                        "entries": dict(entries) if isinstance(entries, dict) else {},
+                        "updated": float(parsed.get("updated") or 0.0),
+                    }
+            except (OSError, ValueError):
+                pass
+        cached = self._boards.get(slug)
+        if isinstance(cached, dict):
+            return deepcopy(cached)
+        return {
+            "board_id": slug,
+            "version": 0,
+            "claimed_by": "",
+            "entries": {},
+            "updated": 0.0,
+        }
+
+    def _save_board_unlocked(self, slug: str, board: dict[str, Any]) -> None:
+        self.boards_dir.mkdir(parents=True, exist_ok=True)
+        target = self.boards_dir / f"{slug}.json"
+        encoded = (json.dumps(board, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp.write_bytes(encoded)
+            tmp.replace(target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        self._boards[slug] = deepcopy(board)
+
+    def emit_bounded_cascade(
+        self,
+        events: list[tuple[str, dict[str, Any]]],
+        *,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Emit up to `self.max_cascade_events` ASP events in one propagation wave."""
+        total = len(events)
+        limit = self.max_cascade_events
+        to_emit = events[:limit]
+        truncated = max(0, total - len(to_emit))
+        if truncated > 0:
+            with self._lock:
+                self.cascade_truncations += 1
+        for ev_type, payload in to_emit:
+            self._emit_asp(ev_type, payload, source=source)
+        return {
+            "emitted": len(to_emit),
+            "truncated": truncated,
+            "capped": truncated > 0,
+            "limit": limit,
+        }
+
+    def read_board(self, board_id: str = "default") -> dict[str, Any]:
+        """Read a shared coordination board with its current optimistic-CAS `version` and `entries`."""
+        slug = self._board_slug(board_id)
+        with self._lock, self._board_lock(slug):
+            board = self._load_board_unlocked(slug)
+            self._boards[slug] = deepcopy(board)
+            return {
+                "board_id": slug,
+                "version": int(board["version"]),
+                "claimed_by": str(board.get("claimed_by") or ""),
+                "entries": deepcopy(board["entries"]),
+                "entry_count": len(board["entries"]),
+                "max_board_entries": self.max_board_entries,
+                "updated": float(board.get("updated") or 0.0),
+            }
+
+    def update_board(
+        self,
+        board_id: str = "default",
+        *,
+        actor_id: str,
+        updates: dict[str, Any] | None = None,
+        expected_version: int | None = None,
+        claim_key: str | None = None,
+        claim_if_unclaimed: bool = False,
+        actor_name: str | None = None,
+        cascade_events: list[dict[str, Any]] | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update a shared Commons board with optimistic CAS (`expected_version`),
+        atomic `claim_if_unclaimed` ownership locking, and strict conservation caps
+        (`max_board_entries`, `max_cascade_events`)."""
+        actor = str(actor_id or "").strip()
+        if not actor:
+            raise ValueError("actor_id is required")
+        if updates is not None and not isinstance(updates, dict):
+            raise ValueError("updates must be a dict or None")
+        exp_ver: int | None = None
+        if expected_version is not None:
+            if isinstance(expected_version, bool):
+                raise ValueError("expected_version must be a non-negative integer")
+            try:
+                exp_ver = int(expected_version)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid expected_version {expected_version!r}") from exc
+            if exp_ver < 0:
+                raise ValueError("expected_version must be >= 0")
+        ckey = str(claim_key or "").strip() or None
+        claim_flag = parse_bool_flag(claim_if_unclaimed, name="claim_if_unclaimed", default=False)
+        slug = self._board_slug(board_id)
+        now = float(self.clock())
+        clean_updates = dict(updates or {})
+
+        with self._lock, self._board_lock(slug):
+            board = self._load_board_unlocked(slug)
+            cur_ver = int(board["version"])
+            if exp_ver is not None and cur_ver != exp_ver:
+                return {
+                    "ok": False,
+                    "error": "conflict",
+                    "reason": "version_mismatch",
+                    "board_id": slug,
+                    "expected_version": exp_ver,
+                    "current_version": cur_ver,
+                }
+
+            entries: dict[str, Any] = deepcopy(board["entries"])
+            board_claimed_by = str(board.get("claimed_by") or "").strip()
+
+            if claim_flag:
+                if ckey is not None:
+                    cur_entry = entries.get(ckey)
+                    cur_owner = str(cur_entry.get("claimed_by") or "").strip() if isinstance(cur_entry, dict) else ""
+                    if cur_owner and cur_owner != actor:
+                        return {
+                            "ok": False,
+                            "error": "conflict",
+                            "reason": "already_claimed",
+                            "board_id": slug,
+                            "claim_key": ckey,
+                            "claimed_by": cur_owner,
+                            "current_version": cur_ver,
+                        }
+                else:
+                    if board_claimed_by and board_claimed_by != actor:
+                        return {
+                            "ok": False,
+                            "error": "conflict",
+                            "reason": "already_claimed",
+                            "board_id": slug,
+                            "claim_key": None,
+                            "claimed_by": board_claimed_by,
+                            "current_version": cur_ver,
+                        }
+
+            changed_keys: list[str] = []
+            for raw_k, val in clean_updates.items():
+                key = str(raw_k).strip()
+                if not key:
+                    continue
+                if val is None:
+                    if key in entries:
+                        entries.pop(key, None)
+                        changed_keys.append(key)
+                elif isinstance(val, dict) and isinstance(entries.get(key), dict):
+                    merged = {**entries[key], **deepcopy(val)}
+                    entries[key] = merged
+                    changed_keys.append(key)
+                else:
+                    entries[key] = deepcopy(val)
+                    changed_keys.append(key)
+
+            if ckey is not None:
+                cur_entry = entries.get(ckey)
+                if isinstance(cur_entry, dict):
+                    entry_dict = dict(cur_entry)
+                elif cur_entry is not None:
+                    entry_dict = {"value": cur_entry}
+                else:
+                    entry_dict = {}
+                if claim_flag or "claimed_by" not in entry_dict:
+                    entry_dict["claimed_by"] = actor
+                    entry_dict["claimed_at"] = now
+                entries[ckey] = entry_dict
+                if ckey not in changed_keys:
+                    changed_keys.append(ckey)
+            elif claim_flag:
+                board_claimed_by = actor
+
+            if len(entries) > self.max_board_entries:
+                self.capacity_rejections += 1
+                return {
+                    "ok": False,
+                    "error": "capacity_exceeded",
+                    "reason": "max_board_entries_exceeded",
+                    "board_id": slug,
+                    "limit": self.max_board_entries,
+                    "current_entries": len(board["entries"]),
+                    "requested_entries": len(entries),
+                    "current_version": cur_ver,
+                }
+
+            new_ver = cur_ver + 1
+            new_board = {
+                "board_id": slug,
+                "version": new_ver,
+                "claimed_by": board_claimed_by,
+                "entries": entries,
+                "updated": now,
+            }
+            self._save_board_unlocked(slug, new_board)
+            sname = str(actor_name or (self._members.get(actor) or {}).get("name") or actor)
+
+        to_broadcast: list[tuple[str, dict[str, Any]]] = []
+        if cascade_events is not None:
+            for item in cascade_events:
+                if isinstance(item, dict):
+                    ev_kind = str(item.get("type") or "commons.board_updated")
+                    ev_data = dict(item.get("data") if isinstance(item.get("data"), dict) else item)
+                    ev_data.setdefault("board_id", slug)
+                    ev_data.setdefault("version", new_ver)
+                    ev_data.setdefault("sender", actor)
+                    ev_data.setdefault("name", sname)
+                    ev_data.setdefault("mediated", False)
+                    ev_data.setdefault("others", True)
+                    ev_data.setdefault("time", now)
+                    to_broadcast.append((ev_kind, ev_data))
+        elif changed_keys:
+            for key in changed_keys:
+                to_broadcast.append((
+                    "commons.board_updated",
+                    {
+                        "board_id": slug,
+                        "key": key,
+                        "version": new_ver,
+                        "sender": actor,
+                        "name": sname,
+                        "mediated": False,
+                        "others": True,
+                        "time": now,
+                    },
+                ))
+        else:
+            to_broadcast.append((
+                "commons.board_updated",
+                {
+                    "board_id": slug,
+                    "version": new_ver,
+                    "claimed_by": board_claimed_by,
+                    "sender": actor,
+                    "name": sname,
+                    "mediated": False,
+                    "others": True,
+                    "time": now,
+                },
+            ))
+
+        cascade_report = self.emit_bounded_cascade(to_broadcast, source=source)
+        effective_claimed = (
+            str(entries[ckey].get("claimed_by") or "")
+            if (ckey is not None and isinstance(entries.get(ckey), dict))
+            else board_claimed_by
+        )
+        return {
+            "ok": True,
+            "board_id": slug,
+            "version": new_ver,
+            "claimed_by": effective_claimed,
+            "entries": deepcopy(entries),
+            "entry_count": len(entries),
+            "max_board_entries": self.max_board_entries,
+            "updated": now,
+            "emitted_events": cascade_report["emitted"],
+            "cascade_truncated": cascade_report["capped"],
+            "truncated_events": cascade_report["truncated"],
+            "max_cascade_events": self.max_cascade_events,
+        }
+
     def _append_room_row(self, room: str, row: dict[str, Any]) -> None:
         path = self.rooms_dir / f"{room}.jsonl"
         with path.open("a", encoding="utf-8") as fh:
@@ -821,18 +1168,115 @@ class CommonsSpace:
 
     # -- public synchronous domain API (SSOT for Host HTTP, TUI, CLI, Life) --------------
 
-    def register_member(self, member_id: str, name: str, *, presence: str | None = None, online: bool = True) -> dict[str, Any]:
+    def register_member(
+        self,
+        member_id: str,
+        name: str,
+        *,
+        presence: str | None = None,
+        online: bool = True,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            existing = self._members.get(member_id) or {}
-            row = {
-                "id": str(member_id),
-                "name": str(name or member_id),
+            sid = str(member_id)
+            existing = self._members.get(sid) or {}
+            now = self.clock()
+            row: dict[str, Any] = {
+                "id": sid,
+                "name": str(name or sid),
                 "presence": str(presence if presence is not None else existing.get("presence") or "").strip()[:160],
                 "online": bool(online),
-                "updated": self.clock(),
+                "updated": now,
             }
-            self._members[str(member_id)] = row
-            return dict(row)
+            if body is not None:
+                row["body"] = normalize_body_frame(body, now=now)
+            elif isinstance(existing.get("body"), dict):
+                row["body"] = dict(existing["body"])
+            self._members[sid] = row
+            out = dict(row)
+            if isinstance(out.get("body"), dict):
+                out["body"] = dict(out["body"])
+            return out
+
+    def update_resident_body(
+        self,
+        sender_id: str,
+        body_frame: dict[str, Any],
+        *,
+        sender_name: str | None = None,
+        room: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        """Update a resident's structured 0-LLM embodied body state (`mood`, `activity`, `gesture`, `note`).
+
+        Only emits a lightweight, non-waking (`mediated=False`, `warrants_wake=False`) `commons.body`
+        event when the embodied state actually changes, preventing self-wake storms.
+        """
+        sid = str(sender_id or "").strip()
+        if not sid:
+            raise ValueError("sender_id is required")
+        slug = self._resolve_room_slug(room) if room else None
+        now = float(self.clock())
+        frame = normalize_body_frame(body_frame, now=now)
+        changed = False
+        with self._lock:
+            existing = self._members.get(sid) or {}
+            sname = str(sender_name or existing.get("name") or sid)
+            prev_body = existing.get("body") if isinstance(existing.get("body"), dict) else None
+            if prev_body is None or any(prev_body.get(k) != frame.get(k) for k in BODY_FRAME_FIELDS):
+                changed = True
+            stored_body = dict(frame) if changed else dict(prev_body)
+            row: dict[str, Any] = {
+                "id": sid,
+                "name": sname,
+                "presence": str(existing.get("presence") or "").strip()[:160],
+                "online": bool(existing.get("online", True)),
+                "updated": now if changed else float(existing.get("updated") or now),
+                "body": stored_body,
+            }
+            self._members[sid] = row
+            out = dict(row)
+            out["body"] = dict(stored_body)
+            out["changed"] = changed
+            if slug:
+                out["room"] = slug
+        if changed:
+            self._emit_asp(
+                "commons.body",
+                {
+                    "sender": sid,
+                    "name": sname,
+                    **({"room": slug} if slug else {}),
+                    "body": dict(stored_body),
+                    "mediated": False,
+                    "warrants_wake": False,
+                    "others": True,
+                    "time": now,
+                },
+                source=source,
+            )
+        return out
+
+    def get_resident_body(self, sender_id: str) -> dict[str, Any] | None:
+        """Return a copy of `sender_id`'s latest embodied body state, or `None` if unset."""
+        sid = str(sender_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            member = self._members.get(sid)
+            if not isinstance(member, dict):
+                return None
+            body = member.get("body")
+            return dict(body) if isinstance(body, dict) else None
+
+    def list_resident_bodies(self) -> dict[str, dict[str, Any]]:
+        """Return a snapshot mapping `resident_id -> body_frame` for all embodied residents."""
+        with self._lock:
+            return {
+                str(mid): dict(m["body"])
+                for mid, m in self._members.items()
+                if isinstance(m, dict) and isinstance(m.get("body"), dict)
+            }
 
     def _resolve_room_slug(self, room: str) -> str:
         norm = str(room or "").strip()
@@ -1132,6 +1576,8 @@ class CommonsSpace:
             rows = []
             for m in self._members.values():
                 row = dict(m)
+                if isinstance(row.get("body"), dict):
+                    row["body"] = dict(row["body"])
                 if overrides and row["id"] in overrides:
                     row["presence"] = overrides[row["id"]]
                 rows.append(row)
@@ -1621,8 +2067,7 @@ class CommonsSpace:
                 raise ValueError(f"shared file exceeds {SHARED_FILE_MAX_BYTES} bytes limit")
             kind, mime = self._file_kind_and_mime(target)
             meta = self._files_meta.get(rel) or {}
-            raw = target.read_bytes()
-            digest = hashlib.sha256(raw).hexdigest()
+            raw, digest = _raw_file_sha256(target)
             row: dict[str, Any] = {
                 "path": rel,
                 "name": target.name,
@@ -1661,9 +2106,11 @@ class CommonsSpace:
         chunk = text.encode("utf-8")
         with self._lock, self._file_lock(rel):
             existed = target.is_file()
-            prev_raw = target.read_bytes() if existed else b""
+            if existed:
+                prev_raw, current_sha = _raw_file_sha256(target)
+            else:
+                prev_raw, current_sha = b"", ""
             prev_size = len(prev_raw)
-            current_sha = hashlib.sha256(prev_raw).hexdigest() if existed else ""
             if not is_append and existed and not exp_sha:
                 raise CommonsFileConflict(
                     rel,

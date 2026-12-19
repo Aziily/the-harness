@@ -46,6 +46,7 @@ from harness_agent.tree.tree_git import (
     EXT_CALENDAR_NODES,
     EXT_CHANNELS_NODES,
     EXT_LEARNING_NODES,
+    EXT_NEXTGEN_NODES,
     EXT_PLAN_MODE_NODES,
     NATURAL_VOICE_NODE,
     RULE_AUTONOMOUS_NODES,
@@ -60,7 +61,7 @@ from harness_agent.tree.tree_git import (
     write_node_file,
 )
 
-SCHEMA_VERSION = "4plane-v1"
+SCHEMA_VERSION = "4plane-v2"
 REQUIRED_PLANES: tuple[str, ...] = ("safety", "context_assembly", "dispatch", "self_maintenance")
 _UPGRADE_PENDING_NAME = ".upgrade-pending.json"
 _POST_UPGRADE_NAME = "post-upgrade.json"
@@ -104,10 +105,17 @@ _CANONICAL_ALL_BY_NAME: dict[str, dict[str, Any]] = {
         EXT_PLAN_MODE_NODES,
         EXT_LEARNING_NODES,
         RULE_AUTONOMOUS_NODES,
+        EXT_NEXTGEN_NODES,
         (NATURAL_VOICE_NODE, CONVERSATIONAL_PRESENCE_NODE, ACTION_BEFORE_REPLY_NODE, COMMONS_ETIQUETTE_NODE),
     )
     for n in group
 }
+
+_NEXTGEN_REQUIRED_NODES: tuple[str, ...] = (
+    "cognitive_branches",
+    "body_idle_settle",
+    "evolution_blank_maintenance",
+)
 
 _FOUR_PLANE_REQUIRED_NODES: tuple[str, ...] = (
     "context_assembly",
@@ -121,6 +129,7 @@ _FOUR_PLANE_REQUIRED_NODES: tuple[str, ...] = (
     "experience_curation",
     "memory_consolidation",
     "tree_evolution",
+    *_NEXTGEN_REQUIRED_NODES,
 )
 
 _EXPERIENCE_PROVIDERS = frozenset({"action_ledger", "experience", "curated_experience_shared"})

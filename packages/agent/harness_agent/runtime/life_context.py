@@ -2367,7 +2367,7 @@ class _LifeContextMixin:
         if (
             chat != MAIN
             and (others or self._is_shared_chat(chat))
-            and kind not in ("commons.reaction", "commons.presence", "place.online", "place.offline", "asp.outcome", "room.handoff")
+            and kind not in ("commons.reaction", "commons.presence", "commons.body", "place.online", "place.offline", "asp.outcome", "room.handoff")
         ):
             is_owner = bool(data.get("owner") or data.get("from_owner"))
             place_label, trust = self._experience_place_and_trust(chat, authority="owner" if is_owner else "other")
@@ -2459,6 +2459,7 @@ class _LifeContextMixin:
                             and kind not in (
                                 "commons.reaction",
                                 "commons.presence",
+                                "commons.body",
                                 "place.online",
                                 "place.offline",
                                 "asp.outcome",

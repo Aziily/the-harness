@@ -1,0 +1,6 @@
+---
+agent: minor
+---
+Add unified world resident embodiment syncing 0-LLM Behavior Tree `body` frames (`mood`, `activity`, `gesture`, `note`) directly to `CommonsSpace` member state and `Life.state_snapshot()["body"]` without self-wake loops, raw-byte SHA-256 verification for Windows CRLF-safe shared files, atomic shared board CAS (`read_board`/`update_board` with `expected_version`, `claim_if_unclaimed`, `max_board_entries`, and `max_cascade_events` conservation caps in `CommonsSpace` and `Place`), and lossless `4plane-v2` Behavior Tree migration introducing the soft modulated `cognitive_branches` selector, `body_idle_settle`, and `evolution_blank_maintenance` while preserving 100% of existing custom nodes.
+<!-- zh -->
+新增统一世界居民具身同步（零模型调用的 `body` 行为树帧 `mood`/`activity`/`gesture`/`note` 直通 `CommonsSpace` 成员状态与 `Life.state_snapshot()["body"]`，且不触发自我唤醒循环）、兼容 Windows CRLF 的共享文件原始字节 SHA-256 校验、共享看板原子 CAS 与守恒上限（`CommonsSpace.read_board`/`update_board` 支持 `expected_version`、`claim_if_unclaimed`、`max_board_entries` 与 `max_cascade_events`，并在 `Place` 提供薄边界守恒校验），以及面向全量现有身份的无损 `4plane-v2` 行为树升级（新增软调制竞争容器 `cognitive_branches`、`body_idle_settle` 与 `evolution_blank_maintenance`，100% 保留全部自定义节点与可校验回滚备份）。

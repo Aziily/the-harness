@@ -127,6 +127,9 @@ class GoalSignalsShadowHabitsAndContinuityTests(TestCase):
             "experience_curation.json",
             "memory_consolidation.json",
             "tree_evolution.json",
+            "evolution_blank_maintenance.json",
+            "body_idle_settle.json",
+            "cognitive_branches.json",
         ):
             p = nodes_dir / fname
             if p.exists():

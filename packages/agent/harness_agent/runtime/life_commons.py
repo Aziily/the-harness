@@ -22,6 +22,7 @@ from harness_agent.places.commons import (
     CommonsSpace,
     CommonsStaleConflict,
     DEFAULT_ROOM as COMMONS_DEFAULT_ROOM,
+    normalize_body_frame,
     parse_bool_flag,
     slugify_room,
 )
@@ -37,6 +38,33 @@ ROOM_TO_PERSONAL_WAKE_COOLDOWN_SECONDS = 90.0
 
 class _LifeCommonsMixin:
     """Commons actions, room messaging/handoffs, departure suspension, feeds, and showcase."""
+
+    def _apply_body_frame(self, chat, body_frame: dict, event=None, taken=None) -> dict:
+        """Apply a 0-LLM Behavior Tree `body` frame to resident state, optional `body` hook,
+        and attached `CommonsSpace` member embodiment without waking any model."""
+        now_ts = float(self.clock())
+        raw_frame = dict(body_frame or {})
+        normalized = normalize_body_frame(raw_frame, now=now_ts)
+        with self._lock:
+            self._last_body_frame = dict(normalized)
+        body_hook = self.hooks.get("body")
+        if body_hook is not None:
+            try:
+                body_hook(chat, dict(raw_frame), event, taken)
+            except Exception:
+                pass
+        if self.commons_space is not None:
+            room = self._commons_room_of(chat)
+            try:
+                self.commons_space.update_resident_body(
+                    self.identity.id,
+                    normalized,
+                    sender_name=self.identity.name,
+                    room=room,
+                )
+            except Exception:
+                pass
+        return dict(normalized)
 
     def _maybe_gentle_wake_personal_from_room(
         self,
