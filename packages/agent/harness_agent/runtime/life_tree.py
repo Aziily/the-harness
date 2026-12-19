@@ -1631,6 +1631,7 @@ class _LifeTreeMixin:
         aid = self.identity.id
         actor = str(ev.get("actor") or "").strip()
         place = str(ev.get("place") or "").strip() or None
+        ev_ver = int(ev.get("version") or ev.get("world_seq") or 0)
         if kind == "world.peer_observed":
             # Room messages & ambient member updates already have native ASP delivery
             # (`commons.message`, `commons.presence`, `commons.body`); avoid duplicating them
@@ -1640,26 +1641,45 @@ class _LifeTreeMixin:
                 return
             src_kind = str(ev.get("source_event_kind") or "")
             if src_kind in ("world.room_updated", "world.agent_updated"):
-                ev_ver = int(ev.get("version") or ev.get("world_seq") or 0)
+                if ev_ver > 0:
+                    self.world.advance_watermark(aid, ev_ver)
+                return
+            if place and place != "commons" and place not in self.places and not ev.get("room"):
                 if ev_ver > 0:
                     self.world.advance_watermark(aid, ev_ver)
                 return
         else:
             if actor and actor != aid and (place is None or place not in self.places):
                 return
-        ev_ver = int(ev.get("version") or ev.get("world_seq") or 0)
         if ev_ver > 0 and self.world.watermark_for(aid) > ev_ver:
             return
+        if ev.get("room") and "commons" in self.places:
+            target_place = "commons"
+        else:
+            target_place = (
+                place
+                if (place and place in self.places)
+                else ("commons" if "commons" in self.places and place == "commons" else None)
+            )
+        target_place_obj = self.places.get(target_place) if target_place else None
+        is_shared_target = bool(
+            ev.get("room")
+            or target_place == "commons"
+            or (
+                target_place_obj is not None
+                and str(getattr(target_place_obj, "kind", "") or "").strip().lower() in ("commons", "space")
+            )
+        )
         payload = {k: v for k, v in ev.items() if k != "kind"}
         payload["mediated"] = True
         payload["rule_cascade"] = True
         if actor:
             payload.setdefault("origin_actor", actor)
         if kind == "world.peer_observed":
-            payload["others"] = True
+            if is_shared_target:
+                payload["others"] = True
             if ev.get("room"):
                 payload.setdefault("chat", f"room:{ev['room']}")
-        target_place = place if (place and place in self.places) else ("commons" if "commons" in self.places and place == "commons" else None)
         self.tell(
             target_place,
             {

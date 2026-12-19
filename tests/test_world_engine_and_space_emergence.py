@@ -60,7 +60,7 @@ from harness_agent.places.world_engine import (
     WORLD_STATE_FILENAME,
     WorldEngine,
 )
-from harness_agent.runtime.life import Life
+from harness_agent.runtime.life import Job, Life
 from harness_agent.runtime.recover import RECOVERABLE_JSON_FILES
 
 
@@ -157,6 +157,7 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
         commons: CommonsSpace | None = None,
         clock: _FakeClock | None = None,
         paused: bool = True,
+        connect_place: bool = False,
     ):
         clk = clock or _FakeClock()
         ident = Identity(name)
@@ -171,7 +172,7 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
         )
         life.start()
         if commons is not None:
-            life.attach_commons(commons, connect_place=False)
+            life.attach_commons(commons, connect_place=connect_place)
         life.paused = paused
         self._closables.append(life)
         return life, ident, clk, stub
@@ -592,6 +593,172 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
         self.assertTrue(
             _wait_for(lambda: life_a.world.watermark_for(ident_a.id) > wm_a_before_file, timeout=4.0),
             "Self-originated folder.changed must advance actor's own watermark",
+        )
+
+    def test_07_private_folder_peer_observed_preserves_private_place_authority(self) -> None:
+        clock = _FakeClock()
+        commons = CommonsSpace(self.root / "commons-private-auth", clock=clock)
+        self._closables.append(commons)
+
+        life_a, ident_a, _, _ = self._make_life("priv-a", commons=commons, clock=clock, paused=True)
+        life_b, ident_b, _, _ = self._make_life("priv-b", commons=commons, clock=clock, paused=True)
+
+        proj_dir = self.root / "shared-repo"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        app_file = proj_dir / "app.py"
+        app_file.write_bytes(b"X = 1\n")
+
+        life_a.connect("folder", id="shared-repo", title="Shared Repo", folder=str(proj_dir))
+        life_b.connect("folder", id="shared-repo", title="Shared Repo", folder=str(proj_dir))
+        wm_b_before = life_b.world.watermark_for(ident_b.id)
+
+        # Agent A triggers folder.changed on the shared local folder -> world.peer_observed targeting Agent B
+        app_file.write_bytes(b"X = 2\n")
+        life_a.tell(
+            "shared-repo",
+            {"type": "folder.changed", "source": "outside", "data": {"files": ["app.py"]}},
+        )
+
+        self.assertTrue(
+            _wait_for(
+                lambda: any(
+                    ev.get("kind") == "world.peer_observed"
+                    for ev in (life_b.waiting.get("place-shared-repo") or ())
+                    if isinstance(ev, dict)
+                ),
+                timeout=4.0,
+            ),
+            "Agent B's private folder chat should receive world.peer_observed",
+        )
+        peer_evs = [
+            ev
+            for ev in (life_b.waiting.get("place-shared-repo") or ())
+            if isinstance(ev, dict) and ev.get("kind") == "world.peer_observed"
+        ]
+        self.assertTrue(peer_evs)
+        for ev in peer_evs:
+            self.assertFalse(
+                ev.get("others"),
+                f"Private folder world.peer_observed must NOT set others=True: {ev!r}",
+            )
+            self.assertFalse(
+                (ev.get("data") or {}).get("others"),
+                f"Private folder world.peer_observed payload must NOT set others=True: {ev!r}",
+            )
+        self.assertGreater(life_b.world.watermark_for(ident_b.id), wm_b_before)
+
+        # Now run a private wake (e.g., intention.due) on place-shared-repo while peer_observed is waiting:
+        # authority MUST remain "own", never downgraded to "other".
+        life_b.paused = False
+        wake_job = Job(
+            "wake",
+            "place-shared-repo",
+            why=["private intention due"],
+            whose="own",
+            node="intention_due",
+        )
+        life_b._submit(wake_job, persist=False)
+        self.assertTrue(wake_job.done.wait(timeout=4.0), "Private wake job should complete cleanly")
+        self.assertEqual(
+            life_b.levels.get("place-shared-repo"),
+            "own",
+            "Private folder wake must preserve authority='own' and not be poisoned to 'other'",
+        )
+
+    def test_08_shared_commons_peer_observed_keeps_others_and_foreign_private_folder_does_not_leak_to_main(self) -> None:
+        clock = _FakeClock()
+        commons = CommonsSpace(self.root / "commons-isolation", clock=clock)
+        commons.start()
+        self._closables.append(commons)
+
+        life_a, ident_a, _, _ = self._make_life(
+            "iso-a", commons=commons, clock=clock, paused=True, connect_place=True
+        )
+        life_b, ident_b, _, _ = self._make_life(
+            "iso-b", commons=commons, clock=clock, paused=True, connect_place=True
+        )
+        self.assertIn("commons", life_b.places)
+        self.assertEqual(life_b.places["commons"].kind, "space")
+
+        # Only Agent A connects to `private-only`; Agent B is NOT connected to it.
+        priv_dir = self.root / "private-only"
+        priv_dir.mkdir(parents=True, exist_ok=True)
+        secret_file = priv_dir / "secret.py"
+        secret_file.write_bytes(b"SECRET = 1\n")
+        life_a.connect("folder", id="private-only", title="Private Only", folder=str(priv_dir))
+        self.assertNotIn("private-only", life_b.places)
+
+        wm_b_before = life_b.world.watermark_for(ident_b.id)
+
+        # 1) Foreign private folder change must advance B's watermark WITHOUT leaking into B's MAIN queue.
+        secret_file.write_bytes(b"SECRET = 2\n")
+        life_a.tell(
+            "private-only",
+            {"type": "folder.changed", "source": "outside", "data": {"files": ["secret.py"]}},
+        )
+        self.assertTrue(
+            _wait_for(lambda: life_b.world.watermark_for(ident_b.id) > wm_b_before, timeout=4.0),
+            "Foreign private folder observation should still advance Agent B's watermark",
+        )
+
+        # 2) Shared Commons collision (board entry bound to `private-only`) MUST route to `place-commons` WITH others=True.
+        board_res = commons.update_board(
+            "default",
+            actor_id=ident_a.id,
+            updates={"task-priv": {"place": "private-only", "owner": ident_a.id}},
+        )
+        self.assertTrue(board_res["ok"])
+        life_a.tell(
+            "private-only",
+            {
+                "type": "asp.outcome",
+                "verb": "folder.check",
+                "end": "done",
+                "source": "place",
+                "data": {"command": "pytest -q", "exit": 0, "output": "ok"},
+            },
+        )
+        self.assertTrue(
+            _wait_for(
+                lambda: any(
+                    ev.get("kind") == "world.peer_observed"
+                    and (ev.get("data") or {}).get("verification") == "pass"
+                    for ev in (life_b.waiting.get("place-commons") or ())
+                    if isinstance(ev, dict)
+                ),
+                timeout=4.0,
+            ),
+            "Shared Commons board collision should deliver world.peer_observed into place-commons",
+        )
+        commons_peer_evs = [
+            ev
+            for ev in (life_b.waiting.get("place-commons") or ())
+            if isinstance(ev, dict)
+            and ev.get("kind") == "world.peer_observed"
+            and (ev.get("data") or {}).get("verification") == "pass"
+        ]
+        self.assertTrue(commons_peer_evs)
+        for ev in commons_peer_evs:
+            self.assertTrue(
+                ev.get("others"),
+                f"Shared Commons world.peer_observed MUST preserve others=True: {ev!r}",
+            )
+            self.assertTrue(
+                (ev.get("data") or {}).get("others"),
+                f"Shared Commons world.peer_observed payload MUST preserve others=True: {ev!r}",
+            )
+
+        # FIFO guarantee: after place-commons received the later event, any leaked foreign-folder event
+        # would already have landed in MAIN. Verify zero world.peer_observed leaks into MAIN.
+        main_peer_evs = [
+            ev
+            for ev in (life_b.waiting.get(MAIN) or ())
+            if isinstance(ev, dict) and ev.get("kind") == "world.peer_observed"
+        ]
+        self.assertEqual(
+            main_peer_evs,
+            [],
+            f"Unconnected foreign private folder world.peer_observed must NOT leak into MAIN: {main_peer_evs!r}",
         )
 
 
