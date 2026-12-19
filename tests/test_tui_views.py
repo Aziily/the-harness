@@ -674,6 +674,63 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("spent           $1.25 in the last 30 days, 40 calls", text)
         self.assertTrue(all("identity=work" in call.args[0] for call in host.get.call_args_list))
 
+    async def test_agent_view_renders_ssot_runtime_state_with_and_without_world(self):
+        state_with_world = {
+            "health": {"wake_value_ratio": 0.8, "zero_llm_ratio": 0.75},
+            "maintenance": {
+                "valuable_wakes": 4,
+                "wasted_wakes": 1,
+                "context_gap_wakes": 0,
+                "blank_maintenance_runs": 5,
+                "oneshot_solidified": 2,
+                "counterexample_splits": 1,
+            },
+            "body": {"mood": "calm", "activity": "idle"},
+            "world": {"version": 12, "entities_count": 4, "collisions_count": 2},
+        }
+        en_line = tui_settings.format_agent_state_summary(state_with_world, lang="en")
+        self.assertIn("Valuable wakes 80% (4/5)", en_line)
+        self.assertIn("0-LLM 75%", en_line)
+        self.assertIn("Blank 5 · Solidified 2 · Splits 1", en_line)
+        self.assertIn("Body calm · idle", en_line)
+        self.assertIn("World v12 · 4 entities · 2 collisions", en_line)
+
+        zh_line = tui_settings.format_agent_state_summary(state_with_world, lang="zh")
+        self.assertIn("有效唤醒 80% (4/5)", zh_line)
+        self.assertIn("免模型 75%", zh_line)
+        self.assertIn("白模 5 · 固化 2 · 拆细 1", zh_line)
+        self.assertIn("世界 v12 · 4 实体 · 2 碰撞", zh_line)
+
+        no_world = {k: v for k, v in state_with_world.items() if k != "world"}
+        en_no_world = tui_settings.format_agent_state_summary(no_world, lang="en")
+        self.assertIn("Valuable wakes 80% (4/5)", en_no_world)
+        self.assertNotIn("World", en_no_world)
+
+        # Verify /agent identities_view consumes /api/agent/state into its top status strip
+        captured_top = []
+
+        async def fake_browse(title, rows, **opts):
+            captured_top.append(opts.get("top", ""))
+            return None
+
+        host = mock.Mock()
+
+        def host_get(path):
+            if path == "/api/app/settings":
+                return {"values": {"ui.language": "en"}}
+            if path == "/api/agent/identities":
+                return {"identities": [{"id": "neon", "name": "Neon", "current": True}]}
+            if path.startswith("/api/agent/state"):
+                return state_with_world
+            return {}
+
+        host.get.side_effect = host_get
+        with mock.patch.object(views, "browse", side_effect=fake_browse):
+            await tui_settings.identities_view(host, "neon")
+        self.assertEqual(len(captured_top), 1)
+        self.assertIn("Valuable wakes 80% (4/5)", captured_top[0])
+        self.assertIn("World v12 · 4 entities · 2 collisions", captured_top[0])
+
 
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
     async def test_named_keys_come_back_with_the_row_and_an_empty_list_says_so(self):

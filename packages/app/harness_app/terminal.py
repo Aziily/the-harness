@@ -284,6 +284,25 @@ def _fresh_windows_path(current: str) -> str:
     return user_env.merge_windows_path(current)
 
 
+def _terminal_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build child terminal environment inheriting the running app's channel (`HARNESS_HOME`, `HARNESS_DATA`)."""
+    from harness.sdk import data as harness_data, home as harness_home
+
+    env = {
+        **(dict(base_env) if base_env is not None else dict(os.environ)),
+        "TERM": "xterm-256color",
+        "COLORTERM": "truecolor",
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    env["HARNESS_HOME"] = str(harness_home())
+    env["HARNESS_DATA"] = str(harness_data())
+    if os.name == "nt":
+        path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+        env[path_key] = _fresh_windows_path(env.get(path_key, ""))
+    return env
+
+
 class TerminalSession:
     """One interactive shell process with a ring buffer of output chunks and live subscribers."""
 
@@ -316,11 +335,8 @@ class TerminalSession:
         refresh_user_path()
         cmd = self._custom_cmd or _default_shell()
         self.shell = self._label or Path(cmd[0]).name
-        env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor",
-               "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        env = _terminal_env()
         if os.name == "nt":
-            path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
-            env[path_key] = _fresh_windows_path(env.get(path_key, ""))
             try:
                 from winpty import PtyProcess
 

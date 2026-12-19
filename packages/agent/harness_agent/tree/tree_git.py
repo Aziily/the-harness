@@ -992,14 +992,49 @@ EXT_NEXTGEN_NODES: tuple[dict[str, Any], ...] = (
         "do": {"body": {"mood": "calm", "activity": "idle", "gesture": "rest"}},
     },
     {
+        "name": "cognitive_world_probe",
+        "parent": "cognitive_branches",
+        "order": 200.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "decorator": {"cooldown": 180.0},
+        "about": "high-drive world or idle signal -> wake for novel exploration",
+        "when": {
+            "all": [
+                {"event": ["world.idle", "world.changed", "world.collision", "world.rule.*", "world.peer_observed"]},
+                {"fact": "proactive_mode", "in": ["on", "active"]},
+                {"fact": "pace_ok", "is": True},
+                {"fact": "busy", "is": False},
+                {"fact": "idle_backoff_ok", "is": True},
+                {"drive_gte": 1.15},
+            ],
+        },
+        "do": {"wake": {"whose": "own", "mode": "wake", "settle_on_quiet": True}},
+    },
+    {
         "name": "evolution_blank_maintenance",
         "parent": "self_maintenance",
         "order": 300.0,
         "kind": "leaf",
         "invariant": "soft",
-        "about": "settled evolution event -> blank-model maintenance entry",
-        "when": {"event": ["evolution.maintain_settled", "evolution.split_counterexample"]},
-        "do": {"wake": {"whose": "own", "mode": "wake"}},
+        "decorator": {"cooldown": 300.0},
+        "about": "settled episodes (quiet >= 300s) or evolution event -> zero-context blank-model maintenance",
+        "when": {
+            "any": [
+                {"event": ["evolution.maintain_settled", "evolution.split_counterexample"]},
+                {
+                    "all": [
+                        {"fact": "settled_unmaintained_episodes", "gte": 1},
+                        {"fact": "chat_quiet_seconds", "gte": 300},
+                        {"fact": "asleep", "is": False},
+                        {"fact": "learning_mode", "in": ["on", "review_first", "replay_always"]},
+                        {"fact": "busy", "is": False},
+                        {"fact": "has_pending_work", "is": False},
+                    ],
+                },
+            ],
+        },
+        "do": {"skill": "builtin.evolve_blank"},
     },
 )
 
@@ -1070,6 +1105,7 @@ BUILTIN_NODE_LABELS: dict[str, dict[str, str]] = {
     "action_failed": {"zh": "动作失败通知与复盘", "en": "Failed action review"},
     "cognitive_branches": {"zh": "动态竞争分支", "en": "Modulated cognitive branches"},
     "body_idle_settle": {"zh": "空闲具身舒展", "en": "Idle posture settle"},
+    "cognitive_world_probe": {"zh": "高驱动世界探索", "en": "Driven world exploration"},
     "awake_own": {"zh": "自主额度可用", "en": "Awake with own budget"},
     "deferred_wakeup": {"zh": "额度恢复后处理积压", "en": "Catch up deferred events"},
     "skill_escalated": {"zh": "技能求助模型唤醒", "en": "Skill escalation wake"},

@@ -409,8 +409,8 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
         tree = Tree(ident)
         tree_dir = ident.directory / "tree"
 
-        # Simulate an existing production 4plane-v1 identity (has all 4plane-v1 nodes, lacks the 3 v2 nodes)
-        for v2_name in ("cognitive_branches", "body_idle_settle", "evolution_blank_maintenance"):
+        # Simulate an existing production 4plane-v1 identity (has all 4plane-v1 nodes, lacks the v2 nodes)
+        for v2_name in ("cognitive_branches", "body_idle_settle", "cognitive_world_probe", "evolution_blank_maintenance"):
             p = tree_dir / "nodes" / f"{v2_name}.json"
             if p.exists():
                 p.unlink()
@@ -480,7 +480,7 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
         self.assertEqual(doc_before["missing_planes"], [])
         self.assertEqual(
             doc_before["missing_nodes"],
-            ["cognitive_branches", "body_idle_settle", "evolution_blank_maintenance"],
+            ["cognitive_branches", "body_idle_settle", "cognitive_world_probe", "evolution_blank_maintenance"],
         )
         self.assertEqual(doc_before["custom_node_count"], 35)
         self.assertTrue(doc_before["git_clean"])

@@ -133,6 +133,88 @@ export function nodeRadius(tier, uses = 0, isComposite = false) {
     return 20
 }
 
+export function formatAgentStateChips(agentState) {
+    if (!agentState || typeof agentState !== 'object') return []
+    const chips = []
+    const health = agentState.health && typeof agentState.health === 'object' ? agentState.health : null
+    const maint = agentState.maintenance && typeof agentState.maintenance === 'object' ? agentState.maintenance : null
+    const body = agentState.body && typeof agentState.body === 'object' ? agentState.body : null
+    const world = agentState.world && typeof agentState.world === 'object' ? agentState.world : null
+
+    const valuable = Number(maint?.valuable_wakes ?? health?.valuable_wakes ?? 0)
+    const wasted = Number(maint?.wasted_wakes ?? health?.wasted_wakes ?? 0)
+    const ctxGap = Number(maint?.context_gap_wakes ?? health?.context_gap_wakes ?? 0)
+    const judged = valuable + wasted + ctxGap
+    const wakeRatio = typeof health?.wake_value_ratio === 'number'
+        ? health.wake_value_ratio
+        : (typeof maint?.wake_value_ratio === 'number' ? maint.wake_value_ratio : null)
+    if (judged > 0 && wakeRatio !== null) {
+        const pct = Math.round(wakeRatio * 100)
+        chips.push(tt(`有效唤醒 ${pct}% (${valuable}/${judged})`, `Valuable wakes ${pct}% (${valuable}/${judged})`))
+    } else if (wakeRatio !== null) {
+        const pct = Math.round(wakeRatio * 100)
+        chips.push(tt(`有效唤醒 ${pct}%`, `Valuable wakes ${pct}%`))
+    }
+
+    if (typeof health?.zero_llm_ratio === 'number') {
+        const pct = Math.round(health.zero_llm_ratio * 100)
+        chips.push(tt(`免模型 ${pct}%`, `0-LLM ${pct}%`))
+    }
+
+    if (maint && (
+        maint.blank_maintenance_runs !== undefined
+        || maint.oneshot_solidified !== undefined
+        || maint.counterexample_splits !== undefined
+    )) {
+        const blank = Number(maint.blank_maintenance_runs || 0)
+        const solid = Number(maint.oneshot_solidified || 0)
+        const splits = Number(maint.counterexample_splits || 0)
+        chips.push(tt(`白模 ${blank} · 固化 ${solid} · 拆细 ${splits}`, `Blank ${blank} · Solidified ${solid} · Splits ${splits}`))
+    }
+
+    if (body) {
+        const bParts = [body.mood, body.activity, body.gesture].map((v) => String(v || '').trim()).filter(Boolean)
+        if (bParts.length) {
+            chips.push(tt(`身体 ${bParts.slice(0, 2).join(' · ')}`, `Body ${bParts.slice(0, 2).join(' · ')}`))
+        }
+    }
+
+    if (world) {
+        const ver = world.version ?? world.tick ?? world.seq
+        const entCount = typeof world.entity_count === 'number'
+            ? world.entity_count
+            : (typeof world.entities_count === 'number'
+                ? world.entities_count
+                : (Array.isArray(world.entities)
+                    ? world.entities.length
+                    : (world.entities && typeof world.entities === 'object' ? Object.keys(world.entities).length : null)))
+        const colCount = typeof world.collisions_count === 'number'
+            ? world.collisions_count
+            : (Array.isArray(world.recent_collisions)
+                ? world.recent_collisions.length
+                : (Array.isArray(world.collisions) ? world.collisions.length : null))
+        const wPartsZh = []
+        const wPartsEn = []
+        if (ver !== undefined && ver !== null) {
+            wPartsZh.push(`v${ver}`)
+            wPartsEn.push(`v${ver}`)
+        }
+        if (entCount !== null) {
+            wPartsZh.push(`${entCount} 实体`)
+            wPartsEn.push(`${entCount} entities`)
+        }
+        if (colCount !== null) {
+            wPartsZh.push(`${colCount} 碰撞`)
+            wPartsEn.push(`${colCount} collisions`)
+        }
+        if (wPartsZh.length) {
+            chips.push(tt(`世界 ${wPartsZh.join(' · ')}`, `World ${wPartsEn.join(' · ')}`))
+        }
+    }
+
+    return chips
+}
+
 export function computeTreeSummary(nodes, apiSummary = null, git = null) {
     const commits = git && typeof git.total_commits === 'number'
         ? git.total_commits

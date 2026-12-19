@@ -1400,6 +1400,84 @@ async def config_view(directory, client=None, pages=None, title="Settings", host
             await views.failed(t("未保存", "Not changed", lang), error)
 
 
+def format_agent_state_summary(state_snap: dict | None, lang: str = "en") -> str:
+    """Format compact SSOT runtime status (wake value, 0-LLM ratio, blank maintenance, body,
+    optional world) identically across TUI `/agent`, desktop GUI, and CLI."""
+    if not isinstance(state_snap, dict):
+        return ""
+    health = state_snap.get("health") if isinstance(state_snap.get("health"), dict) else {}
+    maint = state_snap.get("maintenance") if isinstance(state_snap.get("maintenance"), dict) else {}
+    body = state_snap.get("body") if isinstance(state_snap.get("body"), dict) else None
+    world = state_snap.get("world") if isinstance(state_snap.get("world"), dict) else None
+    parts: list[str] = []
+
+    valuable = int(maint.get("valuable_wakes", health.get("valuable_wakes", 0)) or 0)
+    wasted = int(maint.get("wasted_wakes", health.get("wasted_wakes", 0)) or 0)
+    ctx_gap = int(maint.get("context_gap_wakes", health.get("context_gap_wakes", 0)) or 0)
+    judged = valuable + wasted + ctx_gap
+    wvr = health.get("wake_value_ratio", maint.get("wake_value_ratio"))
+    if isinstance(wvr, (int, float)):
+        pct = round(float(wvr) * 100)
+        if judged > 0:
+            parts.append(t(f"有效唤醒 {pct}% ({valuable}/{judged})", f"Valuable wakes {pct}% ({valuable}/{judged})", lang))
+        else:
+            parts.append(t(f"有效唤醒 {pct}%", f"Valuable wakes {pct}%", lang))
+
+    zlr = health.get("zero_llm_ratio")
+    if isinstance(zlr, (int, float)):
+        parts.append(t(f"免模型 {round(float(zlr) * 100)}%", f"0-LLM {round(float(zlr) * 100)}%", lang))
+
+    if maint and any(k in maint for k in ("blank_maintenance_runs", "oneshot_solidified", "counterexample_splits")):
+        blank = int(maint.get("blank_maintenance_runs") or 0)
+        solid = int(maint.get("oneshot_solidified") or 0)
+        splits = int(maint.get("counterexample_splits") or 0)
+        parts.append(t(
+            f"白模 {blank} · 固化 {solid} · 拆细 {splits}",
+            f"Blank {blank} · Solidified {solid} · Splits {splits}",
+            lang,
+        ))
+
+    if body:
+        b_bits = [str(body.get(k) or "").strip() for k in ("mood", "activity", "gesture") if str(body.get(k) or "").strip()]
+        if b_bits:
+            joined = " · ".join(b_bits[:2])
+            parts.append(t(f"身体 {joined}", f"Body {joined}", lang))
+
+    if world:
+        ver = world.get("version")
+        if ver is None:
+            ver = world.get("tick")
+        if ver is None:
+            ver = world.get("seq")
+        ent_count = world.get("entity_count")
+        if ent_count is None:
+            ent_count = world.get("entities_count")
+        if ent_count is None:
+            ents = world.get("entities")
+            if isinstance(ents, (list, dict)):
+                ent_count = len(ents)
+        col_count = world.get("collisions_count")
+        if col_count is None:
+            cols = world.get("recent_collisions") if isinstance(world.get("recent_collisions"), list) else world.get("collisions")
+            if isinstance(cols, list):
+                col_count = len(cols)
+        w_zh: list[str] = []
+        w_en: list[str] = []
+        if ver is not None:
+            w_zh.append(f"v{ver}")
+            w_en.append(f"v{ver}")
+        if isinstance(ent_count, int):
+            w_zh.append(f"{ent_count} 实体")
+            w_en.append(f"{ent_count} entities")
+        if isinstance(col_count, int):
+            w_zh.append(f"{col_count} 碰撞")
+            w_en.append(f"{col_count} collisions")
+        if w_zh:
+            parts.append(t(f"世界 {' · '.join(w_zh)}", f"World {' · '.join(w_en)}", lang))
+
+    return " · ".join(parts)
+
+
 async def identities_view(host, current: str | None):
     """/agent: list, switch, create (with model, budget, call cap, proactive mode & clone
     options), rename, and delete identities."""
@@ -1424,9 +1502,20 @@ async def identities_view(host, current: str | None):
             mark = "●" if row.get("current") else " "
             here = t("（当前对话）", "(open here)", lang) if row["id"] == current else ""
             rows.append(f"{mark} {row['id'][:14]:<14} {str(row.get('name') or '')[:16]:<16} {model_text:<18} {summary_text} {here}".rstrip())
+        active_id = current or next((r["id"] for r in found if r.get("current")), found[0]["id"] if found else None)
+        state_line = ""
+        if active_id:
+            try:
+                state_snap = await asyncio.to_thread(host.get, f"/api/agent/state?identity={active_id}")
+                state_line = format_agent_state_summary(state_snap, lang)
+            except Exception:
+                state_line = ""
+        top_text = t("● 当前 Ghost Bot · 排序：当前 → 最近活跃 → 名称", "● current Ghost Bot · sorted: active → recent → name", lang)
+        if state_line:
+            top_text = f"{top_text}\n{state_line}"
         picked = await views.browse(
             t("Ghost Bot 管理", "Ghost Bots", lang), rows, keys=["n", "r", "p", "o", "x"], current=min(at, max(len(rows) - 1, 0)),
-            top=t("● 当前 Ghost Bot · 排序：当前 → 最近活跃 → 名称", "● current Ghost Bot · sorted: active → recent → name", lang),
+            top=top_text,
             hint=t("↑↓ 移动 · Enter 切换 · n 新建 · r 重命名 · p 性格 · o 优化 · x 删除 · Esc 返回",
                    "↑↓ move · Enter use · n new · r rename · p personality · o optimize · x delete · esc back", lang),
             empty=t("暂无 Ghost Bot", "No Ghost Bots.", lang),

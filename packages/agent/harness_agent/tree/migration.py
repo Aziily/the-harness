@@ -114,6 +114,7 @@ _CANONICAL_ALL_BY_NAME: dict[str, dict[str, Any]] = {
 _NEXTGEN_REQUIRED_NODES: tuple[str, ...] = (
     "cognitive_branches",
     "body_idle_settle",
+    "cognitive_world_probe",
     "evolution_blank_maintenance",
 )
 
@@ -766,6 +767,30 @@ def pending_upgrade_remediation(
     return steps
 
 
+def _is_upgradable_builtin_placeholder(name: str, node: dict[str, Any]) -> bool:
+    """Return True when `node` is a legacy builtin placeholder or superseded default leaf eligible for
+    lossless in-place upgrade (e.g. `evolution_blank_maintenance` carrying the old placeholder `do.wake`
+    or the earlier 60s quiet / 120s cooldown default instead of the canonical 300s gated definition)."""
+    if name != "evolution_blank_maintenance" or not isinstance(node, dict):
+        return False
+    if node.get("invariant") != "soft" or node.get("kind") != "leaf":
+        return False
+    if (node.get("origin") or {}).get("by") == "owner":
+        return False
+    ex_do = node.get("do") if isinstance(node.get("do"), dict) else {}
+    if "wake" in ex_do and "skill" not in ex_do:
+        return True
+    if ex_do.get("skill") == "builtin.evolve_blank":
+        dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+        when = node.get("when") if isinstance(node.get("when"), dict) else {}
+        any_branches = when.get("any") if isinstance(when.get("any"), list) else []
+        if dec.get("cooldown") == 120.0 and len(any_branches) == 2 and isinstance(any_branches[1], dict):
+            all_clauses = any_branches[1].get("all")
+            if isinstance(all_clauses, list) and {"fact": "chat_quiet_seconds", "gte": 60} in all_clauses:
+                return True
+    return False
+
+
 def _detect_plane_conflicts(nodes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Detect collisions where a pre-existing node shares a required 4-plane name with a
     conflicting kind/action, or where a required plane node is disabled (Astra #1)."""
@@ -789,13 +814,14 @@ def _detect_plane_conflicts(nodes: dict[str, dict[str, Any]]) -> list[dict[str, 
             ex_do = existing.get("do") if isinstance(existing.get("do"), dict) else {}
             ca_do = canonical.get("do") if isinstance(canonical.get("do"), dict) else {}
             if "skill" in ca_do and ex_do.get("skill") != ca_do.get("skill"):
-                conflicts.append({
-                    "node": req_name,
-                    "reason": "name_collision",
-                    "existing_do": ex_do,
-                    "expected_do": ca_do,
-                })
-                continue
+                if not _is_upgradable_builtin_placeholder(req_name, existing):
+                    conflicts.append({
+                        "node": req_name,
+                        "reason": "name_collision",
+                        "existing_do": ex_do,
+                        "expected_do": ca_do,
+                    })
+                    continue
             if "inject" in ca_do and "inject" not in ex_do:
                 conflicts.append({
                     "node": req_name,
@@ -868,11 +894,13 @@ def _check_selector_equivalence(
     *,
     before_tree: Tree | None = None,
     after_tree: Tree | None = None,
+    upgraded_builtin_nodes: set[str] | frozenset[str] | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify every pre-existing `Selector` preserves exact child membership & priority order
     AND run a real zero-side-effect dry-run dispatch recorder over `before_tree` vs `after_tree`
     to confirm identical first-action name, args, order, and count on colliding probes (G7 / Astra #3)."""
     issues: list[str] = []
+    upgraded_set = set(upgraded_builtin_nodes or ())
     for sname, snode in before_nodes.items():
         if snode.get("kind") != "selector":
             continue
@@ -894,6 +922,8 @@ def _check_selector_equivalence(
         if before_names != after_names:
             issues.append(f"selector {sname!r} child order changed: {before_names} -> {after_names}")
         for cname in before_names:
+            if cname in upgraded_set:
+                continue
             if after_nodes[cname].get("when") != before_nodes[cname].get("when"):
                 issues.append(f"selector child {cname!r} condition changed")
             if after_nodes[cname].get("do") != before_nodes[cname].get("do"):
@@ -928,6 +958,9 @@ def _check_selector_equivalence(
             }
             rec_before = _record_dry_run_dispatch(before_tree, view)
             rec_after = _record_dry_run_dispatch(after_tree, view)
+            if upgraded_set:
+                rec_before = [item for item in rec_before if item[0] not in upgraded_set]
+                rec_after = [item for item in rec_after if item[0] not in upgraded_set]
             if rec_before != rec_after:
                 issues.append(
                     f"dry-run dispatch mismatch on event={ev_kind!r}: before={rec_before} after={rec_after}"
@@ -1070,6 +1103,10 @@ def doctor(identity) -> dict[str, Any]:
     planes = {p: (p in nodes) for p in REQUIRED_PLANES}
     missing_planes = [p for p in REQUIRED_PLANES if p not in nodes]
     missing_nodes = [n for n in _FOUR_PLANE_REQUIRED_NODES if n not in nodes]
+    outdated_nodes = [
+        n for n in _FOUR_PLANE_REQUIRED_NODES
+        if n in nodes and _is_upgradable_builtin_placeholder(n, nodes[n])
+    ]
     misplaced_context = sorted(
         name for name in _BUILTIN_CONTEXT_LEAVES
         if name in nodes and nodes[name].get("parent") == "root"
@@ -1100,6 +1137,8 @@ def doctor(identity) -> dict[str, Any]:
         issues.append("Missing plane(s): " + ", ".join(missing_planes))
     if missing_nodes:
         issues.append("Missing 4-plane node(s): " + ", ".join(missing_nodes))
+    if outdated_nodes:
+        issues.append("Outdated placeholder node(s): " + ", ".join(outdated_nodes))
     if misplaced_context:
         issues.append("Builtin context leaf(ves) still directly under root: " + ", ".join(misplaced_context))
     for conf in plane_conflicts:
@@ -1115,7 +1154,7 @@ def doctor(identity) -> dict[str, Any]:
         status = "upgrade_interrupted"
     elif git_timed_out or not nodes or not git_status.get("clean", True) or has_name_collision or load_err:
         status = "needs_attention"
-    elif missing_planes or missing_nodes or misplaced_context:
+    elif missing_planes or missing_nodes or outdated_nodes or misplaced_context:
         status = "upgrade_available"
     else:
         status = "current"
@@ -1133,12 +1172,14 @@ def doctor(identity) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "tree_format": int(manifest.get("format") or 0),
+        "node_count": len(nodes),
         "git_enabled": bool(git_status.get("git")),
         "git_clean": bool(git_status.get("clean", True)),
         "git_branch": git_status.get("branch", "main"),
         "planes": planes,
         "missing_planes": missing_planes,
         "missing_nodes": missing_nodes,
+        "outdated_nodes": outdated_nodes,
         "misplaced_context_nodes": misplaced_context,
         "plane_conflicts": plane_conflicts,
         "legacy_learning_nodes": legacy_learning,
@@ -1161,17 +1202,23 @@ def doctor(identity) -> dict[str, Any]:
 
 def _plan_upgrade_nodes(
     before_nodes: dict[str, dict[str, Any]],
-) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str], list[str]]:
     """Compute upgraded node map purely in memory, preserving 100% of custom nodes and
     existing Selector sibling priority."""
     after = {k: deepcopy(v) for k, v in before_nodes.items()}
     added: list[str] = []
     moved: list[str] = []
+    updated: list[str] = []
 
     for req_name in _FOUR_PLANE_REQUIRED_NODES:
         if req_name not in after and req_name in _CANONICAL_ALL_BY_NAME:
             after[req_name] = deepcopy(_CANONICAL_ALL_BY_NAME[req_name])
             added.append(req_name)
+        elif req_name in after and req_name in _CANONICAL_ALL_BY_NAME and _is_upgradable_builtin_placeholder(req_name, after[req_name]):
+            upgraded_node = deepcopy(_CANONICAL_ALL_BY_NAME[req_name])
+            upgraded_node["enabled"] = bool(after[req_name].get("enabled", True))
+            after[req_name] = upgraded_node
+            updated.append(req_name)
 
     if "context_assembly" in after:
         for ctx_name in sorted(_BUILTIN_CONTEXT_LEAVES):
@@ -1179,7 +1226,7 @@ def _plan_upgrade_nodes(
                 after[ctx_name]["parent"] = "context_assembly"
                 moved.append(ctx_name)
 
-    return after, added, moved
+    return after, added, moved, updated
 
 
 def _snapshot_tree_node_hashes(identity_dir: Path) -> dict[str, str]:
@@ -1665,7 +1712,7 @@ def upgrade(
             )
 
         custom_names, ambiguous_selectors = _analyze_selector_customs(before_nodes, identity.directory)
-        after_nodes, added, moved = _plan_upgrade_nodes(before_nodes)
+        after_nodes, added, moved, updated = _plan_upgrade_nodes(before_nodes)
 
         # Validate upgraded tree structure via Invariant Gate + build real in-memory candidate trees.
         tree._validate_loaded_nodes(after_nodes)
@@ -1673,7 +1720,11 @@ def upgrade(
         after_tree = _build_candidate_tree(tree, after_nodes)
 
         selector_ok, selector_issues = _check_selector_equivalence(
-            before_nodes, after_nodes, before_tree=before_tree, after_tree=after_tree
+            before_nodes,
+            after_nodes,
+            before_tree=before_tree,
+            after_tree=after_tree,
+            upgraded_builtin_nodes=set(updated),
         )
         if not selector_ok:
             raise ValueError("upgrade aborted — Selector equivalence violated: " + "; ".join(selector_issues))
@@ -1684,7 +1735,7 @@ def upgrade(
         if not render_ok:
             raise ValueError("upgrade aborted — context_assembly render parity violated: " + "; ".join(render_issues))
 
-        needs_change = bool(added or moved)
+        needs_change = bool(added or moved or updated)
         report: dict[str, Any] = {
             "ok": True,
             "identity": identity.id,
@@ -1693,6 +1744,7 @@ def upgrade(
             "changed": needs_change,
             "added_nodes": added,
             "moved_nodes": moved,
+            "updated_nodes": updated,
             "preserved_custom_nodes": custom_names,
             "pending_review_nodes": ambiguous_selectors,
             "plane_conflicts": plane_conflicts,
@@ -1811,7 +1863,7 @@ def upgrade(
         # Swap staged node files into live `tree/nodes/` with automatic crash-recovery rollback.
         changed_paths: list[str] = []
         try:
-            for name in [*added, *moved]:
+            for name in [*added, *moved, *updated]:
                 fname = _node_filename(name)
                 shutil.copy2(staging_dir / "nodes" / fname, tree_dir / "nodes" / fname)
                 changed_paths.append(f"nodes/{fname}")
@@ -2159,3 +2211,30 @@ def rollback(identity, backup_id: str, *, force: bool = False) -> dict[str, Any]
             **({"pre_rollback_snapshot": pre_rollback_snapshot} if pre_rollback_snapshot else {}),
             **({"pre_rollback_tag": pre_rollback_tag} if pre_rollback_tag else {}),
         }
+
+
+def auto_upgrade_if_eligible(identity) -> dict[str, Any] | None:
+    """Losslessly auto-upgrade an existing identity's Behavior Tree at startup when
+    `doctor(identity)` reports `status == 'upgrade_available'` with zero plane conflicts
+    and zero pending interrupted upgrades.
+
+    Never blocks startup: any failure rolls back atomically inside `upgrade()` and returns
+    `{"ok": False, "error": ...}` so the host continues loading cleanly."""
+    tree_dir = identity.directory / "tree"
+    if not (tree_dir / "manifest.json").is_file():
+        return None
+    try:
+        doc = doctor(identity)
+    except Exception as exc:
+        return {"ok": False, "skipped": False, "error": f"doctor failed: {exc}"}
+    if (
+        doc.get("status") != "upgrade_available"
+        or bool(doc.get("plane_conflicts"))
+        or bool(doc.get("pending_upgrade"))
+        or not bool(doc.get("git_clean", True))
+    ):
+        return None
+    try:
+        return upgrade(identity, dry_run=False)
+    except Exception as exc:
+        return {"ok": False, "skipped": False, "error": str(exc)}

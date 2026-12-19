@@ -573,6 +573,7 @@ class CognitiveDynamics:
         reward: float,
         now: float,
         learning_rate: float = 0.08,
+        fatigue_delta: float = 0.0,
         persist: bool = True,
     ) -> float:
         """Slow-timescale weight update from real outcome (+1 good, -1 bad/wasted)."""
@@ -584,6 +585,8 @@ class CognitiveDynamics:
                 st.fatigue = _clamp(st.fatigue - 0.10 * r, 0.0, 1.5)
             elif r < 0.0:
                 st.fast_activation = _clamp(st.fast_activation + 0.25 * r, -1.0, 1.0)
+                if fatigue_delta > 0.0:
+                    st.fatigue = _clamp(st.fatigue + float(fatigue_delta), 0.0, 1.5)
             if persist:
                 self.persist(now=now)
             return round(st.slow_weight, 5)

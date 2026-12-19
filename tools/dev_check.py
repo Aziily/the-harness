@@ -106,6 +106,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_oneshot_solidify_and_blank_maintenance",
     "test_unified_world_embodiment_and_tree_upgrade",
     "test_world_engine_and_space_emergence",
+    "test_runtime_wakeup_closure_and_auto_upgrade",
     "test_cooldown_scope_and_waiting_release",
     "test_departure_suspension",
     "test_tree_evolve_target_alias",

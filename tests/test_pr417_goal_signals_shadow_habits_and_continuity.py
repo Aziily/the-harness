@@ -129,6 +129,7 @@ class GoalSignalsShadowHabitsAndContinuityTests(TestCase):
             "tree_evolution.json",
             "evolution_blank_maintenance.json",
             "body_idle_settle.json",
+            "cognitive_world_probe.json",
             "cognitive_branches.json",
         ):
             p = nodes_dir / fname

@@ -29,9 +29,102 @@ def _node_source(node: dict) -> str:
 class _LifeTreeMixin:
     """Behavior Tree evolution, memory echo, consolidation rollback, state snapshot, and quiet review."""
 
+    def _auto_upgrade_tree_on_boot(self) -> None:
+        """Automatically apply lossless tree migration at startup when eligible (zero manual CLI chore)."""
+        try:
+            from harness_agent.tree.migration import auto_upgrade_if_eligible
+
+            self._boot_upgrade_report = auto_upgrade_if_eligible(self.identity)
+        except Exception:
+            self._boot_upgrade_report = None
+
+    def _record_settled_turn_episode(
+        self,
+        chat: str,
+        job,
+        events: list,
+        turn_rows: list,
+        *,
+        has_substantive_work: bool,
+        ended_silently: bool,
+    ) -> None:
+        """Record an objective settled non-maintenance episode for zero-context blank evaluation."""
+        if chat == MAINTENANCE or not hasattr(self, "maintenance"):
+            return
+        if isinstance(getattr(job, "data", None), dict) and (
+            job.data.get("review_only") or job.data.get("dream_only")
+        ):
+            return
+        try:
+            primary_ev = next(
+                (e for e in reversed(events or ()) if isinstance(e, dict) and e.get("kind")),
+                None,
+            )
+            branch = ""
+            if isinstance(getattr(job, "data", None), dict):
+                branch = str(job.data.get("node") or "").strip()
+            if not branch:
+                branch = str((getattr(self, "_last_matched_leaf", None) or {}).get(chat) or "").strip()
+            verbs: list[str] = []
+            for row in turn_rows or ():
+                if not isinstance(row, dict):
+                    continue
+                if row.get("event") == "action":
+                    v = str(row.get("verb") or row.get("tool") or "").strip()
+                    if v and v not in verbs:
+                        verbs.append(v)
+                elif row.get("event") in ("calendar", "intention", "norm", "memory", "artifact", "msg_reaction", "showcase"):
+                    ev_k = str(row.get("event"))
+                    if ev_k not in verbs:
+                        verbs.append(ev_k)
+            ctx_nodes = list((getattr(self, "_last_assembled_context_nodes", None) or {}).get(chat) or ())
+            self.maintenance.record_settled_episode(
+                chat=chat,
+                branch=branch,
+                trigger_event=primary_ev,
+                verbs=verbs,
+                was_silent=bool(ended_silently and not has_substantive_work),
+                has_substantive_work=bool(has_substantive_work),
+                context_nodes=ctx_nodes,
+                status="completed",
+                now=float(self.clock()),
+            )
+        except Exception:
+            pass
+
+    def _handle_soft_leaf_execution(
+        self,
+        chat: str,
+        taken: dict | None,
+        event: dict | None,
+        ok: bool,
+    ) -> None:
+        """Track positive soft-leaf executions and auto-split misfiring solidified leaves on counterexample."""
+        if not isinstance(taken, dict) or not isinstance(event, dict) or not hasattr(self, "maintenance"):
+            return
+        node_name = str(taken.get("node") or "").strip()
+        if not node_name or node_name in SEED_NODE_NAMES:
+            return
+        try:
+            if ok:
+                self.maintenance.record_leaf_positive(node_name, event)
+            else:
+                self.maintenance.maybe_auto_split_on_counterexample(
+                    leaf_name=node_name,
+                    counterexample_event=event,
+                    chat=chat,
+                )
+        except Exception:
+            pass
+
     def state_snapshot(self, chat: str = MAIN) -> dict:
         """Single source of truth read-only snapshot of live resident Life state,
         consumed identically by API (`life.state`, `facts`, `reflexes()`) and ACP (`life_state`)."""
+        if hasattr(self.tree, "reload_if_changed"):
+            try:
+                self.tree.reload_if_changed()
+            except Exception:
+                pass
         if self._pending_checks:
             try:
                 self.reconcile_pending_checks()
@@ -220,7 +313,28 @@ class _LifeTreeMixin:
             ],
             "budget": budget,
             **(
-                {"health": self.contagion.snapshot(now=float(self.clock()))}
+                {
+                    "health": {
+                        **self.contagion.snapshot(now=float(self.clock())),
+                        **(
+                            {
+                                k: maint_summary[k]
+                                for k in (
+                                    "valuable_wakes",
+                                    "wasted_wakes",
+                                    "context_gap_wakes",
+                                    "wake_value_ratio",
+                                    "blank_maintenance_runs",
+                                    "oneshot_solidified",
+                                    "counterexample_splits",
+                                )
+                                if k in maint_summary
+                            }
+                            if isinstance(maint_summary, dict)
+                            else {}
+                        ),
+                    }
+                }
                 if hasattr(self, "contagion")
                 else {}
             ),

@@ -31,6 +31,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import fnmatch
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -168,6 +169,7 @@ FACTS = (
     "calendar_active_block",
     "upcoming_blocks_today",
     "free_slot_minutes",
+    "settled_unmaintained_episodes",
     "idle_settled",
     "fault_backoff_active",
     "idle_backoff_ok",
@@ -2544,6 +2546,7 @@ class Tree:
         self._batch_messages: list[str] = []
         self._batch_author = "agent"
         self._stats_fingerprint: tuple[bool, int, int, str] | None = None
+        self._disk_tree_sig: tuple[str, int, int, int] | None = None
         self.lit: list[str] = []
         self.git = TreeGitRepo(self.repo_dir)
         self.dynamics = CognitiveDynamics(path=self.dynamics_path)
@@ -2587,6 +2590,7 @@ class Tree:
             clone._batch_messages = []
             clone._batch_author = "agent"
             clone._stats_fingerprint = None
+            clone._disk_tree_sig = None
             clone.lit = []
             clone.git = None
             clone.dynamics = self.dynamics.clone_memory()
@@ -2976,6 +2980,69 @@ class Tree:
                 self._build()
                 if reloaded_stats:
                     self._seed_missing_situation_cooldowns()
+                self._disk_tree_sig = self._disk_tree_version()
+
+    def _disk_tree_version(self) -> tuple[str, int, int, int]:
+        """Ultra-lightweight disk version signature (zero subprocesses, zero full-file hashing)
+        covering `.git/HEAD` + resolved ref, `manifest.json`, and `nodes/*.json` mtime/count."""
+        if getattr(self, "_in_memory", False):
+            return ("", 0, 0, 0)
+        head_token = ""
+        git_dir = self.repo_dir / ".git"
+        head_file = git_dir / "HEAD"
+        try:
+            head_raw = head_file.read_text(encoding="utf-8", errors="replace").strip()
+            if head_raw.startswith("ref:"):
+                ref_rel = head_raw[4:].strip()
+                ref_path = git_dir / ref_rel
+                if ref_path.is_file():
+                    head_token = f"{ref_rel}:{ref_path.read_text(encoding='utf-8', errors='replace').strip()}"
+                else:
+                    packed = git_dir / "packed-refs"
+                    packed_mt = int(packed.stat().st_mtime_ns) if packed.is_file() else 0
+                    head_token = f"{ref_rel}:packed:{packed_mt}"
+            else:
+                head_token = head_raw
+        except OSError:
+            head_token = ""
+        try:
+            manifest_mt = int((self.repo_dir / "manifest.json").stat().st_mtime_ns)
+        except OSError:
+            manifest_mt = 0
+        nodes_count = 0
+        nodes_max_mt = 0
+        nodes_dir = self.repo_dir / "nodes"
+        try:
+            with os.scandir(nodes_dir) as it:
+                for entry in it:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    nodes_count += 1
+                    try:
+                        mt = int(entry.stat(follow_symlinks=False).st_mtime_ns)
+                        if mt > nodes_max_mt:
+                            nodes_max_mt = mt
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return (head_token, manifest_mt, nodes_count, nodes_max_mt)
+
+    def reload(self) -> None:
+        """Reload the Behavior Tree and externalized stats/dynamics from disk."""
+        self._reload_from_disk()
+
+    def reload_if_changed(self) -> bool:
+        """Hot-reload from disk if another process (e.g. CLI upgrade/edit) updated the tree."""
+        if getattr(self, "_in_memory", False):
+            return False
+        if self._mutation_depth > 0 or self._batch_depth > 0:
+            return False
+        sig = self._disk_tree_version()
+        if self._disk_tree_sig is not None and sig == self._disk_tree_sig:
+            return False
+        self._reload_from_disk()
+        return True
 
     @contextmanager
     def _mutation_lock(self, *, sync_disk: bool = True):
@@ -3035,6 +3102,7 @@ class Tree:
                     sha = self.git.commit_all(msg, author=self._batch_author, paths=paths)
                     self.data["branch"] = self.git.current_branch()
                     self.data["head"] = sha
+                    self._disk_tree_sig = self._disk_tree_version()
 
     def _commit_nodes(self, message: str, *, author: str = "agent", changed: list[dict[str, Any]] | None = None, removed: list[str] | None = None) -> str:
         """Write only touched node files and create one atomic native Git commit (or defer
@@ -3084,6 +3152,7 @@ class Tree:
             sha = self.git.commit_all(message, author=author, paths=paths or None)
             self.data["branch"] = self.git.current_branch()
             self.data["head"] = sha
+            self._disk_tree_sig = self._disk_tree_version()
             return sha
 
     def _migrate_legacy(self, old: dict[str, Any]) -> None:
@@ -4028,6 +4097,7 @@ class Tree:
         accept: Callable[[dict], bool] | None = None,
         eval_when: Callable[[dict, dict], bool] | None = None,
         record_use: bool = True,
+        _skip_reload: bool = False,
     ) -> TickResult:
         """One universal canonical Standard Behavior Tree tick from `root` (or `root_name`).
 
@@ -4036,6 +4106,8 @@ class Tree:
         Telemetry writes go strictly to `tree-stats.json` and `tree-dynamics.json`, keeping
         `<identity>/tree` Git clean.
         """
+        if not _skip_reload:
+            self.reload_if_changed()
         with self._lock:
             res = TickResult()
             target_name = root_name or self._manifest.get("root", "root")
@@ -4583,6 +4655,7 @@ class Tree:
     def judge_situations(self, view: dict, held: set) -> list[dict[str, Any]]:
         """Rising-edge evaluation of state/situation control leaves via the single canonical
         `tick(root, B)` evaluator (zero custom traversal dialects)."""
+        self.reload_if_changed()
         with self._lock:
             sit_view = {**view, "event": None}
             now = float(sit_view.get("now") if sit_view.get("now") is not None else time.time())
@@ -4590,6 +4663,7 @@ class Tree:
                 sit_view,
                 accept=lambda n: not (isinstance(n.get("do"), dict) and "inject" in n["do"]),
                 record_use=False,
+                _skip_reload=True,
             )
             active = list(res.taken)
             active_names = {item["node"] for item in active}
@@ -6326,6 +6400,7 @@ class Tree:
     # ── Browsing & Introspection ──
 
     def level(self, path=()) -> dict[str, Any]:
+        self.reload_if_changed()
         path = [name for name in path if name]
         parent = path[-1] if path else None
         if parent is not None and self.node(parent) is None:
@@ -6363,6 +6438,7 @@ class Tree:
         return {"path": path, "nodes": rows}
 
     def full(self) -> dict[str, Any]:
+        self.reload_if_changed()
         with self._lock:
             totals = {
                 "total": 0,
@@ -6445,6 +6521,7 @@ class Tree:
     def describe(self, root_name: str | None = None) -> str:
         """Compact tree outline for the model or audit reports (shows composite kind, invariant,
         decorators, when condition, and action)."""
+        self.reload_if_changed()
         lines = []
         target = root_name or self._manifest.get("root", "root")
         allowed = self.subtree_names(target) if self.node(target) else None

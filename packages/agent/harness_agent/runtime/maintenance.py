@@ -58,7 +58,10 @@ MAINTENANCE_SKILLS: tuple[str, ...] = (
     "builtin.update_memory",
     "builtin.evolve_tree",
 )
-_MAINTENANCE_ORDER: dict[str, int] = {name: idx for idx, name in enumerate(MAINTENANCE_SKILLS)}
+_MAINTENANCE_ORDER: dict[str, int] = {
+    **{name: idx for idx, name in enumerate(MAINTENANCE_SKILLS)},
+    "builtin.evolve_blank": len(MAINTENANCE_SKILLS),
+}
 _MAINTENANCE_CURSOR_KEYS: tuple[str, ...] = (
     "curate_experience",
     "update_memory",
@@ -384,6 +387,9 @@ def _default_evolution_stats() -> dict[str, int]:
         "blank_maintenance_runs": 0,
         "pruned_nodes": 0,
         "merged_groups": 0,
+        "valuable_wakes": 0,
+        "wasted_wakes": 0,
+        "context_gap_wakes": 0,
     }
 
 
@@ -400,6 +406,11 @@ def _default_state() -> dict[str, Any]:
         "batches": [],
         "contested_leaves": {},
         "evolution_stats": _default_evolution_stats(),
+        "settled_episodes": [],
+        "next_episode_id": 1,
+        "last_blank_episode_id": 0,
+        "context_gap_branches": [],
+        "leaf_positives": {},
     }
 
 
@@ -594,6 +605,8 @@ class MaintenanceEngine:
         self._lock_path = self.directory / ".maintenance.lock"
         self._lock = threading.RLock()
         self._compacting = False
+        self._splitting_leaves: set[str] = set()
+        self._last_split_attempt: dict[str, float] = {}
         self._state_cache: tuple[tuple[int, int, int] | None, dict[str, Any]] | None = None
 
     def _read_state_unlocked(self) -> dict[str, Any]:
@@ -623,6 +636,19 @@ class MaintenanceEngine:
         evo_stats = _default_evolution_stats()
         for k in evo_stats:
             evo_stats[k] = int(raw_evo_stats.get(k) or 0)
+        raw_settled = raw.get("settled_episodes") if isinstance(raw.get("settled_episodes"), list) else []
+        settled_eps = [dict(ep) for ep in raw_settled[-32:] if isinstance(ep, dict)]
+        max_ep_id = max((int(ep.get("episode_id") or 0) for ep in settled_eps), default=0)
+        next_ep_id = max(int(raw.get("next_episode_id") or 1), max_ep_id + 1)
+        last_blank_id = max(0, int(raw.get("last_blank_episode_id") or 0))
+        raw_ctx_gaps = raw.get("context_gap_branches") if isinstance(raw.get("context_gap_branches"), list) else []
+        ctx_gaps = [str(x).strip() for x in raw_ctx_gaps[-32:] if str(x).strip()]
+        raw_leaf_pos = raw.get("leaf_positives") if isinstance(raw.get("leaf_positives"), dict) else {}
+        leaf_positives = {
+            str(k): dict(v)
+            for k, v in list(raw_leaf_pos.items())[-64:]
+            if isinstance(k, str) and k and isinstance(v, dict)
+        }
         return {
             "cursors": {k: int(v or 0) for k, v in cursors.items()},
             "processed_event_ids": [str(x) for x in (raw.get("processed_event_ids") or ())][-400:],
@@ -635,6 +661,11 @@ class MaintenanceEngine:
             "batches": list(raw.get("batches") or ())[-60:],
             "contested_leaves": contested_leaves,
             "evolution_stats": evo_stats,
+            "settled_episodes": settled_eps,
+            "next_episode_id": next_ep_id,
+            "last_blank_episode_id": last_blank_id,
+            "context_gap_branches": ctx_gaps,
+            "leaf_positives": leaf_positives,
         }
 
     def _write_state_unlocked(self, st: dict[str, Any]) -> None:
@@ -835,6 +866,16 @@ class MaintenanceEngine:
             })
         contested = st.get("contested_leaves") if isinstance(st.get("contested_leaves"), dict) else {}
         evo_stats = st.get("evolution_stats") if isinstance(st.get("evolution_stats"), dict) else {}
+        valuable_wakes = int(evo_stats.get("valuable_wakes") or 0)
+        wasted_wakes = int(evo_stats.get("wasted_wakes") or 0)
+        context_gap_wakes = int(evo_stats.get("context_gap_wakes") or 0)
+        judged_wakes = valuable_wakes + wasted_wakes + context_gap_wakes
+        wake_value_ratio = round(float(valuable_wakes) / float(judged_wakes), 4) if judged_wakes > 0 else 1.0
+        last_blank_id = int(st.get("last_blank_episode_id") or 0)
+        unmaintained_eps = sum(
+            1 for ep in (st.get("settled_episodes") or ())
+            if isinstance(ep, dict) and int(ep.get("episode_id") or 0) > last_blank_id
+        )
         return {
             "cursors": dict(st.get("cursors") or {}),
             "shadow_candidates": len(st.get("shadow_candidates") or ()),
@@ -855,6 +896,12 @@ class MaintenanceEngine:
             "blank_maintenance_runs": int(evo_stats.get("blank_maintenance_runs") or 0),
             "pruned_nodes": int(evo_stats.get("pruned_nodes") or 0),
             "merged_groups": int(evo_stats.get("merged_groups") or 0),
+            "valuable_wakes": valuable_wakes,
+            "wasted_wakes": wasted_wakes,
+            "context_gap_wakes": context_gap_wakes,
+            "wake_value_ratio": wake_value_ratio,
+            "settled_unmaintained_episodes": int(unmaintained_eps),
+            "context_gap_branches": list(st.get("context_gap_branches") or ()),
         }
 
     def _context_fill_measurement(self, chat: str | None) -> tuple[float, str]:
@@ -933,14 +980,30 @@ class MaintenanceEngine:
         fill_ratio, fill_source = self._context_fill_measurement(chat)
         slot = _compaction_slot_for(comp, chat)
         backoff_until = float(slot.get("backoff_until") or 0.0)
-        return {
+        last_blank_id = int(st.get("last_blank_episode_id") or 0)
+        unmaintained_list = [
+            ep for ep in (st.get("settled_episodes") or ())
+            if isinstance(ep, dict) and int(ep.get("episode_id") or 0) > last_blank_id
+        ]
+        unmaintained_eps = len(unmaintained_list)
+        out = {
             "context_fill_ratio": fill_ratio,
             "context_fill_source": fill_source,
             "compacting": bool(self._compacting),
             "compact_backoff_ok": bool(float(now) >= backoff_until),
             "uncurated_experience": int(uncurated),
             "habit_evidence_ready": bool(self._has_habit_evidence(int(cursors.get("evolve_tree") or 0))),
+            "settled_unmaintained_episodes": int(unmaintained_eps),
         }
+        # When unmaintained settled episodes exist and no pending learning review is tracking
+        # `chat_quiet_seconds`, expose objective quiet elapsed time since the latest settled episode.
+        learning_obj = getattr(self.life, "learning", None)
+        has_reviews = bool(getattr(learning_obj, "reviews", None)) if learning_obj is not None else False
+        if unmaintained_eps > 0 and not has_reviews and not getattr(self.life, "busy", None):
+            latest_ep_ts = max((float(ep.get("ts") or 0.0) for ep in unmaintained_list), default=0.0)
+            if latest_ep_ts > 0.0:
+                out["chat_quiet_seconds"] = round(max(0.0, float(now) - latest_ep_ts), 2)
+        return out
 
     def shadow_habits_context(self) -> str:
         """Render active `proposed`/`shadow` habit candidates for Plane 2 (`shadow_habits` provider,
@@ -1125,6 +1188,13 @@ class MaintenanceEngine:
                 source_event_id=kw.get("source_event_id"),
                 branch=branch,
                 _batch_ctx=_batch_ctx,
+            )
+        if skill == "builtin.evolve_blank":
+            return self.run_evolve_blank(
+                chat,
+                args=kw,
+                branch=branch,
+                now=now,
             )
         raise ValueError(f"unknown builtin maintenance skill: {skill!r}")
 
@@ -3407,21 +3477,46 @@ class MaintenanceEngine:
         if blank_runner is not None:
             reply = blank_runner(request)
             return str(reply or "")
-        model_factory = getattr(self.life, "model", None)
+        chat_model = None
+        model_factory = getattr(self.life, "model_factory", None) or getattr(self.life, "model", None)
         if not callable(model_factory):
             return ""
-        chat_model = model_factory("blank_evolution")
+        if getattr(self.life, "model_factory", None) is not None and callable(getattr(self.life, "_model", None)):
+            try:
+                chat_model = self.life._model(MAIN)
+            except Exception:
+                chat_model = None
+        if chat_model is None:
+            try:
+                chat_model = model_factory("blank_evolution")
+            except TypeError:
+                chat_model = model_factory()
+        if chat_model is None:
+            return ""
+        sys_prompt = str(request.get("system_prompt") or "")
+        user_prompt = str(request.get("prompt") or "")
         try:
             messages = [
-                {"role": "system", "content": str(request.get("system_prompt") or "")},
-                {"role": "user", "content": str(request.get("prompt") or "")},
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
             ]
             if hasattr(chat_model, "ask") and callable(chat_model.ask):
                 reply = chat_model.ask(messages)
             elif hasattr(chat_model, "chat") and callable(chat_model.chat):
                 reply = chat_model.chat(messages)
             elif hasattr(chat_model, "complete") and callable(chat_model.complete):
-                res = chat_model.complete(messages)
+                try:
+                    sig_params = list(inspect.signature(chat_model.complete).parameters.values())
+                    pos_params = [
+                        p for p in sig_params
+                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    ]
+                    if len(pos_params) >= 2 and pos_params[0].name == "system":
+                        res = chat_model.complete(sys_prompt, [{"role": "user", "content": user_prompt}])
+                    else:
+                        res = chat_model.complete(messages)
+                except (TypeError, ValueError):
+                    res = chat_model.complete(messages)
                 reply = getattr(res, "text", res)
             elif callable(chat_model):
                 reply = chat_model(messages)
@@ -3923,44 +4018,192 @@ class MaintenanceEngine:
             "ts": now,
         }
 
+    def record_settled_episode(
+        self,
+        *,
+        chat: str = MAIN,
+        branch: str = "",
+        trigger_event: dict[str, Any] | None = None,
+        verbs: list[str] | tuple[str, ...] = (),
+        was_silent: bool = False,
+        has_substantive_work: bool = False,
+        context_nodes: list[str] | tuple[str, ...] = (),
+        status: str = "completed",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist an objective settled non-maintenance episode for zero-context blank evaluation."""
+        clean_status = str(status or "completed").strip().lower()
+        if clean_status in ("failed", "refused", "cancelled", "interrupted", "error"):
+            return None
+        ev = trigger_event if isinstance(trigger_event, dict) else {}
+        ev_data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        tkind = str(ev.get("kind") or ev.get("type") or "").strip()
+        if not tkind:
+            tkind = "turn.settled"
+        ts = float(self.life.clock() if now is None else now)
+        with self._lock, file_lock(self._lock_path):
+            st = self._read_state_unlocked()
+            ep_id = int(st.get("next_episode_id") or 1)
+            row: dict[str, Any] = {
+                "episode_id": ep_id,
+                "chat": str(chat or MAIN),
+                "branch": str(branch or "").strip(),
+                "trigger_kind": tkind,
+                "trigger_place": str(ev.get("place") or "main").strip() or "main",
+                "trigger_scope": str(ev.get("scope") or "world").strip() or "world",
+                "trigger_provenance": str(ev.get("provenance") or ("own" if ev.get("own") else "world")).strip(),
+                "trigger_own": bool(ev.get("own", False)),
+                "trigger_tags": [str(t).strip() for t in (ev_data.get("tags") or ()) if str(t).strip()][:12],
+                "trigger_text": str(ev_data.get("text") or "")[:200],
+                "trigger_data": {
+                    str(k): v
+                    for k, v in ev_data.items()
+                    if isinstance(v, (str, int, float, bool, list)) and len(str(v)) <= 200
+                },
+                "verbs": [str(v).strip() for v in (verbs or ()) if str(v).strip()][:16],
+                "was_silent": bool(was_silent),
+                "has_substantive_work": bool(has_substantive_work),
+                "context_nodes": [str(n).strip() for n in (context_nodes or ()) if str(n).strip()][:16],
+                "all_done": True,
+                "status": clean_status,
+                "ts": ts,
+            }
+            eps = list(st.get("settled_episodes") or ())
+            eps.append(row)
+            st["settled_episodes"] = eps[-32:]
+            st["next_episode_id"] = ep_id + 1
+            self._write_state_unlocked(st)
+            return copy.deepcopy(row)
+
+    def record_leaf_positive(self, leaf_name: str, event: dict[str, Any] | None) -> None:
+        """Record the latest objective positive event on which a soft leaf succeeded (outside Git)."""
+        clean_leaf = str(leaf_name or "").strip()
+        if not clean_leaf or not isinstance(event, dict):
+            return
+        node = self.life.tree.node(clean_leaf)
+        if not isinstance(node, dict) or node.get("invariant") != "soft" or clean_leaf in SEED_NODE_NAMES:
+            return
+        ev_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        compact = {
+            "kind": str(event.get("kind") or ""),
+            "place": str(event.get("place") or ""),
+            "scope": str(event.get("scope") or "world"),
+            "own": bool(event.get("own", False)),
+            "provenance": str(event.get("provenance") or ("own" if event.get("own") else "world")),
+            "data": {
+                str(k): v
+                for k, v in ev_data.items()
+                if isinstance(v, (str, int, float, bool, list)) and len(str(v)) <= 200
+            },
+        }
+        with self._lock, file_lock(self._lock_path):
+            st = self._read_state_unlocked()
+            pos_map = dict(st.get("leaf_positives") or {})
+            pos_map[clean_leaf] = compact
+            if len(pos_map) > 64:
+                for old_k in list(pos_map.keys())[:-64]:
+                    pos_map.pop(old_k, None)
+            st["leaf_positives"] = pos_map
+            self._write_state_unlocked(st)
+
+    def maybe_auto_split_on_counterexample(
+        self,
+        *,
+        leaf_name: str,
+        counterexample_event: dict[str, Any] | None,
+        chat: str = MAIN,
+        cooldown_seconds: float = 60.0,
+    ) -> SplitResult | None:
+        """Automatically wrap-split a misfiring learned/solidified soft leaf with re-entrancy & cooldown guards."""
+        clean_leaf = str(leaf_name or "").strip()
+        if not clean_leaf or not isinstance(counterexample_event, dict):
+            return None
+        node = self.life.tree.node(clean_leaf)
+        if (
+            not isinstance(node, dict)
+            or node.get("invariant") != "soft"
+            or clean_leaf in SEED_NODE_NAMES
+            or (node.get("origin") or {}).get("by") == "owner"
+        ):
+            return None
+        now = float(self.life.clock())
+        with self._lock:
+            if clean_leaf in self._splitting_leaves:
+                return None
+            last_at = float(self._last_split_attempt.get(clean_leaf) or 0.0)
+            if last_at > 0.0 and (now - last_at) < max(0.0, float(cooldown_seconds)):
+                return None
+            self._splitting_leaves.add(clean_leaf)
+            self._last_split_attempt[clean_leaf] = now
+        try:
+            st = self._state_readonly()
+            pos_map = st.get("leaf_positives") if isinstance(st.get("leaf_positives"), dict) else {}
+            pos_ev = pos_map.get(clean_leaf)
+            if not isinstance(pos_ev, dict):
+                return None
+            return self.split_on_counterexample(
+                leaf_name=clean_leaf,
+                positive_event=pos_ev,
+                counterexample_event=counterexample_event,
+                chat=chat,
+            )
+        finally:
+            with self._lock:
+                self._splitting_leaves.discard(clean_leaf)
+
     def _collect_settled_episodes(
         self,
         *,
         settled_episodes: list[dict[str, Any]] | None = None,
         since_ts: float = -1.0,
         limit: int = 8,
-    ) -> list[dict[str, Any]]:
-        """Collect objective, successfully settled episodes (excluding failed/refused/unsettled)."""
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Collect objective, successfully settled episodes (excluding failed/refused/unsettled).
+        Returns `(episodes_newest_first, max_consumed_recorded_episode_id)`."""
         raw_items: list[dict[str, Any]] = []
+        max_ep_id = 0
         if settled_episodes is not None:
             for item in settled_episodes:
                 if isinstance(item, dict):
                     raw_items.append(dict(item))
-        elif hasattr(self.life, "experience"):
-            for row in reversed(self.life.experience.entries()):
-                if not isinstance(row, dict):
-                    continue
-                if row.get("kind") != "self_action":
-                    continue
-                if str(row.get("status") or "").strip().lower() not in ("completed", "handled"):
-                    continue
-                trig_ev = row.get("trigger_event") if isinstance(row.get("trigger_event"), dict) else {}
-                trig_data = trig_ev.get("data") if isinstance(trig_ev.get("data"), dict) else {}
-                raw_items.append({
-                    "trigger_kind": str(trig_ev.get("kind") or row.get("trigger") or ""),
-                    "trigger_place": str(trig_ev.get("place") or row.get("place") or ""),
-                    "trigger_scope": str(trig_ev.get("scope") or "world"),
-                    "trigger_provenance": str(trig_ev.get("provenance") or row.get("trigger_provenance") or "world"),
-                    "trigger_own": bool(trig_ev.get("own", False)),
-                    "trigger_tags": list(trig_data.get("tags") or ()),
-                    "trigger_text": str(trig_data.get("text") or row.get("action_summary") or "")[:200],
-                    "trigger_data": dict(trig_data),
-                    "verbs": [v for v in (row.get("skill"),) if v],
-                    "was_silent": bool(row.get("silent") or row.get("status") == "handled"),
-                    "all_done": True,
-                    "status": str(row.get("status") or "completed"),
-                    "ts": float(row.get("time") or row.get("ts") or 0.0),
-                })
+        else:
+            st = self._state_readonly()
+            last_blank_id = int(st.get("last_blank_episode_id") or 0)
+            recorded = [
+                dict(ep)
+                for ep in reversed(st.get("settled_episodes") or ())
+                if isinstance(ep, dict) and int(ep.get("episode_id") or 0) > last_blank_id
+            ]
+            if recorded:
+                raw_items.extend(recorded)
+                max_ep_id = max(int(ep.get("episode_id") or 0) for ep in recorded)
+            elif hasattr(self.life, "experience"):
+                for row in reversed(self.life.experience.entries()):
+                    if not isinstance(row, dict):
+                        continue
+                    if row.get("kind") != "self_action":
+                        continue
+                    if str(row.get("status") or "").strip().lower() not in ("completed", "handled"):
+                        continue
+                    trig_ev = row.get("trigger_event") if isinstance(row.get("trigger_event"), dict) else {}
+                    trig_data = trig_ev.get("data") if isinstance(trig_ev.get("data"), dict) else {}
+                    raw_items.append({
+                        "branch": str(row.get("branch") or ""),
+                        "trigger_kind": str(trig_ev.get("kind") or row.get("trigger") or ""),
+                        "trigger_place": str(trig_ev.get("place") or row.get("place") or ""),
+                        "trigger_scope": str(trig_ev.get("scope") or "world"),
+                        "trigger_provenance": str(trig_ev.get("provenance") or row.get("trigger_provenance") or "world"),
+                        "trigger_own": bool(trig_ev.get("own", False)),
+                        "trigger_tags": list(trig_data.get("tags") or ()),
+                        "trigger_text": str(trig_data.get("text") or row.get("action_summary") or "")[:200],
+                        "trigger_data": dict(trig_data),
+                        "verbs": [v for v in (row.get("skill"),) if v],
+                        "was_silent": bool(row.get("silent") or row.get("status") == "handled"),
+                        "has_substantive_work": not bool(row.get("silent") or row.get("status") == "handled"),
+                        "all_done": True,
+                        "status": str(row.get("status") or "completed"),
+                        "ts": float(row.get("time") or row.get("ts") or 0.0),
+                    })
 
         out: list[dict[str, Any]] = []
         for item in raw_items:
@@ -3973,6 +4216,8 @@ class MaintenanceEngine:
             if not tkind:
                 continue
             out.append({
+                "episode_id": int(item.get("episode_id") or 0),
+                "branch": str(item.get("branch") or "").strip(),
                 "trigger_kind": tkind,
                 "trigger_place": str(item.get("trigger_place") or item.get("place") or "main").strip(),
                 "trigger_scope": str(item.get("trigger_scope") or item.get("scope") or "world").strip(),
@@ -3983,12 +4228,139 @@ class MaintenanceEngine:
                 "trigger_data": dict(item.get("trigger_data") or item.get("data") or {}),
                 "verbs": [str(v) for v in (item.get("verbs") or ()) if str(v).strip()],
                 "was_silent": bool(item.get("was_silent", False)),
+                "has_substantive_work": bool(item.get("has_substantive_work", not bool(item.get("was_silent", False)))),
+                "context_nodes": [str(n) for n in (item.get("context_nodes") or ()) if str(n).strip()],
                 "all_done": bool(item.get("all_done", True)),
                 "ts": ts,
             })
             if len(out) >= max(1, int(limit)):
                 break
-        return out
+        return out, max_ep_id
+
+    def _advance_blank_cursor(self, episode_id: int) -> None:
+        if episode_id <= 0:
+            return
+        with self._lock, file_lock(self._lock_path):
+            st = self._read_state_unlocked()
+            if int(episode_id) > int(st.get("last_blank_episode_id") or 0):
+                st["last_blank_episode_id"] = int(episode_id)
+                self._write_state_unlocked(st)
+
+    def _apply_wake_verdict_feedback(
+        self,
+        *,
+        verdict: str,
+        target_branch: str,
+        context_nodes: list[str] | tuple[str, ...],
+        now: float,
+    ) -> dict[str, Any]:
+        """Apply objective wake_verdict attribution and causal dynamics modulation feedback."""
+        clean_verdict = str(verdict or "").strip().lower()
+        if clean_verdict not in ("valuable", "wasted", "context_gap"):
+            return {"verdict": "", "target_branch": target_branch, "dynamics_updated": False}
+        stat_key = {
+            "valuable": "valuable_wakes",
+            "wasted": "wasted_wakes",
+            "context_gap": "context_gap_wakes",
+        }[clean_verdict]
+        self._bump_evolution_stat(stat_key, 1)
+
+        dynamics = getattr(self.life.tree, "dynamics", None)
+        clean_branch = str(target_branch or "").strip()
+        new_weight: float | None = None
+        dynamics_updated = False
+        if clean_verdict == "valuable" and clean_branch and dynamics is not None:
+            new_weight = dynamics.reinforce(clean_branch, reward=1.0, now=now)
+            dynamics_updated = True
+        elif clean_verdict == "wasted" and clean_branch and dynamics is not None:
+            new_weight = dynamics.reinforce(clean_branch, reward=-1.0, fatigue_delta=0.25, now=now)
+            dynamics_updated = True
+        elif clean_verdict == "context_gap":
+            # Do NOT penalize the wake branch itself; mark context injection branch(es) for refinement.
+            marked = [str(n).strip() for n in (context_nodes or ()) if str(n).strip()]
+            if not marked and clean_branch:
+                marked = [clean_branch]
+            if marked:
+                with self._lock, file_lock(self._lock_path):
+                    st = self._read_state_unlocked()
+                    existing = list(st.get("context_gap_branches") or ())
+                    for m in marked:
+                        if m not in existing:
+                            existing.append(m)
+                    st["context_gap_branches"] = existing[-32:]
+                    self._write_state_unlocked(st)
+
+        return {
+            "verdict": clean_verdict,
+            "target_branch": clean_branch,
+            "dynamics_updated": dynamics_updated,
+            **({"slow_weight": new_weight} if new_weight is not None else {}),
+        }
+
+    @staticmethod
+    def _resolve_wake_verdict(parsed: dict[str, Any], latest_ep: dict[str, Any]) -> str:
+        raw = str(parsed.get("wake_verdict") or "").strip().lower()
+        if raw in ("valuable", "wasted", "context_gap"):
+            return raw
+        action = str(parsed.get("action") or "none").strip().lower()
+        if action == "solidify_reflex":
+            return "wasted"
+        if action == "solidify_inject":
+            return "context_gap"
+        if latest_ep.get("has_substantive_work"):
+            return "valuable"
+        if latest_ep.get("was_silent"):
+            return "wasted"
+        return ""
+
+    def run_evolve_blank(
+        self,
+        chat: str,
+        *,
+        args: dict[str, Any] | None = None,
+        branch: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """`builtin.evolve_blank`: main-loop entry for zero-context blank-model maintenance,
+        wake-verdict causal dynamics modulation, 1-shot solidification, and counterexample splitting."""
+        kw = dict(args or {})
+        if kw.get("leaf_name") and isinstance(kw.get("positive_event"), dict) and isinstance(kw.get("counterexample_event"), dict):
+            split = self.split_on_counterexample(
+                leaf_name=str(kw["leaf_name"]),
+                positive_event=kw["positive_event"],
+                counterexample_event=kw["counterexample_event"],
+                exception_do=kw.get("exception_do"),
+                discriminating_when=kw.get("discriminating_when"),
+                use_blank_wake=bool(kw.get("use_blank_wake", False)),
+                blank_runner=kw.get("blank_runner"),
+                chat=chat,
+            )
+            return {
+                "ok": bool(split.ok),
+                "end": "done",
+                "mode": "split_counterexample",
+                "split": split,
+            }
+        res = self.maintain_from_settled_episodes(
+            settled_episodes=kw.get("settled_episodes"),
+            since_ts=float(kw.get("since_ts", -1.0)),
+            limit=int(kw.get("limit", 8)),
+            blank_runner=kw.get("blank_runner"),
+            chat=chat,
+            authority=str(kw.get("authority") or "own"),
+        )
+        verdict = str(res.get("wake_verdict") or "")
+        self._record_maintenance_ledger(
+            chat=chat,
+            skill="builtin.evolve_blank",
+            status="completed" if res.get("solidified") or verdict else "handled",
+            outcome=(
+                f"evolve_blank: verdict={verdict or 'none'} action={res.get('action')} "
+                f"solidified={bool(res.get('solidified'))} reason={res.get('reason')}"
+            ),
+            branch=branch or "evolution_blank_maintenance",
+        )
+        return {"ok": True, "end": "done", **res}
 
     def maintain_from_settled_episodes(
         self,
@@ -4011,7 +4383,7 @@ class MaintenanceEngine:
              messages, owner room speech, `evolution.*`, or protected core events; restricts `do`
              to `nothing`/`body`).
           5. Native Git Invariant Gate + deduplication & atomic commit via `Tree.add`."""
-        settled = self._collect_settled_episodes(
+        settled, max_ep_id = self._collect_settled_episodes(
             settled_episodes=settled_episodes,
             since_ts=since_ts,
             limit=limit,
@@ -4038,6 +4410,7 @@ class MaintenanceEngine:
         ]
         settled_summary = [
             {
+                "branch": ep["branch"],
                 "trigger_kind": ep["trigger_kind"],
                 "trigger_place": ep["trigger_place"],
                 "trigger_provenance": ep["trigger_provenance"],
@@ -4045,6 +4418,8 @@ class MaintenanceEngine:
                 "trigger_text": ep["trigger_text"],
                 "verbs": ep["verbs"],
                 "was_silent": ep["was_silent"],
+                "has_substantive_work": ep["has_substantive_work"],
+                "context_nodes": ep["context_nodes"],
                 "all_done": ep["all_done"],
             }
             for ep in settled
@@ -4090,6 +4465,8 @@ class MaintenanceEngine:
             "prompt": blank_ctx.get("full_rendered") or prompt,
         }
         reply_text = self._invoke_blank_model(blank_request, blank_runner=blank_runner)
+        if max_ep_id > 0:
+            self._advance_blank_cursor(max_ep_id)
         parsed = extract_json_object(reply_text)
         if not parsed:
             return {
@@ -4100,6 +4477,31 @@ class MaintenanceEngine:
                 "has_cognitive_context": False,
             }
 
+        now = float(self.life.clock())
+        latest_ep = settled[0]
+        verdict = self._resolve_wake_verdict(parsed, latest_ep)
+        target_branch = str(parsed.get("target_branch") or latest_ep.get("branch") or "").strip()
+        raw_ctx_branch = parsed.get("context_branch") or parsed.get("context_branches")
+        ctx_nodes: list[str] = []
+        if isinstance(raw_ctx_branch, str) and raw_ctx_branch.strip():
+            ctx_nodes = [raw_ctx_branch.strip()]
+        elif isinstance(raw_ctx_branch, list):
+            ctx_nodes = [str(x).strip() for x in raw_ctx_branch if str(x).strip()]
+        else:
+            ctx_nodes = list(latest_ep.get("context_nodes") or ())
+        fb = self._apply_wake_verdict_feedback(
+            verdict=verdict,
+            target_branch=target_branch,
+            context_nodes=ctx_nodes,
+            now=now,
+        )
+        verdict_meta: dict[str, Any] = {
+            "wake_verdict": fb["verdict"],
+            "target_branch": fb["target_branch"],
+            "dynamics_updated": fb["dynamics_updated"],
+            **({"slow_weight": fb["slow_weight"]} if "slow_weight" in fb else {}),
+        }
+
         action = str(parsed.get("action") or "none").strip().lower()
         if action not in ("solidify_reflex", "solidify_inject"):
             return {
@@ -4107,6 +4509,7 @@ class MaintenanceEngine:
                 "action": "none",
                 "reason": str(parsed.get("reason") or "no_solidification_needed"),
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
 
         raw_when = parsed.get("when")
@@ -4117,6 +4520,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": "invalid_when_or_do",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
 
         # Gate 1 (Generality) & Gate 2 (Specificity)
@@ -4126,6 +4530,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": "predicate_failed_generality_gate",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
         try:
             checked_when = check_condition(raw_when)
@@ -4135,6 +4540,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": f"invalid_when:{exc}",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
         if not has_specific_constraint(checked_when):
             return {
@@ -4142,6 +4548,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": "predicate_failed_specificity_gate",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
 
         # Action-type restriction + Gate 0
@@ -4152,6 +4559,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": f"irreversible_effect_rejected:{','.join(blocked_eff)}",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
         try:
             clean_do = normalize_do_for_tree(raw_do)
@@ -4161,6 +4569,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": f"invalid_do:{exc}",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
 
         if action == "solidify_reflex":
@@ -4171,6 +4580,7 @@ class MaintenanceEngine:
                     "action": action,
                     "reason": f"reflex_do_must_be_nothing_or_body:got={sorted(clean_do.keys())}",
                     "has_cognitive_context": False,
+                    **verdict_meta,
                 }
         else:
             parent = "context_assembly"
@@ -4180,6 +4590,7 @@ class MaintenanceEngine:
                     "action": action,
                     "reason": f"inject_do_must_be_inject:got={sorted(clean_do.keys())}",
                     "has_cognitive_context": False,
+                    **verdict_meta,
                 }
             inj = clean_do.get("inject") if isinstance(clean_do.get("inject"), dict) else {}
             if not inj.get("text") and not inj.get("memory"):
@@ -4188,6 +4599,7 @@ class MaintenanceEngine:
                     "action": action,
                     "reason": "empty_inject_content",
                     "has_cognitive_context": False,
+                    **verdict_meta,
                 }
 
         node_name = sanitize_node_name(str(parsed.get("node_name") or ""))
@@ -4197,6 +4609,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": f"duplicate_node_name:{node_name}",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
 
         # Deduplicate identical (parent, when) among existing soft nodes.
@@ -4213,10 +4626,10 @@ class MaintenanceEngine:
                     "action": action,
                     "reason": f"duplicate_predicate_with:{existing.get('name')}",
                     "has_cognitive_context": False,
+                    **verdict_meta,
                 }
 
         # Gate 3: Positive Grounding Replay Gate — predicate MUST match >= 1 real settled episode.
-        now = float(self.life.clock())
         positive_views: list[dict[str, Any]] = []
         observed_places: set[str] = set()
         for idx, ep in enumerate(settled):
@@ -4254,6 +4667,7 @@ class MaintenanceEngine:
                 "action": action,
                 "reason": "predicate_did_not_match_any_settled_episode",
                 "has_cognitive_context": False,
+                **verdict_meta,
             }
 
         # Gate 4: Negative Sentinel Safety Replay Gate (reflex_branches / awake_own only).
@@ -4271,6 +4685,7 @@ class MaintenanceEngine:
                     "action": action,
                     "reason": f"safety_sentinel_rejected:{neg_reason}",
                     "has_cognitive_context": False,
+                    **verdict_meta,
                 }
 
         # Gate 5: Native Git Invariant Gate + atomic commit via solidify_one_shot.
@@ -4295,4 +4710,5 @@ class MaintenanceEngine:
             "commit_sha": sol.commit_sha,
             "reason": sol.reason,
             "has_cognitive_context": False,
+            **verdict_meta,
         }

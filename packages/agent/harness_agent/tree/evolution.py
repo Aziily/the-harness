@@ -616,8 +616,12 @@ def build_blank_maintenance_prompt(
     """Build a strictly objective, persona-free maintenance prompt for blank-model evolution."""
     return (
         "You are an objective, persona-free Behavior Tree maintenance engine.\n"
-        "Inspect ONLY the resident's objective settled episodes below and decide if ONE\n"
-        "generalizable, reversible leaf should be solidified into the Behavior Tree:\n"
+        "Inspect ONLY the resident's objective settled episodes below.\n"
+        "1. Classify the most recent settled wakeup with `wake_verdict`:\n"
+        "  - 'valuable': real substantive progress or interaction that existing 0-LLM rules could not replace.\n"
+        "  - 'wasted': no-op/silent wake on routine noise, redundant turn, or something a 0-LLM reflex can absorb.\n"
+        "  - 'context_gap': the wakeup itself was warranted, but context injection was missing or too broad.\n"
+        "2. Decide if ONE generalizable, reversible leaf should be solidified into the Behavior Tree:\n"
         "  - Use action='solidify_reflex' (parent='awake_own', do={'body': {'mood': '...', 'activity': '...', 'gesture': '...', 'note': '...'}} or {'nothing': true})\n"
         "    ONLY when the resident deliberately stayed silent on a routine non-owner event class.\n"
         "  - Use action='solidify_inject' (parent='context_assembly', do={'inject': {'text': '<1 concise operational rule>'}})\n"
@@ -633,9 +637,9 @@ def build_blank_maintenance_prompt(
         f"Existing soft nodes: {json.dumps(existing_soft_nodes, ensure_ascii=False)}\n"
         f"Settled episodes (newest first): {json.dumps(settled_episodes, ensure_ascii=False)}\n"
         "Return ONLY one compact JSON object, e.g.:\n"
-        '{"action":"solidify_reflex","node_name":"...","parent":"awake_own","when":{"event":"..."},"do":{"body":{"mood":"calm","activity":"watching","gesture":"nod","note":"..."}},"about":"..."}\n'
-        'or {"action":"solidify_inject","node_name":"...","parent":"context_assembly","when":{"event":"..."},"do":{"inject":{"text":"..."}},"about":"..."}\n'
-        'or {"action":"none","reason":"..."}'
+        '{"wake_verdict":"wasted","target_branch":"unhandled_world","action":"solidify_reflex","node_name":"...","parent":"awake_own","when":{"event":"..."},"do":{"body":{"mood":"calm","activity":"watching","gesture":"nod","note":"..."}},"about":"..."}\n'
+        'or {"wake_verdict":"context_gap","target_branch":"unhandled_world","action":"solidify_inject","node_name":"...","parent":"context_assembly","when":{"event":"..."},"do":{"inject":{"text":"..."}},"about":"..."}\n'
+        'or {"wake_verdict":"valuable","target_branch":"cognitive_world_probe","action":"none","reason":"..."}'
     )
 
 

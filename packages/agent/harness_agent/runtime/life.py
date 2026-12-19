@@ -351,6 +351,7 @@ class Life(
         self._settling: set[str] = set()
         self._waiting_for_chat: dict[str, set[str]] = {}
         self.reply_to = {}
+        self._auto_upgrade_tree_on_boot()
         self.tree = Tree(identity)
         if hasattr(self.identity, "__dict__"):
             # A weak reference so the identity (which outlives any one Life, e.g. across
@@ -2834,6 +2835,7 @@ class Life(
             demoted = self.tree.counted(taken["node"], ok, force_demote=force_demote)
             if demoted:
                 self.chats.record(chat, "learned", kind="reaction", name=taken["node"], evidence="demoted")
+            self._handle_soft_leaf_execution(chat, taken, event, ok)
             return ok
         elif "body" in answer:
             self._apply_body_frame(chat, dict(answer["body"]), event, taken)
@@ -2846,6 +2848,7 @@ class Life(
                 self._pop_waiting_seqs(chat, set(pop_seqs))
             self.tree.counted(taken["node"], True)
             self.contagion.record_zero_llm(1)
+            self._handle_soft_leaf_execution(chat, taken, event, True)
             return True
         else:
             if answer.get("nothing"):
@@ -2858,6 +2861,7 @@ class Life(
                     self._pop_waiting_seqs(chat, set(pop_seqs))
             self.tree.counted(taken["node"], True)
             self.contagion.record_zero_llm(1)
+            self._handle_soft_leaf_execution(chat, taken, event, True)
             return True
 
     def remind(self, text, *, chat=None, node=None, kind="reminder") -> None:
@@ -5031,6 +5035,10 @@ class Life(
                     turn_rows,
                     has_substantive_work=has_substantive_work,
                 )
+            self._record_settled_turn_episode(
+                chat, job, events, turn_rows,
+                has_substantive_work=has_substantive_work, ended_silently=ended_silently,
+            )
             idle_quiet = bool(
                 (
                     job.data.get("settle_on_quiet")

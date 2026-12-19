@@ -1733,7 +1733,7 @@ class _LifeSkillsMixin:
         if name == "builtin.dream":
             self.learning.run_dream_async()
             return {"end": "done"}
-        if name in MAINTENANCE_SKILLS:
+        if name in MAINTENANCE_SKILLS or name == "builtin.evolve_blank":
             return self.maintenance.run_skill(
                 chat,
                 name,

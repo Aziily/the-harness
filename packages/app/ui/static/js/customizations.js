@@ -39,6 +39,7 @@ import {
     computeTreeLayout,
     computeAnchoredViewport,
     computeTreeSummary,
+    formatAgentStateChips,
     ancestorSetOf,
     defaultCollapsedSet,
     projectSkillTree,
@@ -1220,7 +1221,10 @@ async function renderTree(app, body) {
         canvasCollapsed = null
     }
     treeOpIdentity = app.identity.id
-    const got = await get('/api/agent/tree', { identity: app.identity.id, all: 1 })
+    const [got, agentState] = await Promise.all([
+        get('/api/agent/tree', { identity: app.identity.id, all: 1 }),
+        get('/api/agent/state', { identity: app.identity.id }).catch(() => null),
+    ])
     if (!got) { body.innerHTML = problem(failed.get('/api/agent/tree'), { retry: 'customizations' }); return }
     treeNodes = got.nodes || []
     simResult = null
@@ -1284,6 +1288,7 @@ async function renderTree(app, body) {
         summary.custom ? tt(`${summary.custom} 成长`, `${summary.custom} learned`) : '',
         summary.total_uses ? tt(`${summary.total_uses} 次触发`, `${summary.total_uses} triggers`) : '',
         summary.commits ? tt(`${summary.commits} 次提交`, `${summary.commits} commits`) : '',
+        ...formatAgentStateChips(agentState),
     ].filter(Boolean)
 
     body.innerHTML = `<div class="bt-shell${isCanvas ? ' mode-canvas' : ' mode-list'}">

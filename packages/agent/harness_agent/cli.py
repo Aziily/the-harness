@@ -40,7 +40,7 @@ from harness_agent.memory import state
 from harness_agent.memory.state import Identity, IdentityError
 from harness_agent.runtime.session import Session
 
-COMMANDS = ("say", "new", "use", "list", "about", "rename", "delete", "memory", "chats", "queue", "stop", "compact", "doctor", "upgrade")
+COMMANDS = ("say", "new", "use", "list", "about", "rename", "delete", "memory", "chats", "queue", "stop", "compact", "doctor", "upgrade", "status")
 # Taking it with you (take.py).
 TAKE = ("share", "adopt", "backup", "restore", "retire", "unretire", "import")
 COMMANDS += TAKE
@@ -202,8 +202,12 @@ def _parser(prog: str = "the-harness ghost"):
     delete.add_argument("id")
     delete.add_argument("--yes", action="store_true", help="do not ask")
     commands.add_parser("memory", parents=[common], help="its memory entries")
-    commands.add_parser("doctor", parents=[common], help="check Behavior Tree and state schema health")
+    doc_p = commands.add_parser("doctor", parents=[common], help="check Behavior Tree and state schema health")
+    doc_p.add_argument("--all", action="store_true", help="check all non-retired identities in $HARNESS_HOME")
+    st_p = commands.add_parser("status", parents=[common], help="show SSOT tree, wake-value, and world status")
+    st_p.add_argument("--all", action="store_true", help="show status for all non-retired identities in $HARNESS_HOME")
     up = commands.add_parser("upgrade", parents=[common], help="upgrade or roll back Behavior Tree schema")
+    up.add_argument("--all", action="store_true", help="upgrade all non-retired identities in $HARNESS_HOME")
     up_mode = up.add_mutually_exclusive_group()
     up_mode.add_argument("--dry-run", action="store_true", help="preview changes without writing")
     up_mode.add_argument("--apply", action="store_true", help="apply lossless upgrade with immutable backup")
@@ -269,43 +273,240 @@ def _print(args, value, text):
     print(json.dumps(value, ensure_ascii=False, indent=2) if args.json else text)
 
 
+def _active_identities() -> list[Identity]:
+    """Return all non-retired identities under `$HARNESS_HOME` in sorted order."""
+    out: list[Identity] = []
+    root = state.agents_root()
+    for ident_id in state.identities():
+        if (root / ident_id / state.RETIRED).exists():
+            continue
+        out.append(Identity(ident_id, create=False))
+    return out
+
+
+def _read_ssot_telemetry(identity: Identity) -> dict:
+    """Read-only SSOT health/maintenance/body/world summary for CLI `doctor` and `status`."""
+    maint_raw = state.read(identity.directory / "maintenance-state.json", {})
+    evo = maint_raw.get("evolution_stats") if isinstance(maint_raw, dict) and isinstance(maint_raw.get("evolution_stats"), dict) else {}
+    valuable = int(evo.get("valuable_wakes") or 0)
+    wasted = int(evo.get("wasted_wakes") or 0)
+    ctx_gap = int(evo.get("context_gap_wakes") or 0)
+    judged = valuable + wasted + ctx_gap
+    wake_ratio = round(float(valuable) / float(judged), 4) if judged > 0 else 1.0
+    out = {
+        "maintenance": {
+            "valuable_wakes": valuable,
+            "wasted_wakes": wasted,
+            "context_gap_wakes": ctx_gap,
+            "wake_value_ratio": wake_ratio,
+            "blank_maintenance_runs": int(evo.get("blank_maintenance_runs") or 0),
+            "oneshot_solidified": int(evo.get("oneshot_solidified") or 0),
+            "counterexample_splits": int(evo.get("counterexample_splits") or 0),
+        },
+        "health": {
+            "wake_value_ratio": wake_ratio,
+            "zero_llm_ratio": None,
+        },
+    }
+    world_raw = state.read(identity.directory / "world-state.json", None)
+    if isinstance(world_raw, dict):
+        out["world"] = world_raw
+    return out
+
+
+def _format_ssot_line(report: dict, telem: dict) -> str:
+    maint = telem.get("maintenance") if isinstance(telem.get("maintenance"), dict) else {}
+    health = telem.get("health") if isinstance(telem.get("health"), dict) else {}
+    parts = [
+        f"tree=fmt{report.get('tree_format', 0)}/{report.get('schema_version', '')}",
+        f"nodes={report.get('node_count', 0)}",
+    ]
+    wvr = health.get("wake_value_ratio", maint.get("wake_value_ratio"))
+    if isinstance(wvr, (int, float)):
+        val_n = int(maint.get("valuable_wakes") or 0)
+        tot_n = val_n + int(maint.get("wasted_wakes") or 0) + int(maint.get("context_gap_wakes") or 0)
+        parts.append(f"wake_value={wvr:.0%}" + (f"({val_n}/{tot_n})" if tot_n else ""))
+    zlr = health.get("zero_llm_ratio")
+    if isinstance(zlr, (int, float)):
+        parts.append(f"zero_llm={zlr:.0%}")
+    parts.append(
+        f"blank={int(maint.get('blank_maintenance_runs') or 0)}"
+        f" solidified={int(maint.get('oneshot_solidified') or 0)}"
+        f" splits={int(maint.get('counterexample_splits') or 0)}"
+    )
+    world = telem.get("world") if isinstance(telem.get("world"), dict) else None
+    if world is not None:
+        wver = world.get("version", world.get("tick", world.get("seq")))
+        ents = world.get("entity_count")
+        if ents is None:
+            ents = world.get("entities_count")
+        if ents is None and isinstance(world.get("entities"), (list, dict)):
+            ents = len(world["entities"])
+        cols = world.get("collisions_count")
+        if cols is None and isinstance(world.get("recent_collisions"), list):
+            cols = len(world["recent_collisions"])
+        wbits = []
+        if wver is not None:
+            wbits.append(f"v{wver}")
+        if ents is not None:
+            wbits.append(f"{ents}ent")
+        if isinstance(cols, int) and cols > 0:
+            wbits.append(f"{cols}col")
+        if wbits:
+            parts.append("world=" + "/".join(wbits))
+    return "  ".join(parts)
+
+
+def _format_doctor_lines(report: dict, telem: dict) -> list[str]:
+    lines = [
+        f"{report['identity']}  status={report['status']}  schema={report['schema_version']}  custom={report['custom_node_count']}",
+        "  " + _format_ssot_line(report, telem),
+    ]
+    if report.get("pending_upgrade_error"):
+        lines.append("pending upgrade error: " + str(report["pending_upgrade_error"]))
+    if report["missing_planes"]:
+        lines.append("missing planes: " + ", ".join(report["missing_planes"]))
+    if report["missing_nodes"]:
+        lines.append("missing nodes: " + ", ".join(report["missing_nodes"]))
+    if report.get("outdated_nodes"):
+        lines.append("outdated nodes: " + ", ".join(report["outdated_nodes"]))
+    if report["misplaced_context_nodes"]:
+        lines.append("misplaced context nodes: " + ", ".join(report["misplaced_context_nodes"]))
+    if report["ambiguous_selector_nodes"]:
+        lines.append("pending review selector nodes: " + ", ".join(x["node"] for x in report["ambiguous_selector_nodes"]))
+    topo = report.get("topology_audit") if isinstance(report.get("topology_audit"), dict) else {}
+    if topo.get("same_goal_scattered"):
+        lines.append("same_goal_scattered: " + str(len(topo["same_goal_scattered"])))
+    if topo.get("effect_conflict"):
+        lines.append("effect_conflict: " + str(len(topo["effect_conflict"])))
+    if topo.get("check_health_warnings"):
+        lines.append(
+            "check_needs_repair: " + ", ".join(str(w.get("skill") or "") for w in topo["check_health_warnings"])
+        )
+    if report["backups"]:
+        lines.append("backups: " + ", ".join(b["backup_id"] for b in report["backups"]))
+    for step in report.get("remediation") or ():
+        lines.append("remediation: " + str(step))
+    return lines
+
+
 def _run(args):
     command = args.command
     if command == "doctor":
         from harness_agent.tree import migration
 
+        if getattr(args, "all", False):
+            targets = _active_identities()
+            reports: list[dict] = []
+            lines: list[str] = []
+            all_ok = True
+            counts = {"current": 0, "upgrade_available": 0, "needs_attention": 0, "upgrade_interrupted": 0}
+            for ident in targets:
+                rep = migration.doctor(ident)
+                telem = _read_ssot_telemetry(ident)
+                rep = {**rep, **telem}
+                reports.append(rep)
+                st_key = str(rep.get("status") or "")
+                if st_key in counts:
+                    counts[st_key] += 1
+                if not rep.get("ok", True) or st_key == "upgrade_interrupted":
+                    all_ok = False
+                lines.append(
+                    f"{rep['identity']:<18} status={rep['status']:<18} {_format_ssot_line(rep, telem)}"
+                )
+            summary = (
+                f"checked {len(reports)} identities: "
+                f"{counts['current']} current, {counts['upgrade_available']} upgrade_available, "
+                f"{counts['needs_attention'] + counts['upgrade_interrupted']} attention"
+            )
+            lines.append(summary)
+            payload = {"ok": all_ok, "count": len(reports), "summary": counts, "identities": reports}
+            _print(args, payload, "\n".join(lines))
+            return 0 if all_ok else 1
+
         identity = open_identity(args.identity)
         report = migration.doctor(identity)
-        lines = [
-            f"{report['identity']}  status={report['status']}  schema={report['schema_version']}  custom={report['custom_node_count']}",
-        ]
-        if report.get("pending_upgrade_error"):
-            lines.append("pending upgrade error: " + str(report["pending_upgrade_error"]))
-        if report["missing_planes"]:
-            lines.append("missing planes: " + ", ".join(report["missing_planes"]))
-        if report["missing_nodes"]:
-            lines.append("missing nodes: " + ", ".join(report["missing_nodes"]))
-        if report["misplaced_context_nodes"]:
-            lines.append("misplaced context nodes: " + ", ".join(report["misplaced_context_nodes"]))
-        if report["ambiguous_selector_nodes"]:
-            lines.append("pending review selector nodes: " + ", ".join(x["node"] for x in report["ambiguous_selector_nodes"]))
-        topo = report.get("topology_audit") if isinstance(report.get("topology_audit"), dict) else {}
-        if topo.get("same_goal_scattered"):
-            lines.append("same_goal_scattered: " + str(len(topo["same_goal_scattered"])))
-        if topo.get("effect_conflict"):
-            lines.append("effect_conflict: " + str(len(topo["effect_conflict"])))
-        if topo.get("check_health_warnings"):
-            lines.append(
-                "check_needs_repair: " + ", ".join(str(w.get("skill") or "") for w in topo["check_health_warnings"])
-            )
-        if report["backups"]:
-            lines.append("backups: " + ", ".join(b["backup_id"] for b in report["backups"]))
-        for step in report.get("remediation") or ():
-            lines.append("remediation: " + str(step))
-        _print(args, report, "\n".join(lines))
+        telem = _read_ssot_telemetry(identity)
+        enriched = {**report, **telem}
+        _print(args, enriched, "\n".join(_format_doctor_lines(report, telem)))
         return 1 if (not report.get("ok", True) or report.get("status") == "upgrade_interrupted") else 0
+    if command == "status":
+        from harness_agent.tree import migration
+
+        targets = _active_identities() if getattr(args, "all", False) else [open_identity(args.identity)]
+        rows: list[dict] = []
+        lines: list[str] = []
+        for ident in targets:
+            rep = migration.doctor(ident)
+            telem = _read_ssot_telemetry(ident)
+            row = {
+                "identity": ident.id,
+                "name": ident.name,
+                "status": rep["status"],
+                "schema_version": rep["schema_version"],
+                "tree_format": rep["tree_format"],
+                "node_count": rep.get("node_count", 0),
+                **telem,
+            }
+            rows.append(row)
+            lines.append(f"{ident.id:<18} {rep['status']:<18} {_format_ssot_line(rep, telem)}")
+        payload = {"count": len(rows), "identities": rows} if getattr(args, "all", False) else rows[0]
+        _print(args, payload, "\n".join(lines) or "no identities")
+        return 0
     if command == "upgrade":
         from harness_agent.tree import migration
+
+        if getattr(args, "all", False):
+            if args.rollback:
+                msg = "cannot combine --all with --rollback; pass --identity ID --rollback BACKUP_ID"
+                if args.json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"the-harness agent upgrade: {msg}", file=sys.stderr)
+                return 2
+            dry = not bool(args.apply)
+            targets = _active_identities()
+            results: list[dict] = []
+            lines: list[str] = []
+            changed_n = unchanged_n = failed_n = 0
+            for ident in targets:
+                try:
+                    res = migration.upgrade(ident, dry_run=dry)
+                    results.append(res)
+                    if res.get("changed"):
+                        changed_n += 1
+                    else:
+                        unchanged_n += 1
+                    upd_n = len(res.get("updated_nodes") or ())
+                    if dry:
+                        lines.append(
+                            f"dry-run {res['identity']}: changed={res['changed']} added={len(res['added_nodes'])} "
+                            f"moved={len(res['moved_nodes'])} updated={upd_n} custom={len(res['preserved_custom_nodes'])}"
+                        )
+                    else:
+                        lines.append(
+                            f"✓ {res['identity']}: changed={res['changed']} added={len(res['added_nodes'])} "
+                            f"moved={len(res['moved_nodes'])} updated={upd_n} backup={res.get('backup_id', 'none')}"
+                        )
+                except (ValueError, RuntimeError) as error:
+                    failed_n += 1
+                    results.append({"ok": False, "identity": ident.id, "error": str(error)})
+                    lines.append(f"✗ {ident.id}: {error}")
+            lines.append(
+                f"{len(results)} identities: {changed_n} {'would upgrade' if dry else 'upgraded'}, "
+                f"{unchanged_n} unchanged, {failed_n} failed"
+            )
+            payload = {
+                "ok": failed_n == 0,
+                "dry_run": dry,
+                "count": len(results),
+                "changed": changed_n,
+                "unchanged": unchanged_n,
+                "failed": failed_n,
+                "identities": results,
+            }
+            _print(args, payload, "\n".join(lines))
+            return 0 if failed_n == 0 else 2
 
         identity = open_identity(args.identity)
         try:
@@ -315,12 +516,13 @@ def _run(args):
                 return 0
             dry = not bool(args.apply)
             res = migration.upgrade(identity, dry_run=dry)
+            upd_n = len(res.get("updated_nodes") or ())
             if dry:
                 _print(
                     args,
                     res,
                     f"dry-run {res['identity']}: changed={res['changed']} added={len(res['added_nodes'])} "
-                    f"moved={len(res['moved_nodes'])} custom={len(res['preserved_custom_nodes'])} "
+                    f"moved={len(res['moved_nodes'])} updated={upd_n} custom={len(res['preserved_custom_nodes'])} "
                     f"selector_ok={res['selector_equivalent']} parity_ok={res['render_parity_ok']}",
                 )
             else:
@@ -328,7 +530,7 @@ def _run(args):
                     args,
                     res,
                     f"✓ upgraded {res['identity']} ({res['schema_version']}) added={len(res['added_nodes'])} "
-                    f"moved={len(res['moved_nodes'])} backup={res.get('backup_id', 'none')}",
+                    f"moved={len(res['moved_nodes'])} updated={upd_n} backup={res.get('backup_id', 'none')}",
                 )
             return 0
         except (ValueError, RuntimeError) as error:
