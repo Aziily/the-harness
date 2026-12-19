@@ -1,0 +1,1583 @@
+"""Unified World Engine: ontology-consistent state graph, local-rule collision engine,
+resident agent embodiment, observation watermarks, and SSOT read-only snapshots.
+
+Pure Python 3.11+ standard library. Unifies personal folder workspaces (`FolderPlace`)
+and shared local spaces (`CommonsSpace`) into a single reality-consistent world model:
+
+- Every entity (`agent:<id>`, `file:<place>:<relpath>`, `quality:<place>`,
+  `room:<slug>`, `shared_file:<path>`, `board:<item_id>`) is grounded in real disk/runtime
+  state with a monotonic world `version` and deterministic `content_hash` (strict raw-byte
+  SHA-256 for files so Windows CRLF/LF bytes are never silently re-encoded).
+- Local rules (`file_to_quality`, `quality_to_board`, `peer_co_observation`,
+  `boundary_guard`) run deterministically in `step_rules()`, bounded by
+  `DEFAULT_MAX_CASCADE_EVENTS = 16` and idempotent per-wave deduplication.
+- Multiple `Life` instances attached to the same `CommonsSpace` share one `WorldEngine`
+  instance, enabling genuine multi-agent causal propagation without fake rooms or scripts.
+- `snapshot(agent_id=None)` exposes a single-source-of-truth read-only view for backend,
+  desktop GUI, TUI, and CLI without leaking secrets or private file contents.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from copy import deepcopy
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import threading
+import time
+from typing import Any, Callable
+
+from harness.sdk import atomic_read_text, atomic_write, file_lock
+
+WORLD_SCHEMA = "world-v1"
+WORLD_STATE_FILENAME = "world-state.json"
+MAX_ENTITIES = 256
+DEFAULT_MAX_CASCADE_EVENTS = 16
+MAX_RECENT_COLLISIONS = 64
+MAX_EVENT_LOG = 256
+VALID_QUALITY_STATUSES = frozenset({"pass", "fail", "stale", "unknown"})
+
+
+def bytes_sha256(raw: bytes) -> str:
+    """Return lowercase SHA-256 hex digest of raw bytes."""
+    return hashlib.sha256(raw).hexdigest()
+
+
+def raw_bytes_sha256(path: Path) -> tuple[bytes, str]:
+    """Read raw file bytes directly without newline translation and return `(raw, sha256)`."""
+    raw = path.read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def canonical_entity_hash(payload: Any) -> str:
+    """Return a deterministic 24-hex SHA-256 hash of a structured payload."""
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def normalize_quality_status(raw: Any) -> str:
+    """Normalize check/test status tokens into `pass`, `fail`, `stale`, or `unknown`."""
+    low = str(raw or "").strip().lower()
+    if low in ("pass", "passed", "ok", "done", "success", "succeeded", "green"):
+        return "pass"
+    if low in ("fail", "failed", "error", "errored", "timeout", "red"):
+        return "fail"
+    if low in ("stale", "dirty", "outdated", "modified"):
+        return "stale"
+    return "unknown"
+
+
+def validate_relative_path(rel_path: str, *, root: Path | None = None) -> tuple[bool, str, Path | None]:
+    """Validate that `rel_path` is a safe relative path contained strictly within `root` (if given).
+
+    Fail-closed against NUL bytes, drive specifiers, `..` traversal, control chars,
+    and symlink escapes outside `root`.
+    """
+    raw = str(rel_path or "").strip()
+    if not raw or "\x00" in raw:
+        return False, "empty_or_nul_path", None
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/") or ":" in norm:
+        return False, "absolute_or_drive_path", None
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False, "empty_path", None
+    if any(p in (".", "..") or any(ord(ch) < 32 for ch in p) for p in parts):
+        return False, "path_traversal", None
+    clean = "/".join(parts)
+    if len(clean) > 400:
+        return False, "path_too_long", None
+    if root is None:
+        return True, clean, None
+    try:
+        base = root.resolve()
+        candidate = (base / clean).resolve()
+        candidate.relative_to(base)
+    except (OSError, ValueError):
+        return False, "path_escapes_root", None
+    return True, clean, candidate
+
+
+@dataclass
+class WorldEntity:
+    """One ontology-consistent entity in the unified world state graph."""
+
+    entity_id: str
+    kind: str
+    source: str = ""
+    version: int = 0
+    content_hash: str = ""
+    place: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entity_id": self.entity_id,
+            "kind": self.kind,
+            "source": self.source,
+            "version": int(self.version),
+            "content_hash": self.content_hash,
+            "place": self.place,
+            "data": deepcopy(self.data),
+            "updated_at": float(self.updated_at),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> WorldEntity | None:
+        if not isinstance(raw, dict):
+            return None
+        eid = str(raw.get("entity_id") or "").strip()
+        kind = str(raw.get("kind") or "").strip()
+        if not eid or not kind:
+            return None
+        return cls(
+            entity_id=eid,
+            kind=kind,
+            source=str(raw.get("source") or ""),
+            version=max(0, int(raw.get("version") or 0)),
+            content_hash=str(raw.get("content_hash") or ""),
+            place=str(raw.get("place") or ""),
+            data=deepcopy(raw.get("data")) if isinstance(raw.get("data"), dict) else {},
+            updated_at=float(raw.get("updated_at") or 0.0),
+        )
+
+
+@dataclass
+class LocalRule:
+    """Declarative local collision rule executed deterministically by `WorldEngine.step_rules()`."""
+
+    name: str
+    triggers: tuple[str, ...]
+    handler: Callable[[WorldEngine, dict[str, Any]], list[dict[str, Any]]]
+    description: str = ""
+    enabled: bool = True
+
+    def matches(self, event_kind: str) -> bool:
+        if not self.enabled:
+            return False
+        return "*" in self.triggers or event_kind in self.triggers
+
+
+@dataclass
+class WorldState:
+    """In-memory and persistable state backing `WorldEngine`."""
+
+    version: int = 0
+    entities: dict[str, WorldEntity] = field(default_factory=dict)
+    watermarks: dict[str, int] = field(default_factory=dict)
+    recent_collisions: list[dict[str, Any]] = field(default_factory=list)
+    event_log: list[dict[str, Any]] = field(default_factory=list)
+    cascade_truncations: int = 0
+    capacity_rejections: int = 0
+    boundary_refusals: int = 0
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        return {
+            "schema": WORLD_SCHEMA,
+            "version": int(self.version),
+            "watermarks": {str(k): max(0, int(v)) for k, v in sorted(self.watermarks.items())},
+            "entities": {eid: ent.to_dict() for eid, ent in sorted(self.entities.items())},
+            "recent_collisions": [deepcopy(c) for c in self.recent_collisions[-MAX_RECENT_COLLISIONS:]],
+            "cascade_truncations": int(self.cascade_truncations),
+            "capacity_rejections": int(self.capacity_rejections),
+            "boundary_refusals": int(self.boundary_refusals),
+        }
+
+    @classmethod
+    def from_persisted_dict(cls, raw: dict[str, Any]) -> WorldState:
+        st = cls()
+        if not isinstance(raw, dict):
+            return st
+        st.version = max(0, int(raw.get("version") or 0))
+        wm = raw.get("watermarks")
+        if isinstance(wm, dict):
+            for k, v in wm.items():
+                key = str(k or "").strip()
+                if key:
+                    try:
+                        st.watermarks[key] = max(0, int(v))
+                    except (TypeError, ValueError):
+                        continue
+        ents = raw.get("entities")
+        if isinstance(ents, dict):
+            for _k, erow in ents.items():
+                ent = WorldEntity.from_dict(erow)
+                if ent is not None:
+                    st.entities[ent.entity_id] = ent
+        colls = raw.get("recent_collisions")
+        if isinstance(colls, list):
+            st.recent_collisions = [deepcopy(c) for c in colls if isinstance(c, dict)][-MAX_RECENT_COLLISIONS:]
+        st.cascade_truncations = max(0, int(raw.get("cascade_truncations") or 0))
+        st.capacity_rejections = max(0, int(raw.get("capacity_rejections") or 0))
+        st.boundary_refusals = max(0, int(raw.get("boundary_refusals") or 0))
+        return st
+
+
+# ---------------------------------------------------------------------------
+# Built-in declarative local collision rules (Dwarf Fortress Emergence Core)
+# ---------------------------------------------------------------------------
+
+
+def _rule_file_to_quality(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Map real file hash changes to `quality:<place>` staleness, and check receipts to quality updates."""
+    kind = str(event.get("kind") or "")
+    place = str(event.get("place") or "").strip()
+    if not place:
+        return []
+    actor = str(event.get("actor") or "").strip()
+    qid = f"quality:{place}"
+
+    if kind in ("world.file_changed", "world.shared_file_changed"):
+        files = list(event.get("files") or ())
+        if not files and event.get("path"):
+            files = [str(event["path"])]
+        if not files:
+            return []
+        existing = engine.get_entity(qid)
+        prev_status = str(existing.data.get("status") or "unknown") if existing is not None else "unknown"
+        prev_git = deepcopy(existing.data.get("git")) if (existing and isinstance(existing.data.get("git"), dict)) else None
+        git_info = event.get("git") if isinstance(event.get("git"), dict) else prev_git
+        q_data: dict[str, Any] = {
+            "place": place,
+            "status": "stale",
+            "previous_status": prev_status,
+            "summary": f"files changed: {', '.join(files[:5])}"[:240],
+            "stale_files": files[:20],
+            "exit_code": existing.data.get("exit_code") if existing is not None else None,
+            "command": existing.data.get("command", "") if existing is not None else "",
+            **({"git": deepcopy(git_info)} if git_info else {}),
+        }
+        ent, meta = engine.upsert_entity(
+            qid,
+            "quality",
+            source=f"rule:file_to_quality:{place}",
+            place=place,
+            data=q_data,
+        )
+        if ent is None:
+            return []
+        return [
+            {
+                "kind": "world.rule.quality_stale",
+                "rule": "file_to_quality",
+                "place": place,
+                "entity_id": qid,
+                "subject_id": qid,
+                "status": "stale",
+                "previous_status": prev_status,
+                "files": files[:20],
+                "actor": actor,
+                "version": ent.version,
+                "world_seq": ent.version,
+                "world_state_hash": ent.content_hash,
+                "mediated": True,
+                "rule_cascade": True,
+            }
+        ]
+
+    if kind == "world.check_recorded":
+        status = normalize_quality_status(event.get("status"))
+        prev_status = str(event.get("previous_status") or "unknown")
+        summary = str(event.get("summary") or "")[:240]
+        ent = engine.get_entity(qid)
+        ver = ent.version if ent is not None else engine.version
+        shash = ent.content_hash if ent is not None else canonical_entity_hash({"qid": qid, "status": status})
+        return [
+            {
+                "kind": "world.rule.quality_changed",
+                "rule": "file_to_quality",
+                "place": place,
+                "entity_id": qid,
+                "subject_id": qid,
+                "status": status,
+                "previous_status": prev_status,
+                "summary": summary,
+                "exit_code": event.get("exit_code"),
+                "board_id": event.get("board_id"),
+                "target_item": event.get("target_item"),
+                "actor": actor,
+                "version": ver,
+                "world_seq": ver,
+                "world_state_hash": shash,
+                "mediated": True,
+                "rule_cascade": True,
+            }
+        ]
+    return []
+
+
+def _board_item_matches_place(ent: WorldEntity, place: str, *, board_id: str | None = None, target_item: str | None = None) -> bool:
+    data = ent.data if isinstance(ent.data, dict) else {}
+    item_board = str(data.get("board_id") or "default").strip()
+    item_id = str(data.get("item_id") or "").strip()
+    if board_id and item_board != str(board_id).strip():
+        return False
+    if target_item:
+        return item_id == str(target_item).strip()
+    payload = data.get("entry") if isinstance(data.get("entry"), dict) else data
+    candidates = {
+        str(payload.get("place") or "").strip(),
+        str(payload.get("target") or "").strip(),
+        str(payload.get("project") or "").strip(),
+        str(data.get("place") or "").strip(),
+        item_id,
+    }
+    return bool(place and place in candidates)
+
+
+def _rule_quality_to_board(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collide quality transitions (`pass`/`fail`/`stale`) onto linked Commons board items using CAS.
+
+    Updates ONLY the objective `verification` state on matching board items—never overrides
+    agent task ownership or makes decisions on any agent's behalf.
+    """
+    kind = str(event.get("kind") or "")
+    if kind not in ("world.rule.quality_stale", "world.rule.quality_changed"):
+        return []
+    place = str(event.get("place") or "").strip()
+    status = normalize_quality_status(event.get("status"))
+    if not place or status not in ("pass", "fail", "stale"):
+        return []
+    target_board = str(event.get("board_id") or "").strip() or None
+    target_item = str(event.get("target_item") or "").strip() or None
+    summary = str(event.get("summary") or "")[:200]
+    actor = str(event.get("actor") or "").strip()
+
+    board_entities = [
+        ent for ent in engine.list_entities(kind="board")
+        if _board_item_matches_place(ent, place, board_id=target_board, target_item=target_item)
+    ]
+    produced: list[dict[str, Any]] = []
+    for ent in board_entities:
+        data = deepcopy(ent.data)
+        item_board = str(data.get("board_id") or "default")
+        item_id = str(data.get("item_id") or ent.entity_id.split(":", 1)[-1])
+        entry_payload = dict(data.get("entry")) if isinstance(data.get("entry"), dict) else {}
+        prev_verif = str(entry_payload.get("verification") or data.get("verification") or "")
+        if prev_verif == status and entry_payload.get("verification_summary", "") == summary:
+            continue
+
+        board_ver = int(data.get("board_version") or 0)
+        cas_ok = True
+        commons = engine.commons_space
+        if commons is not None and hasattr(commons, "read_board") and hasattr(commons, "update_board"):
+            cas_ok = False
+            for _attempt in range(2):
+                snap = commons.read_board(item_board)
+                cur_ver = int(snap.get("version") or 0)
+                cur_entries = snap.get("entries") if isinstance(snap.get("entries"), dict) else {}
+                if item_id not in cur_entries:
+                    break
+                res = commons.update_board(
+                    item_board,
+                    actor_id=f"world:{actor}" if actor else "world:rule",
+                    actor_name="World Engine",
+                    expected_version=cur_ver,
+                    updates={
+                        item_id: {
+                            "verification": status,
+                            "verification_place": place,
+                            "verification_summary": summary,
+                            "verification_world_version": engine.version,
+                        }
+                    },
+                    _from_world_rule=True,
+                )
+                if res.get("ok"):
+                    board_ver = int(res.get("version") or cur_ver + 1)
+                    updated_entries = res.get("entries") if isinstance(res.get("entries"), dict) else {}
+                    if isinstance(updated_entries.get(item_id), dict):
+                        entry_payload = deepcopy(updated_entries[item_id])
+                    cas_ok = True
+                    break
+                if res.get("reason") != "version_mismatch":
+                    break
+        if not cas_ok:
+            continue
+
+        entry_payload["verification"] = status
+        entry_payload["verification_place"] = place
+        entry_payload["verification_summary"] = summary
+        data["verification"] = status
+        data["board_version"] = board_ver
+        data["entry"] = entry_payload
+        updated_ent, _meta = engine.upsert_entity(
+            ent.entity_id,
+            "board",
+            source=ent.source or f"commons:board:{item_board}",
+            place="commons",
+            data=data,
+        )
+        if updated_ent is None:
+            continue
+        produced.append(
+            {
+                "kind": "world.rule.board_collided",
+                "rule": "quality_to_board",
+                "place": "commons",
+                "source_place": place,
+                "board_id": item_board,
+                "item_id": item_id,
+                "entity_id": updated_ent.entity_id,
+                "subject_id": updated_ent.entity_id,
+                "verification": status,
+                "previous_verification": prev_verif,
+                "board_version": board_ver,
+                "actor": actor,
+                "version": updated_ent.version,
+                "world_seq": updated_ent.version,
+                "world_state_hash": updated_ent.content_hash,
+                "mediated": True,
+                "rule_cascade": True,
+            }
+        )
+    return produced
+
+
+def _rule_peer_co_observation(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compute peers in the shared causal cone whose observation watermark lags behind this state change.
+
+    Skips peers whose `observed_version >= event_version` and preserves mediated self-origin
+    metadata so `SelfWakeNoveltyGuard` can distinguish novel rule mediation from echo loops.
+    """
+    kind = str(event.get("kind") or "")
+    if kind in ("world.peer_observed", "world.boundary_refused"):
+        return []
+    ev_ver = int(event.get("version") or engine.version)
+    actor = str(event.get("actor") or "").strip()
+    place = str(event.get("place") or "").strip()
+    entity_id = str(event.get("entity_id") or "").strip()
+
+    targets: list[str] = []
+    skipped_superseded: list[str] = []
+    for ent in engine.list_entities(kind="agent"):
+        aid = str(ent.data.get("id") or ent.entity_id.split(":", 1)[-1]).strip()
+        if not aid:
+            continue
+        if actor and aid == actor:
+            continue
+        wm = engine.watermark_for(aid)
+        if wm >= ev_ver and ev_ver > 0:
+            skipped_superseded.append(aid)
+            continue
+        targets.append(aid)
+
+    if not targets:
+        return []
+    return [
+        {
+            "kind": "world.peer_observed",
+            "rule": "peer_co_observation",
+            "place": place or "commons",
+            "entity_id": entity_id or f"world:{place or 'commons'}",
+            "subject_id": entity_id or f"world:{place or 'commons'}",
+            "source_event_kind": kind,
+            "actor": actor,
+            "target_agents": targets,
+            "skipped_superseded": skipped_superseded,
+            "version": ev_ver,
+            "world_seq": ev_ver,
+            "world_state_hash": str(event.get("world_state_hash") or canonical_entity_hash({
+                "kind": kind,
+                "entity_id": entity_id,
+                "place": place,
+                "status": event.get("status") or event.get("verification") or "",
+            })),
+            "mediated": True,
+            "rule_cascade": True,
+            **({"room": event["room"]} if event.get("room") else {}),
+            **({"board_id": event["board_id"]} if event.get("board_id") else {}),
+            **({"item_id": event["item_id"]} if event.get("item_id") else {}),
+            **({"verification": event["verification"]} if event.get("verification") else {}),
+            **({"status": event["status"]} if event.get("status") else {}),
+        }
+    ]
+
+
+def _rule_boundary_guard(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fail-closed guard separating internal world rules from out-of-bounds or unauthorized external writes."""
+    kind = str(event.get("kind") or "")
+    if kind != "world.write_attempt":
+        return []
+    authorized = bool(event.get("authorized", True))
+    raw_path = str(event.get("path") or "")
+    raw_root = event.get("root")
+    root_path = Path(raw_root) if raw_root else None
+    place = str(event.get("place") or "").strip()
+    actor = str(event.get("actor") or "").strip()
+
+    reason = ""
+    if not authorized:
+        reason = "unauthorized_write"
+    elif raw_path:
+        ok, err_or_clean, _resolved = validate_relative_path(raw_path, root=root_path)
+        if not ok:
+            reason = err_or_clean
+    if not reason:
+        return []
+
+    engine.record_boundary_refusal()
+    return [
+        {
+            "kind": "world.boundary_refused",
+            "rule": "boundary_guard",
+            "place": place,
+            "entity_id": f"boundary:{place or 'world'}",
+            "subject_id": f"boundary:{place or 'world'}",
+            "action": str(event.get("action") or "write"),
+            "path": raw_path[:240],
+            "reason": reason,
+            "refused": True,
+            "actor": actor,
+            "version": engine.version,
+            "world_seq": engine.version,
+            "world_state_hash": canonical_entity_hash({"reason": reason, "path": raw_path[:120], "place": place}),
+            "mediated": True,
+            "rule_cascade": True,
+        }
+    ]
+
+
+class WorldEngine:
+    """Ontology-consistent unified state world + declarative local-rule collision engine."""
+
+    def __init__(
+        self,
+        state_path: Path | str | None = None,
+        *,
+        clock=time.time,
+        max_entities: int = MAX_ENTITIES,
+        max_cascade_events: int = DEFAULT_MAX_CASCADE_EVENTS,
+        commons_space=None,
+    ) -> None:
+        self.state_path: Path | None = Path(state_path) if state_path is not None else None
+        self.clock = clock
+        self.max_entities = max(1, int(max_entities))
+        self.max_cascade_events = max(1, int(max_cascade_events))
+        self.commons_space = commons_space
+        self._lock = threading.RLock()
+        self._state = WorldState()
+        self._rules: dict[str, LocalRule] = {}
+        self._subscribers: dict[str, Callable[[dict[str, Any]], None]] = {}
+        self._event_seq = 0
+        self._register_default_rules()
+        self._load()
+
+    def _register_default_rules(self) -> None:
+        self.register_rule(
+            LocalRule(
+                name="file_to_quality",
+                triggers=("world.file_changed", "world.shared_file_changed", "world.check_recorded"),
+                handler=_rule_file_to_quality,
+                description="Mark quality stale on real file hash changes and emit quality_changed on check receipts.",
+            )
+        )
+        self.register_rule(
+            LocalRule(
+                name="quality_to_board",
+                triggers=("world.rule.quality_stale", "world.rule.quality_changed"),
+                handler=_rule_quality_to_board,
+                description="Collide quality transitions onto linked Commons board items via optimistic CAS.",
+            )
+        )
+        self.register_rule(
+            LocalRule(
+                name="peer_co_observation",
+                triggers=(
+                    "world.room_updated",
+                    "world.shared_file_changed",
+                    "world.board_synced",
+                    "world.agent_updated",
+                    "world.rule.quality_stale",
+                    "world.rule.quality_changed",
+                    "world.rule.board_collided",
+                ),
+                handler=_rule_peer_co_observation,
+                description="Notify co-located peers whose observation watermark lags behind a state transition.",
+            )
+        )
+        self.register_rule(
+            LocalRule(
+                name="boundary_guard",
+                triggers=("world.write_attempt",),
+                handler=_rule_boundary_guard,
+                description="Fail-closed refusal for out-of-bounds paths or unauthorized external write attempts.",
+            )
+        )
+
+    # -- persistence ---------------------------------------------------------------------
+
+    def _load(self) -> None:
+        if self.state_path is None or not self.state_path.is_file():
+            return
+        try:
+            raw = json.loads(atomic_read_text(self.state_path))
+        except (OSError, ValueError):
+            return
+        if isinstance(raw, dict):
+            self._state = WorldState.from_persisted_dict(raw)
+
+    def _save_unlocked(self) -> None:
+        if self.state_path is None:
+            return
+        payload = json.dumps(self._state.to_persisted_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.state_path.with_suffix(self.state_path.suffix + ".lock")
+            with file_lock(lock_path):
+                atomic_write(self.state_path, payload)
+        except OSError:
+            pass
+
+    def save(self) -> None:
+        with self._lock:
+            self._save_unlocked()
+
+    # -- rule registry & subscriptions ---------------------------------------------------
+
+    def register_rule(self, rule: LocalRule) -> None:
+        with self._lock:
+            self._rules[rule.name] = rule
+
+    def unregister_rule(self, name: str) -> bool:
+        with self._lock:
+            return self._rules.pop(str(name), None) is not None
+
+    def active_rule_names(self) -> list[str]:
+        with self._lock:
+            return [name for name, rule in self._rules.items() if rule.enabled]
+
+    def subscribe(self, agent_id: str, callback: Callable[[dict[str, Any]], None]) -> None:
+        key = str(agent_id or "").strip()
+        if not key or not callable(callback):
+            return
+        with self._lock:
+            self._subscribers[key] = callback
+
+    def unsubscribe(self, agent_id: str) -> None:
+        key = str(agent_id or "").strip()
+        if not key:
+            return
+        with self._lock:
+            self._subscribers.pop(key, None)
+
+    def _notify_subscribers(self, events: list[dict[str, Any]]) -> None:
+        if not events:
+            return
+        with self._lock:
+            subs = list(self._subscribers.items())
+        if not subs:
+            return
+        for ev in events:
+            kind = str(ev.get("kind") or "")
+            targets = ev.get("target_agents")
+            target_set = {str(t) for t in targets} if isinstance(targets, (list, tuple, set)) else None
+            for aid, cb in subs:
+                if target_set is not None and aid not in target_set:
+                    continue
+                if kind == "world.peer_observed" and target_set is None:
+                    continue
+                try:
+                    cb(deepcopy(ev))
+                except Exception:
+                    pass
+
+    # -- core properties & entity graph --------------------------------------------------
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return int(self._state.version)
+
+    def record_boundary_refusal(self) -> None:
+        with self._lock:
+            self._state.boundary_refusals += 1
+            self._save_unlocked()
+
+    def get_entity(self, entity_id: str) -> WorldEntity | None:
+        with self._lock:
+            ent = self._state.entities.get(str(entity_id))
+            return deepcopy(ent) if ent is not None else None
+
+    def list_entities(self, kind: str | None = None, place: str | None = None) -> list[WorldEntity]:
+        with self._lock:
+            out: list[WorldEntity] = []
+            for ent in self._state.entities.values():
+                if kind is not None and ent.kind != kind:
+                    continue
+                if place is not None and ent.place != place:
+                    continue
+                out.append(deepcopy(ent))
+            out.sort(key=lambda e: (e.kind, e.entity_id))
+            return out
+
+    def upsert_entity(
+        self,
+        entity_id: str,
+        kind: str,
+        *,
+        source: str = "",
+        content_hash: str = "",
+        place: str = "",
+        data: dict[str, Any] | None = None,
+        timestamp: float | None = None,
+        force_bump: bool = False,
+    ) -> tuple[WorldEntity | None, dict[str, Any]]:
+        eid = str(entity_id or "").strip()
+        ekind = str(kind or "").strip()
+        if not eid or not ekind:
+            raise ValueError("entity_id and kind are required")
+        payload = deepcopy(data) if isinstance(data, dict) else {}
+        chash = str(content_hash or "").strip() or canonical_entity_hash(payload)
+        now = float(self.clock() if timestamp is None else timestamp)
+
+        with self._lock:
+            existing = self._state.entities.get(eid)
+            if existing is None and len(self._state.entities) >= self.max_entities:
+                self._state.capacity_rejections += 1
+                self._save_unlocked()
+                return None, {
+                    "ok": False,
+                    "error": "capacity_exceeded",
+                    "reason": "max_entities_exceeded",
+                    "entity_id": eid,
+                    "limit": self.max_entities,
+                    "current": len(self._state.entities),
+                }
+            if (
+                existing is not None
+                and not force_bump
+                and existing.kind == ekind
+                and existing.source == str(source or existing.source)
+                and existing.content_hash == chash
+                and existing.place == str(place)
+                and existing.data == payload
+            ):
+                return deepcopy(existing), {"ok": True, "changed": False, "version": existing.version}
+
+            self._state.version += 1
+            ver = self._state.version
+            ent = WorldEntity(
+                entity_id=eid,
+                kind=ekind,
+                source=str(source or (existing.source if existing is not None else "")),
+                version=ver,
+                content_hash=chash,
+                place=str(place),
+                data=payload,
+                updated_at=now,
+            )
+            self._state.entities[eid] = ent
+            self._save_unlocked()
+            return deepcopy(ent), {"ok": True, "changed": True, "version": ver}
+
+    def remove_entity(self, entity_id: str) -> bool:
+        eid = str(entity_id or "").strip()
+        with self._lock:
+            if eid not in self._state.entities:
+                return False
+            self._state.entities.pop(eid, None)
+            self._state.version += 1
+            self._save_unlocked()
+            return True
+
+    def merge_from(self, other: WorldEngine) -> None:
+        """Merge entities and watermarks from a standalone `WorldEngine` into this shared engine."""
+        if other is self:
+            return
+        with other._lock:
+            other_ents = [deepcopy(e) for e in other._state.entities.values()]
+            other_wms = dict(other._state.watermarks)
+        for ent in other_ents:
+            if self.get_entity(ent.entity_id) is None:
+                self.upsert_entity(
+                    ent.entity_id,
+                    ent.kind,
+                    source=ent.source,
+                    content_hash=ent.content_hash,
+                    place=ent.place,
+                    data=ent.data,
+                    timestamp=ent.updated_at,
+                )
+        for aid, wm in other_wms.items():
+            if wm > 0:
+                self.advance_watermark(aid, wm)
+
+    # -- domain state ingestion helpers --------------------------------------------------
+
+    def sync_agent(
+        self,
+        agent_id: str,
+        *,
+        name: str | None = None,
+        place: str | None = None,
+        presence: str | None = None,
+        body: dict[str, Any] | None = None,
+        busy: bool | None = None,
+        asleep: bool | None = None,
+        budget_ratio: float | None = None,
+        emit_rules: bool = True,
+    ) -> dict[str, Any]:
+        """Upsert `agent:<id>` first-class entity reflecting live runtime embodiment."""
+        aid = str(agent_id or "").strip()
+        if not aid:
+            raise ValueError("agent_id is required")
+        eid = f"agent:{aid}"
+        with self._lock:
+            existing = self._state.entities.get(eid)
+            prev = deepcopy(existing.data) if existing is not None else {}
+            wm = int(self._state.watermarks.get(aid, 0))
+            if aid not in self._state.watermarks:
+                self._state.watermarks[aid] = wm
+            next_data: dict[str, Any] = {
+                "id": aid,
+                "name": str(name if name is not None else prev.get("name") or aid),
+                "place": str(place if place is not None else prev.get("place") or ""),
+                "presence": str(presence if presence is not None else prev.get("presence") or "")[:160],
+                "body": deepcopy(body) if isinstance(body, dict) else (deepcopy(prev.get("body")) if isinstance(prev.get("body"), dict) else None),
+                "busy": bool(busy) if busy is not None else bool(prev.get("busy", False)),
+                "asleep": bool(asleep) if asleep is not None else bool(prev.get("asleep", False)),
+                "budget_ratio": (
+                    round(max(0.0, min(1.0, float(budget_ratio))), 4)
+                    if budget_ratio is not None
+                    else (prev.get("budget_ratio") if prev.get("budget_ratio") is not None else 1.0)
+                ),
+                "observed_version": wm,
+            }
+            eff_place = next_data["place"] or "commons"
+            ent, meta = self.upsert_entity(
+                eid,
+                "agent",
+                source=f"runtime:agent:{aid}",
+                place=eff_place,
+                data=next_data,
+            )
+        if ent is None:
+            return meta
+        emitted: list[dict[str, Any]] = []
+        if meta.get("changed") and emit_rules:
+            emitted = self.step_rules(
+                {
+                    "kind": "world.agent_updated",
+                    "entity_id": eid,
+                    "place": eff_place,
+                    "actor": aid,
+                    "version": ent.version,
+                    "world_state_hash": ent.content_hash,
+                    "data": next_data,
+                }
+            )
+        return {"ok": True, "entity": ent.to_dict(), "changed": bool(meta.get("changed")), "events": emitted}
+
+    def check_boundary(
+        self,
+        action: str,
+        *,
+        path: str = "",
+        root: Path | str | None = None,
+        authorized: bool = True,
+        place: str = "",
+        actor: str = "",
+    ) -> dict[str, Any]:
+        """Fail-closed boundary check for external/workspace write attempts."""
+        root_path = Path(root) if root is not None else None
+        ok_path = True
+        reason = ""
+        clean_path = str(path or "")
+        if not authorized:
+            ok_path = False
+            reason = "unauthorized_write"
+        elif path:
+            ok_path, clean_or_err, _resolved = validate_relative_path(path, root=root_path)
+            if ok_path:
+                clean_path = clean_or_err
+            else:
+                reason = clean_or_err
+        if ok_path:
+            return {"ok": True, "refused": False, "path": clean_path}
+
+        events = self.step_rules(
+            {
+                "kind": "world.write_attempt",
+                "action": str(action or "write"),
+                "path": str(path or ""),
+                "root": str(root_path) if root_path is not None else None,
+                "authorized": bool(authorized),
+                "place": str(place or ""),
+                "actor": str(actor or ""),
+                "version": self.version,
+            }
+        )
+        refusal_ev = next((e for e in events if e.get("kind") == "world.boundary_refused"), None)
+        return {
+            "ok": False,
+            "refused": True,
+            "reason": reason or (refusal_ev.get("reason") if refusal_ev else "boundary_refused"),
+            "event": refusal_ev,
+            "events": events,
+        }
+
+    def record_folder_files(
+        self,
+        place: str,
+        folder: Path | str,
+        rel_paths: list[str],
+        *,
+        git_info: dict[str, Any] | None = None,
+        actor: str = "",
+        emit_rules: bool = True,
+    ) -> dict[str, Any]:
+        """Ingest real personal-space files using strict raw-byte SHA-256 and step local rules."""
+        pid = str(place or "").strip()
+        if not pid:
+            raise ValueError("place is required")
+        root = Path(folder)
+        changed_files: list[str] = []
+        file_hashes: dict[str, str] = {}
+        refused: list[dict[str, Any]] = []
+        capacity_errors: list[dict[str, Any]] = []
+
+        for raw_rel in rel_paths or ():
+            ok, clean_or_err, resolved = validate_relative_path(str(raw_rel), root=root)
+            if not ok or resolved is None:
+                res_b = self.check_boundary(
+                    "folder_file",
+                    path=str(raw_rel),
+                    root=root,
+                    authorized=True,
+                    place=pid,
+                    actor=actor,
+                )
+                refused.append(res_b)
+                continue
+
+            eid = f"file:{pid}:{clean_or_err}"
+            if resolved.is_file():
+                try:
+                    raw, digest = raw_bytes_sha256(resolved)
+                except OSError:
+                    continue
+                ent, meta = self.upsert_entity(
+                    eid,
+                    "file",
+                    source=str(resolved),
+                    content_hash=digest,
+                    place=pid,
+                    data={
+                        "place": pid,
+                        "relpath": clean_or_err,
+                        "sha256": digest,
+                        "size": len(raw),
+                        "exists": True,
+                        **({"git": deepcopy(git_info)} if isinstance(git_info, dict) else {}),
+                    },
+                )
+                if ent is None:
+                    capacity_errors.append(meta)
+                    continue
+                file_hashes[clean_or_err] = digest
+                if meta.get("changed"):
+                    changed_files.append(clean_or_err)
+            else:
+                if self.remove_entity(eid):
+                    changed_files.append(clean_or_err)
+                    file_hashes[clean_or_err] = ""
+
+        if isinstance(git_info, dict):
+            qid = f"quality:{pid}"
+            existing_q = self.get_entity(qid)
+            q_data = deepcopy(existing_q.data) if existing_q is not None else {"place": pid, "status": "unknown", "summary": ""}
+            q_data["git"] = deepcopy(git_info)
+            self.upsert_entity(qid, "quality", source=str(root), place=pid, data=q_data)
+
+        emitted: list[dict[str, Any]] = []
+        if changed_files and emit_rules:
+            emitted = self.step_rules(
+                {
+                    "kind": "world.file_changed",
+                    "place": pid,
+                    "files": changed_files,
+                    "file_hashes": file_hashes,
+                    "git": deepcopy(git_info) if isinstance(git_info, dict) else None,
+                    "actor": str(actor or ""),
+                    "version": self.version,
+                }
+            )
+        return {
+            "ok": not capacity_errors and not refused,
+            "place": pid,
+            "changed_files": changed_files,
+            "file_hashes": file_hashes,
+            "refused": refused,
+            "capacity_errors": capacity_errors,
+            "events": emitted,
+            "version": self.version,
+        }
+
+    def record_quality_check(
+        self,
+        place: str,
+        *,
+        status: str,
+        summary: str = "",
+        command: str = "",
+        exit_code: int | None = None,
+        git_info: dict[str, Any] | None = None,
+        actor: str = "",
+        board_id: str | None = None,
+        target_item: str | None = None,
+        emit_rules: bool = True,
+    ) -> dict[str, Any]:
+        """Record a real project check/test outcome onto `quality:<place>` and run local rules."""
+        pid = str(place or "").strip()
+        if not pid:
+            raise ValueError("place is required")
+        norm_status = normalize_quality_status(status)
+        qid = f"quality:{pid}"
+        existing = self.get_entity(qid)
+        prev_status = str(existing.data.get("status") or "unknown") if existing is not None else "unknown"
+        prev_git = deepcopy(existing.data.get("git")) if (existing and isinstance(existing.data.get("git"), dict)) else None
+        clean_summary = " ".join(str(summary or "").split()).strip()[:240]
+        q_data: dict[str, Any] = {
+            "place": pid,
+            "status": norm_status,
+            "previous_status": prev_status,
+            "summary": clean_summary,
+            "command": str(command or "")[:200],
+            "exit_code": exit_code,
+            **({"git": deepcopy(git_info)} if isinstance(git_info, dict) else ({"git": prev_git} if prev_git else {})),
+        }
+        ent, meta = self.upsert_entity(
+            qid,
+            "quality",
+            source=f"check:{pid}",
+            place=pid,
+            data=q_data,
+        )
+        if ent is None:
+            return meta
+        emitted: list[dict[str, Any]] = []
+        if emit_rules:
+            emitted = self.step_rules(
+                {
+                    "kind": "world.check_recorded",
+                    "place": pid,
+                    "entity_id": qid,
+                    "status": norm_status,
+                    "previous_status": prev_status,
+                    "summary": clean_summary,
+                    "exit_code": exit_code,
+                    "board_id": board_id,
+                    "target_item": target_item,
+                    "actor": str(actor or ""),
+                    "version": ent.version,
+                }
+            )
+        return {
+            "ok": True,
+            "entity": ent.to_dict(),
+            "changed": bool(meta.get("changed")),
+            "events": emitted,
+            "version": self.version,
+        }
+
+    def record_room_activity(
+        self,
+        room: str,
+        *,
+        seq: int,
+        title: str = "",
+        sender: str = "",
+        members: list[str] | None = None,
+        message_id: str = "",
+        emit_rules: bool = True,
+    ) -> dict[str, Any]:
+        slug = str(room or "lounge").strip() or "lounge"
+        eid = f"room:{slug}"
+        existing = self.get_entity(eid)
+        prev_members = list(existing.data.get("members") or ()) if existing is not None else []
+        merged_members = sorted(set(members if members is not None else prev_members) | ({str(sender)} if sender else set()))
+        ent, meta = self.upsert_entity(
+            eid,
+            "room",
+            source=f"commons:room:{slug}",
+            place="commons",
+            data={
+                "room": slug,
+                "title": str(title or (existing.data.get("title") if existing else slug)),
+                "seq": max(0, int(seq or 0)),
+                "last_sender": str(sender or ""),
+                "last_message_id": str(message_id or ""),
+                "members": merged_members,
+            },
+        )
+        if ent is None:
+            return meta
+        emitted: list[dict[str, Any]] = []
+        if meta.get("changed") and emit_rules:
+            emitted = self.step_rules(
+                {
+                    "kind": "world.room_updated",
+                    "place": "commons",
+                    "room": slug,
+                    "entity_id": eid,
+                    "seq": int(seq or 0),
+                    "actor": str(sender or ""),
+                    "version": ent.version,
+                    "world_state_hash": ent.content_hash,
+                }
+            )
+        return {"ok": True, "entity": ent.to_dict(), "changed": bool(meta.get("changed")), "events": emitted}
+
+    def record_shared_file(
+        self,
+        rel_path: str,
+        *,
+        root_dir: Path | str | None = None,
+        sha256: str = "",
+        size: int = 0,
+        op: str = "write",
+        sender: str = "",
+        emit_rules: bool = True,
+    ) -> dict[str, Any]:
+        root = Path(root_dir) if root_dir is not None else None
+        ok, clean_or_err, resolved = validate_relative_path(rel_path, root=root)
+        if not ok:
+            return self.check_boundary(
+                "shared_file",
+                path=rel_path,
+                root=root,
+                authorized=True,
+                place="commons",
+                actor=sender,
+            )
+        eid = f"shared_file:{clean_or_err}"
+        if op == "delete":
+            removed = self.remove_entity(eid)
+            emitted = (
+                self.step_rules(
+                    {
+                        "kind": "world.shared_file_changed",
+                        "place": "commons",
+                        "path": clean_or_err,
+                        "files": [clean_or_err],
+                        "op": "delete",
+                        "sha256": "",
+                        "actor": str(sender or ""),
+                        "version": self.version,
+                    }
+                )
+                if (removed and emit_rules)
+                else []
+            )
+            return {"ok": True, "removed": removed, "path": clean_or_err, "events": emitted}
+
+        digest = str(sha256 or "").strip().lower()
+        byte_size = max(0, int(size or 0))
+        if resolved is not None and resolved.is_file():
+            try:
+                raw, disk_digest = raw_bytes_sha256(resolved)
+                digest = disk_digest
+                byte_size = len(raw)
+            except OSError:
+                pass
+        ent, meta = self.upsert_entity(
+            eid,
+            "shared_file",
+            source=str(resolved) if resolved is not None else f"commons:file:{clean_or_err}",
+            content_hash=digest or canonical_entity_hash({"path": clean_or_err, "size": byte_size}),
+            place="commons",
+            data={
+                "path": clean_or_err,
+                "sha256": digest,
+                "size": byte_size,
+                "author": str(sender or ""),
+            },
+        )
+        if ent is None:
+            return meta
+        emitted = []
+        if meta.get("changed") and emit_rules:
+            emitted = self.step_rules(
+                {
+                    "kind": "world.shared_file_changed",
+                    "place": "commons",
+                    "entity_id": eid,
+                    "path": clean_or_err,
+                    "files": [clean_or_err],
+                    "op": op,
+                    "sha256": digest,
+                    "actor": str(sender or ""),
+                    "version": ent.version,
+                    "world_state_hash": ent.content_hash,
+                }
+            )
+        return {"ok": True, "entity": ent.to_dict(), "changed": bool(meta.get("changed")), "events": emitted}
+
+    def record_board_state(
+        self,
+        board_id: str,
+        entries: dict[str, Any],
+        *,
+        board_version: int = 0,
+        claimed_by: str = "",
+        actor: str = "",
+        emit_rules: bool = True,
+    ) -> dict[str, Any]:
+        slug = str(board_id or "default").strip() or "default"
+        clean_entries = entries if isinstance(entries, dict) else {}
+        seen_eids: set[str] = set()
+        any_changed = False
+        capacity_errors: list[dict[str, Any]] = []
+
+        for raw_key, val in clean_entries.items():
+            item_id = str(raw_key or "").strip()
+            if not item_id:
+                continue
+            eid = f"board:{item_id}" if slug == "default" else f"board:{slug}:{item_id}"
+            seen_eids.add(eid)
+            entry_dict = deepcopy(val) if isinstance(val, dict) else {"value": deepcopy(val)}
+            item_claimed = str(entry_dict.get("claimed_by") or claimed_by or "").strip()
+            item_place = str(entry_dict.get("place") or entry_dict.get("target") or entry_dict.get("project") or "").strip()
+            verification = str(entry_dict.get("verification") or "").strip()
+            ent, meta = self.upsert_entity(
+                eid,
+                "board",
+                source=f"commons:board:{slug}",
+                place="commons",
+                data={
+                    "board_id": slug,
+                    "item_id": item_id,
+                    "board_version": int(board_version or 0),
+                    "claimed_by": item_claimed,
+                    **({"place": item_place} if item_place else {}),
+                    **({"verification": verification} if verification else {}),
+                    "entry": entry_dict,
+                },
+            )
+            if ent is None:
+                capacity_errors.append(meta)
+                continue
+            if meta.get("changed"):
+                any_changed = True
+
+        # Remove board entities belonging to this board_id that were deleted
+        for ent in self.list_entities(kind="board"):
+            if str(ent.data.get("board_id") or "default") == slug and ent.entity_id not in seen_eids:
+                if self.remove_entity(ent.entity_id):
+                    any_changed = True
+
+        emitted: list[dict[str, Any]] = []
+        if any_changed and emit_rules:
+            emitted = self.step_rules(
+                {
+                    "kind": "world.board_synced",
+                    "place": "commons",
+                    "board_id": slug,
+                    "board_version": int(board_version or 0),
+                    "entity_id": f"board:{slug}",
+                    "actor": str(actor or ""),
+                    "version": self.version,
+                }
+            )
+        return {
+            "ok": not capacity_errors,
+            "board_id": slug,
+            "changed": any_changed,
+            "capacity_errors": capacity_errors,
+            "events": emitted,
+            "version": self.version,
+        }
+
+    # -- deterministic local-rule stepper ------------------------------------------------
+
+    def step_rules(
+        self,
+        trigger_event: dict[str, Any],
+        *,
+        max_cascade: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run matching declarative local rules deterministically up to `max_cascade` emitted events.
+
+        Guards against infinite loops via per-wave `(rule, kind, entity_id, state_sig)`
+        idempotency deduplication and strict `max_cascade` truncation accounting.
+        """
+        if not isinstance(trigger_event, dict):
+            return []
+        cap = max(1, int(self.max_cascade_events if max_cascade is None else max_cascade))
+        emitted: list[dict[str, Any]] = []
+        seen_wave: set[str] = set()
+        queue_ev: deque[dict[str, Any]] = deque([deepcopy(trigger_event)])
+        truncated = False
+
+        with self._lock:
+            rules_snapshot = list(self._rules.values())
+            while queue_ev and len(emitted) < cap:
+                current = queue_ev.popleft()
+                cur_kind = str(current.get("kind") or "")
+                cur_depth = max(0, int(current.get("cascade_depth") or 0))
+                for rule in rules_snapshot:
+                    if not rule.matches(cur_kind):
+                        continue
+                    dedup_sig = canonical_entity_hash(
+                        {
+                            "rule": rule.name,
+                            "kind": cur_kind,
+                            "entity_id": current.get("entity_id") or "",
+                            "place": current.get("place") or "",
+                            "status": current.get("status") or current.get("verification") or "",
+                            "files": current.get("files") or [],
+                            "path": current.get("path") or "",
+                            "version": current.get("version") or 0,
+                        }
+                    )
+                    if dedup_sig in seen_wave:
+                        continue
+                    seen_wave.add(dedup_sig)
+                    try:
+                        produced = rule.handler(self, current) or []
+                    except Exception:
+                        continue
+                    for raw_ev in produced:
+                        if not isinstance(raw_ev, dict):
+                            continue
+                        if len(emitted) >= cap:
+                            truncated = True
+                            break
+                        self._event_seq += 1
+                        ev = deepcopy(raw_ev)
+                        ev.setdefault("event_id", f"wev-{self._event_seq}-{secrets.token_hex(3)}")
+                        ev.setdefault("time", float(self.clock()))
+                        ev.setdefault("rule", rule.name)
+                        ev.setdefault("version", int(self._state.version))
+                        ev.setdefault("world_seq", int(ev["version"]))
+                        ev["cascade_depth"] = cur_depth + 1
+                        ev.setdefault("mediated", True)
+                        ev.setdefault("rule_cascade", True)
+                        out_sig = canonical_entity_hash(
+                            {
+                                "out_kind": ev.get("kind"),
+                                "entity_id": ev.get("entity_id"),
+                                "status": ev.get("status") or ev.get("verification") or ev.get("reason") or "",
+                                "targets": ev.get("target_agents") or [],
+                                "version": ev.get("version"),
+                            }
+                        )
+                        if out_sig in seen_wave:
+                            continue
+                        seen_wave.add(out_sig)
+                        emitted.append(ev)
+                        self._state.event_log.append(deepcopy(ev))
+                        if len(self._state.event_log) > MAX_EVENT_LOG:
+                            self._state.event_log = self._state.event_log[-MAX_EVENT_LOG:]
+                        if str(ev.get("kind") or "").startswith("world.rule.") or ev.get("kind") == "world.boundary_refused":
+                            self._state.recent_collisions.append(
+                                {
+                                    "event_id": ev["event_id"],
+                                    "kind": ev.get("kind"),
+                                    "rule": ev.get("rule"),
+                                    "place": ev.get("place") or "",
+                                    "entity_id": ev.get("entity_id") or "",
+                                    "version": int(ev.get("version") or 0),
+                                    "time": float(ev.get("time") or 0.0),
+                                    **({"status": ev["status"]} if ev.get("status") else {}),
+                                    **({"verification": ev["verification"]} if ev.get("verification") else {}),
+                                    **({"reason": ev["reason"]} if ev.get("reason") else {}),
+                                }
+                            )
+                            if len(self._state.recent_collisions) > MAX_RECENT_COLLISIONS:
+                                self._state.recent_collisions = self._state.recent_collisions[-MAX_RECENT_COLLISIONS:]
+                        queue_ev.append(ev)
+                    if len(emitted) >= cap:
+                        break
+            if not truncated and len(emitted) >= cap and queue_ev:
+                for leftover in queue_ev:
+                    lkind = str(leftover.get("kind") or "")
+                    if any(rule.matches(lkind) for rule in rules_snapshot):
+                        truncated = True
+                        break
+            if truncated:
+                self._state.cascade_truncations += 1
+            if emitted or truncated:
+                self._save_unlocked()
+
+        self._notify_subscribers(emitted)
+        return emitted
+
+    # -- observation watermarks & batch coalescing ---------------------------------------
+
+    def watermark_for(self, agent_id: str) -> int:
+        aid = str(agent_id or "").strip()
+        if not aid:
+            return 0
+        with self._lock:
+            return max(0, int(self._state.watermarks.get(aid, 0)))
+
+    def advance_watermark(self, agent_id: str, version: int) -> int:
+        """Monotonically advance `agent_id`'s observation watermark and persist."""
+        aid = str(agent_id or "").strip()
+        if not aid:
+            return 0
+        ver = max(0, int(version or 0))
+        with self._lock:
+            prev = max(0, int(self._state.watermarks.get(aid, 0)))
+            nxt = max(prev, ver)
+            self._state.watermarks[aid] = nxt
+            ent = self._state.entities.get(f"agent:{aid}")
+            if ent is not None:
+                ent.data["observed_version"] = nxt
+            if nxt != prev:
+                self._save_unlocked()
+            return nxt
+
+    def coalesce_superseded(
+        self,
+        agent_id: str,
+        events: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Drop events at or below `agent_id`'s watermark and collapse superseded duplicates."""
+        wm = self.watermark_for(agent_id)
+        surviving: list[dict[str, Any]] = []
+        for raw in events or ():
+            if not isinstance(raw, dict):
+                continue
+            ver = int(raw.get("version") or raw.get("world_seq") or 0)
+            if wm > 0 and ver > 0 and ver <= wm:
+                continue
+            targets = raw.get("target_agents")
+            if isinstance(targets, (list, tuple, set)) and agent_id and str(agent_id) not in {str(t) for t in targets}:
+                continue
+            surviving.append(deepcopy(raw))
+
+        if len(surviving) <= 1:
+            return surviving
+
+        latest_by_key: dict[tuple[str, str, str], int] = {}
+        counts_by_key: dict[tuple[str, str, str], int] = {}
+        for idx, ev in enumerate(surviving):
+            key = (
+                str(ev.get("kind") or ""),
+                str(ev.get("place") or ""),
+                str(ev.get("entity_id") or ev.get("subject_id") or ""),
+            )
+            counts_by_key[key] = counts_by_key.get(key, 0) + 1
+            prev_idx = latest_by_key.get(key)
+            if prev_idx is None:
+                latest_by_key[key] = idx
+            else:
+                prev_ver = int(surviving[prev_idx].get("version") or surviving[prev_idx].get("world_seq") or 0)
+                cur_ver = int(ev.get("version") or ev.get("world_seq") or 0)
+                if cur_ver >= prev_ver:
+                    latest_by_key[key] = idx
+
+        kept_indices = set(latest_by_key.values())
+        out: list[dict[str, Any]] = []
+        for idx, ev in enumerate(surviving):
+            if idx not in kept_indices:
+                continue
+            key = (
+                str(ev.get("kind") or ""),
+                str(ev.get("place") or ""),
+                str(ev.get("entity_id") or ev.get("subject_id") or ""),
+            )
+            dropped = max(0, counts_by_key.get(key, 1) - 1)
+            if dropped > 0:
+                ev["coalesced_count"] = int(ev.get("coalesced_count") or 0) + dropped
+            out.append(ev)
+        return out
+
+    def pending_for(self, agent_id: str, *, limit: int = 64) -> list[dict[str, Any]]:
+        """Return coalesced world events newer than `agent_id`'s observation watermark."""
+        aid = str(agent_id or "").strip()
+        with self._lock:
+            raw_log = list(self._state.event_log)
+        coalesced = self.coalesce_superseded(aid, raw_log)
+        lim = max(1, int(limit or 64))
+        return coalesced[-lim:]
+
+    # -- SSOT read-only snapshot ---------------------------------------------------------
+
+    def snapshot(self, agent_id: str | None = None) -> dict[str, Any]:
+        """Return a structured, lightweight, secret-free SSOT snapshot for backend/GUI/TUI/CLI."""
+        aid = str(agent_id or "").strip() or None
+        with self._lock:
+            counts_by_kind: dict[str, int] = {}
+            agents_out: list[dict[str, Any]] = []
+            board_out: list[dict[str, Any]] = []
+            qualities_out: list[dict[str, Any]] = []
+
+            for ent in sorted(self._state.entities.values(), key=lambda e: (e.kind, e.entity_id)):
+                counts_by_kind[ent.kind] = counts_by_kind.get(ent.kind, 0) + 1
+                if ent.kind == "agent":
+                    d = ent.data
+                    ent_aid = str(d.get("id") or ent.entity_id.split(":", 1)[-1])
+                    agents_out.append(
+                        {
+                            "entity_id": ent.entity_id,
+                            "id": ent_aid,
+                            "name": str(d.get("name") or ent_aid),
+                            "place": str(d.get("place") or ""),
+                            "presence": str(d.get("presence") or ""),
+                            "body": deepcopy(d.get("body")) if isinstance(d.get("body"), dict) else None,
+                            "busy": bool(d.get("busy", False)),
+                            "asleep": bool(d.get("asleep", False)),
+                            "budget_ratio": d.get("budget_ratio", 1.0),
+                            "observed_version": int(self._state.watermarks.get(ent_aid, d.get("observed_version", 0))),
+                            "version": int(ent.version),
+                            "updated_at": float(ent.updated_at),
+                        }
+                    )
+                elif ent.kind == "board":
+                    d = ent.data
+                    entry = d.get("entry") if isinstance(d.get("entry"), dict) else {}
+                    board_out.append(
+                        {
+                            "entity_id": ent.entity_id,
+                            "board_id": str(d.get("board_id") or "default"),
+                            "item_id": str(d.get("item_id") or ""),
+                            "board_version": int(d.get("board_version") or 0),
+                            "claimed_by": str(d.get("claimed_by") or entry.get("claimed_by") or ""),
+                            "place": str(d.get("place") or entry.get("place") or entry.get("target") or ""),
+                            "verification": str(d.get("verification") or entry.get("verification") or ""),
+                            "version": int(ent.version),
+                            "updated_at": float(ent.updated_at),
+                        }
+                    )
+                elif ent.kind == "quality":
+                    d = ent.data
+                    qualities_out.append(
+                        {
+                            "entity_id": ent.entity_id,
+                            "place": str(d.get("place") or ent.place),
+                            "status": str(d.get("status") or "unknown"),
+                            "summary": str(d.get("summary") or "")[:240],
+                            "exit_code": d.get("exit_code"),
+                            **({"git": deepcopy(d["git"])} if isinstance(d.get("git"), dict) else {}),
+                            "version": int(ent.version),
+                            "updated_at": float(ent.updated_at),
+                        }
+                    )
+
+            watermarks = {str(k): int(v) for k, v in sorted(self._state.watermarks.items())}
+            if aid is not None and aid not in watermarks:
+                watermarks[aid] = 0
+
+            return {
+                "schema": WORLD_SCHEMA,
+                "version": int(self._state.version),
+                "entity_count": len(self._state.entities),
+                "counts_by_kind": counts_by_kind,
+                "agents": agents_out,
+                "board": board_out,
+                "qualities": qualities_out,
+                "active_rules": [name for name, rule in self._rules.items() if rule.enabled],
+                "recent_collisions": [deepcopy(c) for c in self._state.recent_collisions[-20:]],
+                "cascade_cap": int(self.max_cascade_events),
+                "entity_cap": int(self.max_entities),
+                "watermarks": watermarks,
+            }

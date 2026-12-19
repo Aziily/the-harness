@@ -540,6 +540,7 @@ class CommonsSpace:
         self._thread: threading.Thread | None = None
         self._listener = None
         self.address: str | None = None
+        self._world_engine = None
         self._load()
         self.ensure_room(DEFAULT_ROOM, DEFAULT_ROOM_TITLE)
 
@@ -802,6 +803,66 @@ class CommonsSpace:
                 "updated": float(board.get("updated") or 0.0),
             }
 
+    @property
+    def world_engine(self):
+        """Shared unified `WorldEngine` for all residents co-inhabiting this Commons space."""
+        if self._world_engine is None:
+            from harness_agent.places.world_engine import WORLD_STATE_FILENAME, WorldEngine
+
+            with self._lock:
+                if self._world_engine is None:
+                    engine = WorldEngine(
+                        state_path=self.root / WORLD_STATE_FILENAME,
+                        clock=self.clock,
+                        max_cascade_events=self.max_cascade_events,
+                        commons_space=self,
+                    )
+                    self._world_engine = engine
+            self._hydrate_world_engine(self._world_engine)
+        return self._world_engine
+
+    def _hydrate_world_engine(self, engine) -> None:
+        """Populate `engine` with persisted rooms, members, shared files, and boards without emitting storms."""
+        try:
+            for room_row in self.list_rooms():
+                slug = str(room_row.get("id") or DEFAULT_ROOM)
+                msgs = self._messages.get(slug) or []
+                latest_seq = int(msgs[-1]["seq"]) if msgs else int(room_row.get("high_seq") or 0)
+                engine.record_room_activity(
+                    slug,
+                    seq=latest_seq,
+                    title=str(room_row.get("title") or slug),
+                    emit_rules=False,
+                )
+            for member in self.members():
+                engine.sync_agent(
+                    str(member["id"]),
+                    name=str(member.get("name") or member["id"]),
+                    presence=str(member.get("presence") or ""),
+                    body=member.get("body") if isinstance(member.get("body"), dict) else None,
+                    emit_rules=False,
+                )
+            for frow in self.list_files():
+                engine.record_shared_file(
+                    str(frow["path"]),
+                    root_dir=self.files_dir,
+                    size=int(frow.get("size") or 0),
+                    sender=str(frow.get("author") or ""),
+                    emit_rules=False,
+                )
+            for bpath in sorted(self.boards_dir.glob("*.json")):
+                slug = bpath.stem
+                bsnap = self.read_board(slug)
+                engine.record_board_state(
+                    slug,
+                    bsnap.get("entries") or {},
+                    board_version=int(bsnap.get("version") or 0),
+                    claimed_by=str(bsnap.get("claimed_by") or ""),
+                    emit_rules=False,
+                )
+        except Exception:
+            pass
+
     def update_board(
         self,
         board_id: str = "default",
@@ -814,6 +875,7 @@ class CommonsSpace:
         actor_name: str | None = None,
         cascade_events: list[dict[str, Any]] | None = None,
         source: str | None = None,
+        _from_world_rule: bool = False,
     ) -> dict[str, Any]:
         """Atomically update a shared Commons board with optimistic CAS (`expected_version`),
         atomic `claim_if_unclaimed` ownership locking, and strict conservation caps
@@ -989,6 +1051,17 @@ class CommonsSpace:
             if (ckey is not None and isinstance(entries.get(ckey), dict))
             else board_claimed_by
         )
+        if self._world_engine is not None and not _from_world_rule:
+            try:
+                self._world_engine.record_board_state(
+                    slug,
+                    entries,
+                    board_version=new_ver,
+                    claimed_by=effective_claimed,
+                    actor=actor,
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
             "board_id": slug,
@@ -1196,7 +1269,18 @@ class CommonsSpace:
             out = dict(row)
             if isinstance(out.get("body"), dict):
                 out["body"] = dict(out["body"])
-            return out
+        if self._world_engine is not None:
+            try:
+                self._world_engine.sync_agent(
+                    sid,
+                    name=out["name"],
+                    presence=out["presence"],
+                    body=out.get("body") if isinstance(out.get("body"), dict) else None,
+                    emit_rules=False,
+                )
+            except Exception:
+                pass
+        return out
 
     def update_resident_body(
         self,
@@ -1255,6 +1339,17 @@ class CommonsSpace:
                 },
                 source=source,
             )
+            if self._world_engine is not None:
+                try:
+                    self._world_engine.sync_agent(
+                        sid,
+                        name=sname,
+                        body=dict(stored_body),
+                        place=f"room:{slug}" if slug else None,
+                        emit_rules=True,
+                    )
+                except Exception:
+                    pass
         return out
 
     def get_resident_body(self, sender_id: str) -> dict[str, Any] | None:
@@ -1812,6 +1907,17 @@ class CommonsSpace:
             **({"reply_to": reply_id, "reply_preview": reply_preview} if reply_id and reply_preview else {}),
         }
         self._emit_asp("commons.message", ev_data, source=source)
+        if self._world_engine is not None:
+            try:
+                self._world_engine.record_room_activity(
+                    slug,
+                    seq=seq,
+                    title=str(self._rooms.get(slug, {}).get("title") or slug),
+                    sender=str(sender_id),
+                    message_id=msg_id,
+                )
+            except Exception:
+                pass
         return dict(row)
 
     def add_reaction(
@@ -1944,6 +2050,16 @@ class CommonsSpace:
             },
             source=source,
         )
+        if self._world_engine is not None:
+            try:
+                self._world_engine.sync_agent(
+                    str(sender_id),
+                    name=str(sender_name),
+                    presence=clean,
+                    emit_rules=True,
+                )
+            except Exception:
+                pass
         return member
 
     def set_room_presence(
@@ -1985,6 +2101,17 @@ class CommonsSpace:
             },
             source=source,
         )
+        if self._world_engine is not None:
+            try:
+                self._world_engine.sync_agent(
+                    sid,
+                    name=str(sender_name),
+                    place=f"room:{slug}",
+                    presence=effective,
+                    emit_rules=True,
+                )
+            except Exception:
+                pass
         return out
 
     # -- shared directory API (sandboxed `<root>/files/`, zero path traversal) -----------
@@ -2185,6 +2312,18 @@ class CommonsSpace:
             },
             source=source,
         )
+        if self._world_engine is not None:
+            try:
+                self._world_engine.record_shared_file(
+                    rel,
+                    root_dir=self.files_dir,
+                    sha256=row["sha256"],
+                    size=row["size"],
+                    op="write",
+                    sender=str(sender_id),
+                )
+            except Exception:
+                pass
         return row
 
     def delete_file(
@@ -2225,6 +2364,16 @@ class CommonsSpace:
             },
             source=source,
         )
+        if self._world_engine is not None:
+            try:
+                self._world_engine.record_shared_file(
+                    rel,
+                    root_dir=self.files_dir,
+                    op="delete",
+                    sender=str(sender_id),
+                )
+            except Exception:
+                pass
         return {"removed": rel, "time": now}
 
     # -- ASP verb handlers ---------------------------------------------------------------

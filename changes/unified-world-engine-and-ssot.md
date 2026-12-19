@@ -1,0 +1,6 @@
+---
+agent: minor
+---
+Add unified `WorldEngine` (`harness_agent.places.world_engine`) unifying personal folder workspaces and shared local `CommonsSpace` into an ontology-consistent state graph (`agent:<id>`, `file:<place>:<relpath>`, `quality:<place>`, `room:<slug>`, `shared_file:<path>`, `board:<item_id>`) with strict raw-byte SHA-256 hashing, deterministic local collision rules (`file_to_quality`, `quality_to_board`, `peer_co_observation`, `boundary_guard`) bounded by entity/cascade caps, per-agent observation watermarks and coalescing, shared multi-`Life` co-inhabitation, atomic `world-state.json` persistence, and SSOT read-only snapshots exposed via `Life.state_snapshot()["world"]`, `/api/agent/state`, and `/api/agent/world`.
+<!-- zh -->
+新增统一世界引擎 `WorldEngine`（`harness_agent.places.world_engine`），将个人工作区文件夹与本地多 Agent 公共空间 `CommonsSpace` 统一为同一套本体一致状态图（`agent:<id>`、`file:<place>:<relpath>`、`quality:<place>`、`room:<slug>`、`shared_file:<path>`、`board:<item_id>`），使用严格原始字节 SHA-256 校验、受实体与级联上限保护的确定性局部规则碰撞引擎（`file_to_quality`、`quality_to_board`、`peer_co_observation`、`boundary_guard`）、按 Agent 维护的观察水位与覆盖合并、多 `Life` 共处同一世界实例与 `world-state.json` 原子持久化，并通过 `Life.state_snapshot()["world"]`、`/api/agent/state` 与 `/api/agent/world` 暴露单一真相源（SSOT）只读快照。

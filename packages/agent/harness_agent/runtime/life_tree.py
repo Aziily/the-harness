@@ -224,6 +224,11 @@ class _LifeTreeMixin:
                 if hasattr(self, "contagion")
                 else {}
             ),
+            **(
+                {"world": self.world.snapshot(agent_id=self.identity.id)}
+                if hasattr(self, "world") and self.world is not None
+                else {}
+            ),
         }
 
     def _is_self_origin_event(self, event: dict) -> bool:
@@ -1401,3 +1406,218 @@ class _LifeTreeMixin:
         )
         self._submit(job, persist=False)
         return True
+
+    # -- Unified WorldEngine lifecycle, embodiment sync, and collision ingestion ----------
+
+    def _init_world_engine(self) -> None:
+        """Mount unified `WorldEngine` (shared across residents when attached to `commons_space`)."""
+        from harness_agent.places.world_engine import WORLD_STATE_FILENAME, WorldEngine
+
+        if self.commons_space is not None:
+            self.world = self.commons_space.world_engine
+        else:
+            self.world = WorldEngine(
+                state_path=self.identity.directory / WORLD_STATE_FILENAME,
+                clock=self.clock,
+            )
+        self.world.subscribe(self.identity.id, self._on_world_rule_event)
+        self._sync_world_agent(emit_rules=False)
+
+    def _bind_shared_world_engine(self, commons_space) -> None:
+        """Switch or bind this `Life` onto `commons_space.world_engine` so co-located agents share one world."""
+        shared = commons_space.world_engine
+        prev = getattr(self, "world", None)
+        if prev is not None and prev is not shared:
+            try:
+                prev.unsubscribe(self.identity.id)
+            except Exception:
+                pass
+            try:
+                shared.merge_from(prev)
+            except Exception:
+                pass
+        self.world = shared
+        self.world.subscribe(self.identity.id, self._on_world_rule_event)
+        for place_obj in list(self.places.values()):
+            if hasattr(place_obj, "bind_world"):
+                place_obj.bind_world(self.world)
+        self._sync_world_agent(emit_rules=False)
+
+    def _world_budget_ratio(self) -> float:
+        try:
+            day = self.identity.account().day()
+            limit = float(day.get("daily_budget") or 0.0)
+            spent = float(day.get("cost_usd") or 0.0)
+            if limit > 0.0:
+                return max(0.0, min(1.0, (limit - spent) / limit))
+        except Exception:
+            pass
+        return 1.0
+
+    def _world_active_place(self, chat: str | None = None) -> str | None:
+        if chat:
+            room = self._commons_room_of(chat)
+            if room:
+                return f"room:{room}"
+            meta = self.chats.meta(chat)
+            if meta.get("place"):
+                return str(meta["place"])
+        return None
+
+    def _sync_world_agent(
+        self,
+        *,
+        chat: str | None = None,
+        place: str | None = None,
+        presence: str | None = None,
+        body: dict | None = None,
+        busy: bool | None = None,
+        asleep: bool | None = None,
+        emit_rules: bool = True,
+    ) -> None:
+        world = getattr(self, "world", None)
+        if world is None:
+            return
+        try:
+            pres_text = presence
+            if pres_text is None:
+                raw_pres = self.identity.presence() or {}
+                pres_text = str(raw_pres.get("text") or "")
+            eff_place = place if place is not None else self._world_active_place(chat)
+            eff_body = body if body is not None else (
+                dict(self._last_body_frame)
+                if isinstance(getattr(self, "_last_body_frame", None), dict)
+                else None
+            )
+            eff_busy = bool(busy) if busy is not None else bool(any(c != MAINTENANCE for c in self.busy))
+            eff_asleep = bool(asleep) if asleep is not None else bool(self.asleep_since)
+            world.sync_agent(
+                self.identity.id,
+                name=self.identity.name,
+                place=eff_place,
+                presence=pres_text,
+                body=eff_body,
+                busy=eff_busy,
+                asleep=eff_asleep,
+                budget_ratio=self._world_budget_ratio(),
+                emit_rules=emit_rules,
+            )
+        except Exception:
+            pass
+
+    def _on_world_rule_event(self, ev: dict) -> None:
+        """Deliver objective world-rule collisions and peer co-observations into this Life's event stream."""
+        if not isinstance(ev, dict) or self.closing.is_set() or not self.alive:
+            return
+        kind = str(ev.get("kind") or "")
+        if not (kind.startswith("world.rule.") or kind in ("world.peer_observed", "world.boundary_refused")):
+            return
+        aid = self.identity.id
+        actor = str(ev.get("actor") or "").strip()
+        place = str(ev.get("place") or "").strip() or None
+        if kind == "world.peer_observed":
+            # Room messages & ambient member updates already have native ASP delivery
+            # (`commons.message`, `commons.presence`, `commons.body`); avoid duplicating them
+            # into room waiting queues while still keeping them in `WorldEngine.pending_for()`.
+            src_kind = str(ev.get("source_event_kind") or "")
+            if src_kind in ("world.room_updated", "world.agent_updated"):
+                return
+            targets = {str(t) for t in (ev.get("target_agents") or ())}
+            if aid not in targets:
+                return
+        else:
+            if actor and actor != aid and (place is None or place not in self.places):
+                return
+        ev_ver = int(ev.get("version") or ev.get("world_seq") or 0)
+        if ev_ver > 0 and self.world.watermark_for(aid) > ev_ver:
+            return
+        payload = {k: v for k, v in ev.items() if k != "kind"}
+        payload["mediated"] = True
+        payload["rule_cascade"] = True
+        if actor:
+            payload.setdefault("origin_actor", actor)
+        if kind == "world.peer_observed":
+            payload["others"] = True
+            if ev.get("room"):
+                payload.setdefault("chat", f"room:{ev['room']}")
+        target_place = place if (place and place in self.places) else ("commons" if "commons" in self.places and place == "commons" else None)
+        self.tell(
+            target_place,
+            {
+                "type": kind,
+                "source": "world_engine",
+                "data": payload,
+            },
+        )
+
+    def _ingest_world_event(self, place, kind: str, entry: dict, data: dict, *, own: bool) -> None:
+        """Feed real personal-space file/check events into `self.world` and run local collision rules."""
+        world = getattr(self, "world", None)
+        if world is None:
+            return
+        if kind.startswith("world.rule.") or kind in ("world.peer_observed", "world.boundary_refused"):
+            ev_ver = int(data.get("version") or data.get("world_seq") or 0)
+            if ev_ver > 0:
+                world.advance_watermark(self.identity.id, ev_ver)
+            return
+        actor = self.identity.id if own else str(data.get("sender") or data.get("origin_actor") or "")
+        try:
+            if kind == "folder.changed" and place:
+                place_obj = self.places.get(place)
+                folder = getattr(place_obj, "folder", None)
+                files = data.get("files") if isinstance(data.get("files"), list) else []
+                if folder is not None and files:
+                    world.record_folder_files(
+                        place,
+                        folder,
+                        [str(f) for f in files],
+                        git_info=data.get("git") if isinstance(data.get("git"), dict) else None,
+                        actor=actor or self.identity.id,
+                    )
+            elif kind == "asp.outcome" and entry.get("verb") == "folder.check" and place:
+                end = str(entry.get("end") or "")
+                world.record_quality_check(
+                    place,
+                    status="pass" if end == "done" else "fail",
+                    summary=str(data.get("output") or end or "")[-240:],
+                    command=str(data.get("command") or ""),
+                    exit_code=data.get("exit"),
+                    actor=actor or self.identity.id,
+                    board_id=data.get("board_id"),
+                    target_item=data.get("target_item"),
+                )
+            elif kind in ("action.done", "action.failed") and place:
+                is_check_like = bool(
+                    data.get("check")
+                    or data.get("status")
+                    or data.get("verb") == "folder.check"
+                    or data.get("exit") is not None
+                    or data.get("exit_code") is not None
+                )
+                if is_check_like:
+                    world.record_quality_check(
+                        place,
+                        status=str(data.get("status") or ("pass" if kind == "action.done" else "fail")),
+                        summary=str(data.get("summary") or data.get("output") or "")[-240:],
+                        command=str(data.get("command") or ""),
+                        exit_code=data.get("exit") if data.get("exit") is not None else data.get("exit_code"),
+                        actor=actor or self.identity.id,
+                        board_id=data.get("board_id"),
+                        target_item=data.get("target_item"),
+                    )
+            elif kind == "place.connected" and place and data.get("kind") == "folder":
+                git_info = data.get("git") if isinstance(data.get("git"), dict) else None
+                world.upsert_entity(
+                    f"quality:{place}",
+                    "quality",
+                    source=str(data.get("folder") or place),
+                    place=place,
+                    data={
+                        "place": place,
+                        "status": "unknown",
+                        "summary": "",
+                        **({"git": dict(git_info)} if git_info else {}),
+                    },
+                )
+        except Exception:
+            pass

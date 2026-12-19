@@ -33,6 +33,7 @@ RECOVERABLE_JSON_FILES = (
     "tree-stats.json",
     "tree-dynamics.json",
     "novelty-state.json",
+    "world-state.json",
     "places.json",
     "calendar.json",
     "approvals.json",

@@ -702,6 +702,11 @@ class Place:
         self.max_entities = max(1, int(row.get("max_entities") or DEFAULT_MAX_ENTITIES))
         self.cascade_truncations = 0
         self.capacity_rejections = 0
+        self.world_engine = None
+
+    def bind_world(self, world_engine) -> None:
+        """Bind this place to a `WorldEngine` instance for ontology-consistent state tracking."""
+        self.world_engine = world_engine
 
     def bound_cascade_events(self, events) -> tuple[list, int]:
         """Enforce `max_cascade_events` conservation cap on a single propagation batch."""
@@ -1136,10 +1141,31 @@ class FolderPlace(Place):
         except (OSError, subprocess.SubprocessError):
             return None
 
+    def _raw_file_hashes(self, files: list[str]) -> dict[str, str]:
+        """Compute strict raw-byte SHA-256 digests for existing regular files under `self.folder`."""
+        from harness_agent.places.world_engine import raw_bytes_sha256, validate_relative_path
+
+        out: dict[str, str] = {}
+        for rel in files:
+            ok, clean, target = validate_relative_path(rel, root=self.folder)
+            if not ok or target is None or not target.is_file():
+                continue
+            try:
+                _raw, digest = raw_bytes_sha256(target)
+                out[clean] = digest
+            except OSError:
+                continue
+        return out
+
     def _emit_changes(self, pending: set[str]) -> None:
         files = sorted(pending)[:50]
         git_info = self._git_snapshot()
-        payload = {"files": files, **({"git": git_info} if git_info else {})}
+        file_hashes = self._raw_file_hashes(files)
+        payload = {
+            "files": files,
+            **({"file_hashes": file_hashes} if file_hashes else {}),
+            **({"git": git_info} if git_info else {}),
+        }
         self.tell(self.id, {"type": "folder.changed", "data": payload, "source": "outside"})
         if self.row.get("check") and not all(fnmatch.fnmatch(f, "*.md") for f in files):
             self.check()
