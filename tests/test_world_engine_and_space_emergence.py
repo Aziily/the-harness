@@ -549,6 +549,51 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
         self.assertEqual(len(stub_a.calls), 0)
         self.assertEqual(len(stub_b.calls), 0)
 
+    def test_06_multi_life_watermarks_initialize_baseline_and_advance_on_room_and_file_events(self) -> None:
+        clock = _FakeClock()
+        commons = CommonsSpace(self.root / "commons-watermarks", clock=clock)
+        self._closables.append(commons)
+
+        # Seed initial shared state so world.version > 0 before agents attach
+        commons.write_file("notes/boot.md", "boot\n", sender_id="system", sender_name="System")
+        self.assertGreater(commons.world_engine.version, 0)
+
+        life_a, ident_a, _, _ = self._make_life("wm-alice", commons=commons, clock=clock, paused=True)
+        life_b, ident_b, _, _ = self._make_life("wm-bob", commons=commons, clock=clock, paused=True)
+
+        # Both agents must immediately have non-zero baseline watermarks after startup sync
+        wm_a_init = life_a.world.watermark_for(ident_a.id)
+        wm_b_init = life_b.world.watermark_for(ident_b.id)
+        self.assertGreater(wm_a_init, 0)
+        self.assertGreater(wm_b_init, 0)
+
+        # Native room message skips duplicate peer_observed delivery into waiting, yet still advances B's watermark
+        commons.post_message("lounge", "hello bob", sender_id=ident_a.id, sender_name=ident_a.name)
+        self.assertTrue(
+            _wait_for(lambda: life_b.world.watermark_for(ident_b.id) > wm_b_init, timeout=4.0),
+            "Native room update must monotonically advance peer observation watermark",
+        )
+        wm_b_after_room = life_b.world.watermark_for(ident_b.id)
+        self.assertGreater(wm_b_after_room, wm_b_init)
+
+        # Personal folder file change advances Agent A's own watermark monotonically
+        proj_dir = self.root / "wm-proj"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        f = proj_dir / "main.py"
+        f.write_bytes(b"X = 1\n")
+        life_a.connect("folder", id="wm-proj", title="WM Proj", folder=str(proj_dir))
+        wm_a_before_file = life_a.world.watermark_for(ident_a.id)
+
+        f.write_bytes(b"X = 2\n")
+        life_a.tell(
+            "wm-proj",
+            {"type": "folder.changed", "source": "outside", "data": {"files": ["main.py"]}},
+        )
+        self.assertTrue(
+            _wait_for(lambda: life_a.world.watermark_for(ident_a.id) > wm_a_before_file, timeout=4.0),
+            "Self-originated folder.changed must advance actor's own watermark",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

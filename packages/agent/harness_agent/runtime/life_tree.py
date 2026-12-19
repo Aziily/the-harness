@@ -1616,6 +1616,8 @@ class _LifeTreeMixin:
                 budget_ratio=self._world_budget_ratio(),
                 emit_rules=emit_rules,
             )
+            if world.watermark_for(self.identity.id) == 0 and world.version > 0:
+                world.advance_watermark(self.identity.id, world.version)
         except Exception:
             pass
 
@@ -1633,11 +1635,14 @@ class _LifeTreeMixin:
             # Room messages & ambient member updates already have native ASP delivery
             # (`commons.message`, `commons.presence`, `commons.body`); avoid duplicating them
             # into room waiting queues while still keeping them in `WorldEngine.pending_for()`.
-            src_kind = str(ev.get("source_event_kind") or "")
-            if src_kind in ("world.room_updated", "world.agent_updated"):
-                return
             targets = {str(t) for t in (ev.get("target_agents") or ())}
             if aid not in targets:
+                return
+            src_kind = str(ev.get("source_event_kind") or "")
+            if src_kind in ("world.room_updated", "world.agent_updated"):
+                ev_ver = int(ev.get("version") or ev.get("world_seq") or 0)
+                if ev_ver > 0:
+                    self.world.advance_watermark(aid, ev_ver)
                 return
         else:
             if actor and actor != aid and (place is None or place not in self.places):
@@ -1681,16 +1686,20 @@ class _LifeTreeMixin:
                 folder = getattr(place_obj, "folder", None)
                 files = data.get("files") if isinstance(data.get("files"), list) else []
                 if folder is not None and files:
-                    world.record_folder_files(
+                    res = world.record_folder_files(
                         place,
                         folder,
                         [str(f) for f in files],
                         git_info=data.get("git") if isinstance(data.get("git"), dict) else None,
                         actor=actor or self.identity.id,
                     )
+                    if isinstance(res, dict) and res.get("ok"):
+                        ver = int(res.get("world_version") or res.get("version") or world.version or 0)
+                        if ver > 0:
+                            world.advance_watermark(self.identity.id, ver)
             elif kind == "asp.outcome" and entry.get("verb") == "folder.check" and place:
                 end = str(entry.get("end") or "")
-                world.record_quality_check(
+                res = world.record_quality_check(
                     place,
                     status="pass" if end == "done" else "fail",
                     summary=str(data.get("output") or end or "")[-240:],
@@ -1700,6 +1709,10 @@ class _LifeTreeMixin:
                     board_id=data.get("board_id"),
                     target_item=data.get("target_item"),
                 )
+                if isinstance(res, dict) and res.get("ok"):
+                    ver = int(res.get("world_version") or res.get("version") or world.version or 0)
+                    if ver > 0:
+                        world.advance_watermark(self.identity.id, ver)
             elif kind in ("action.done", "action.failed") and place:
                 is_check_like = bool(
                     data.get("check")
@@ -1709,7 +1722,7 @@ class _LifeTreeMixin:
                     or data.get("exit_code") is not None
                 )
                 if is_check_like:
-                    world.record_quality_check(
+                    res = world.record_quality_check(
                         place,
                         status=str(data.get("status") or ("pass" if kind == "action.done" else "fail")),
                         summary=str(data.get("summary") or data.get("output") or "")[-240:],
@@ -1719,6 +1732,10 @@ class _LifeTreeMixin:
                         board_id=data.get("board_id"),
                         target_item=data.get("target_item"),
                     )
+                    if isinstance(res, dict) and res.get("ok"):
+                        ver = int(res.get("world_version") or res.get("version") or world.version or 0)
+                        if ver > 0:
+                            world.advance_watermark(self.identity.id, ver)
             elif kind == "place.connected" and place and data.get("kind") == "folder":
                 git_info = data.get("git") if isinstance(data.get("git"), dict) else None
                 world.upsert_entity(

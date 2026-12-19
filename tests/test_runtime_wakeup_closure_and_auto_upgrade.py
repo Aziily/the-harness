@@ -50,7 +50,7 @@ for _p in (
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from harness.runtime.decision.model import USAGE, ChatReply
+from harness.runtime.decision.model import USAGE, AgentChoice, ChatReply
 from harness_agent import cli as agent_cli
 from harness_agent import host as agent_host
 from harness_agent.memory.state import Identity, RETIRED
@@ -630,6 +630,165 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         self.assertNotEqual(res2["node_name"], res1["node_name"])
         self.assertTrue(res2["node_name"].startswith("reflex_world_heartbeat"), res2["node_name"])
         self.assertIsNotNone(life.tree.node(res2["node_name"]))
+
+    # ── 7. Overnight maintenance zero-spin regressions (ACP AgentChoice + memory_consolidation) ──
+
+    def test_09_acp_agent_choice_blank_maintenance_advances_cursor_updates_verdicts_and_stops_spinning(self) -> None:
+        clock = _FakeClock()
+        ident = Identity("p5b-acp-nospin")
+        ident.set_setting("daily_budget", 0.0)
+        acp_choice = AgentChoice({"model": "antigravity", "agent": "acp:antigravity"})
+        acp_close_calls = 0
+        orig_acp_close = acp_choice.close
+
+        def _track_acp_close():
+            nonlocal acp_close_calls
+            acp_close_calls += 1
+            return orig_acp_close()
+
+        acp_choice.close = _track_acp_close  # type: ignore[method-assign]
+        life = Life(
+            ident,
+            model=lambda *_a, **_k: acp_choice,
+            clock=clock,
+            orient_on_start=False,
+        )
+        life.start()
+        life.paused = False
+        self._closables.append(life)
+
+        w_probe_before = life.tree.dynamics.ensure_node("cognitive_world_probe", now=clock()).slow_weight
+        w_unhandled_before = life.tree.dynamics.ensure_node("unhandled_world", now=clock()).slow_weight
+
+        # Record 1 substantive episode + 1 silent noise episode
+        life._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "cognitive_world_probe"}),
+            [{"kind": "world.changed", "place": "repo", "scope": "world", "own": False, "data": {"topic": "diff"}}],
+            [{"event": "action", "verb": "edit_file"}],
+            has_substantive_work=True,
+            ended_silently=False,
+        )
+        clock.advance(5.0)
+        life._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "unhandled_world"}),
+            [{"kind": "world.heartbeat", "place": "ops", "scope": "world", "own": False, "data": {"level": "routine"}}],
+            [],
+            has_substantive_work=False,
+            ended_silently=True,
+        )
+        self.assertEqual(life._view(chat=MAIN, now=clock())["facts"]["settled_unmaintained_episodes"], 2)
+
+        # Advance 305s and tick: must NOT raise ValueError from AgentChoice.complete(), must advance cursor
+        # and deterministically update valuable_wakes / wasted_wakes and dynamics slow_weight.
+        clock.advance(305.0)
+        life.held.clear()
+        life._tick()
+
+        st1 = life.state_snapshot(MAIN)["maintenance"]
+        self.assertEqual(st1["blank_maintenance_runs"], 1)
+        self.assertGreaterEqual(st1["last_blank_episode_id"], 2)
+        self.assertEqual(st1["settled_unmaintained_episodes"], 0)
+        self.assertEqual(st1["valuable_wakes"], 1)
+        self.assertEqual(st1["wasted_wakes"], 1)
+        self.assertGreater(life.tree.dynamics.state_of("cognitive_world_probe").slow_weight, w_probe_before)
+        self.assertLess(life.tree.dynamics.state_of("unhandled_world").slow_weight, w_unhandled_before)
+        self.assertEqual(acp_close_calls, 0, "Shared MAIN model handle must never be closed by blank maintenance")
+
+        # Advance another 305s and tick again: blank_maintenance_runs MUST NOT spin!
+        clock.advance(305.0)
+        life.held.clear()
+        life._tick()
+        st2 = life.state_snapshot(MAIN)["maintenance"]
+        self.assertEqual(st2["blank_maintenance_runs"], 1)
+        self.assertEqual(st2["settled_unmaintained_episodes"], 0)
+
+        # Verify borrowed shared MAIN API model handle is also never closed on normal blank runs
+        life_api, _ident_api, clock_api, stub_api = self._make_life(
+            "p5b-borrowed-handle",
+            replies=[json.dumps({"wake_verdict": "valuable", "action": "none", "reason": "ok"})],
+        )
+        api_close_calls = 0
+
+        def _track_api_close():
+            nonlocal api_close_calls
+            api_close_calls += 1
+
+        stub_api.close = _track_api_close  # type: ignore[method-assign]
+        life_api._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "cognitive_world_probe"}),
+            [{"kind": "world.changed", "place": "repo", "scope": "world", "own": False, "data": {"topic": "x"}}],
+            [{"event": "action", "verb": "edit_file"}],
+            has_substantive_work=True,
+            ended_silently=False,
+        )
+        clock_api.advance(305.0)
+        life_api.paused = False
+        life_api.held.clear()
+        life_api._tick()
+        self.assertEqual(len(stub_api.calls), 1)
+        self.assertEqual(api_close_calls, 0, "Borrowed MAIN ChatModel must not be closed in _invoke_blank_model")
+
+        # Verify ACP identity with explicit review_model uses the API review_model for blank maintenance
+        review_stub = _ScriptedBlankModel([
+            json.dumps({"wake_verdict": "valuable", "target_branch": "cognitive_world_probe", "action": "none", "reason": "via_review_model"})
+        ])
+        life.review_model = lambda: review_stub
+        life._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "cognitive_world_probe"}),
+            [{"kind": "world.changed", "place": "repo", "scope": "world", "own": False, "data": {"topic": "review"}}],
+            [{"event": "action", "verb": "edit_file"}],
+            has_substantive_work=True,
+            ended_silently=False,
+        )
+        clock.advance(305.0)
+        life.held.clear()
+        life._tick()
+        self.assertEqual(len(review_stub.calls), 1)
+        self.assertEqual(life.state_snapshot(MAIN)["maintenance"]["valuable_wakes"], 2)
+
+    def test_10_memory_consolidation_clears_unconsolidated_turns_and_stops_spinning(self) -> None:
+        life, _ident, clock, _stub = self._make_life(
+            "p5b-mem-nospin",
+            replies=[json.dumps({"wake_verdict": "valuable", "action": "none", "reason": "ok"})],
+        )
+        life.paused = False
+
+        # Record a settled episode (providing objective chat_quiet_seconds after quiet_review drains)
+        # and persist 3 unconsolidated turns in learning-state.json.
+        life._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "cognitive_world_probe"}),
+            [{"kind": "world.changed", "place": "repo", "scope": "world", "own": False, "data": {"topic": "m"}}],
+            [{"event": "action", "verb": "edit_file"}],
+            has_substantive_work=True,
+            ended_silently=False,
+        )
+        with life.learning._lock:
+            life.learning.state["unconsolidated_turns"] = 3
+            life.learning._save()
+        self.assertEqual(life._view(chat=MAIN, now=clock())["facts"]["unconsolidated_turns"], 3)
+
+        # Advance past chat_quiet_seconds >= 300 -> memory_consolidation fires builtin.update_memory once
+        clock.advance(305.0)
+        self.assertGreaterEqual(life._view(chat=MAIN, now=clock())["facts"]["chat_quiet_seconds"], 300.0)
+        life.held.clear()
+        life._tick()
+
+        self.assertEqual(int(life.learning.state.get("unconsolidated_turns") or 0), 0)
+        self.assertEqual(life._view(chat=MAIN, now=clock())["facts"]["unconsolidated_turns"], 0)
+        uses_after_first = int((life.tree.node("memory_consolidation") or {}).get("uses") or 0)
+        self.assertEqual(uses_after_first, 1)
+
+        # Advance another 305s -> memory_consolidation MUST NOT re-trigger
+        clock.advance(305.0)
+        life.held.clear()
+        life._tick()
+        uses_after_second = int((life.tree.node("memory_consolidation") or {}).get("uses") or 0)
+        self.assertEqual(uses_after_second, 1)
 
 
 if __name__ == "__main__":

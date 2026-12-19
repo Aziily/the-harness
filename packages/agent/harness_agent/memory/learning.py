@@ -1145,6 +1145,12 @@ class Learning:
                 self.state["last_activity"] = now
                 self._save()
 
+    def mark_turns_consolidated(self) -> None:
+        with self._lock:
+            if int(self.state.get("unconsolidated_turns") or 0) > 0:
+                self.state["unconsolidated_turns"] = 0
+                self._save()
+
     def _memory_revision(self) -> int:
         # Asked on idle ticks: the revision file alone, not every memory entry.
         if hasattr(self.identity, "memory_revision"):

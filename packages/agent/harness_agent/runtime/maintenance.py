@@ -900,6 +900,7 @@ class MaintenanceEngine:
             "wasted_wakes": wasted_wakes,
             "context_gap_wakes": context_gap_wakes,
             "wake_value_ratio": wake_value_ratio,
+            "last_blank_episode_id": last_blank_id,
             "settled_unmaintained_episodes": int(unmaintained_eps),
             "context_gap_branches": list(st.get("context_gap_branches") or ()),
         }
@@ -1609,6 +1610,11 @@ class MaintenanceEngine:
             }
         return delete_op is not None, delete_op
 
+    def _mark_turns_consolidated(self) -> None:
+        learning = getattr(self.life, "learning", None)
+        if learning is not None and callable(getattr(learning, "mark_turns_consolidated", None)):
+            learning.mark_turns_consolidated()
+
     def run_update_memory(
         self,
         chat: str,
@@ -1636,6 +1642,7 @@ class MaintenanceEngine:
         business = [r for r in rows if int(r.get("seq") or 0) > cursor and r.get("kind") != "maintenance"]
         if proposals is None and commitment_proposals is None:
             if not business:
+                self._mark_turns_consolidated()
                 return {"ok": True, "end": "done", "status": "idle", "written": [], "cursor": cursor}
             # No explicit structured memory proposals supplied -> advance cursor cleanly without inventing facts.
             new_cursor = max(int(r["seq"]) for r in business)
@@ -1656,6 +1663,7 @@ class MaintenanceEngine:
                 source_event_seqs=[int(r["seq"]) for r in business],
                 branch=branch or "memory_consolidation",
             )
+            self._mark_turns_consolidated()
             return {"ok": True, "end": "done", "status": "scanned_no_writes", "written": [], "cursor": new_cursor}
 
         if not self.life.experience.verify_epoch(epoch_read):
@@ -2060,6 +2068,8 @@ class MaintenanceEngine:
             source_event_seqs=sorted(set(touched_seqs)) or None,
             branch=branch or "memory_consolidation",
         )
+        if not has_hard_failure:
+            self._mark_turns_consolidated()
         return {
             "ok": not has_hard_failure,
             "end": "failed" if has_hard_failure else "done",
@@ -3467,6 +3477,13 @@ class MaintenanceEngine:
         entry = contested.get(str(leaf_name))
         return isinstance(entry, dict) and entry.get("status") in ("contested", "semantic_ambiguity")
 
+    @staticmethod
+    def _is_acp_model(chat_model: Any) -> bool:
+        return (
+            getattr(chat_model, "backend", None) == "acp"
+            or getattr(chat_model, "provider", None) == "acp"
+        )
+
     def _invoke_blank_model(
         self,
         request: dict[str, Any],
@@ -3475,24 +3492,80 @@ class MaintenanceEngine:
     ) -> str:
         """Invoke the unified model in strict zero-context blank mode (zero separate judge species)."""
         if blank_runner is not None:
-            reply = blank_runner(request)
-            return str(reply or "")
-        chat_model = None
-        model_factory = getattr(self.life, "model_factory", None) or getattr(self.life, "model", None)
-        if not callable(model_factory):
-            return ""
-        if getattr(self.life, "model_factory", None) is not None and callable(getattr(self.life, "_model", None)):
             try:
-                chat_model = self.life._model(MAIN)
+                reply = blank_runner(request)
+                return str(reply or "")
             except Exception:
-                chat_model = None
-        if chat_model is None:
+                return ""
+        chat_model = None
+        owned_handle = False
+        model_factory = getattr(self.life, "model_factory", None) or getattr(self.life, "model", None)
+
+        review_model_attr = getattr(self.life, "review_model", None)
+        if review_model_attr is not None:
+            is_model_obj = any(
+                callable(getattr(review_model_attr, m, None))
+                for m in ("ask", "chat", "complete")
+            )
+            if is_model_obj:
+                chat_model = review_model_attr
+                owned_handle = False
+            elif callable(review_model_attr):
+                try:
+                    chat_model = review_model_attr()
+                    owned_handle = True
+                except Exception:
+                    chat_model = None
+                    owned_handle = False
+
+        if chat_model is None and callable(model_factory):
+            review_entry = ""
             try:
-                chat_model = model_factory("blank_evolution")
-            except TypeError:
-                chat_model = model_factory()
+                review_entry = str(self.identity.effective().get("learning.review_model") or "").strip()
+            except Exception:
+                review_entry = ""
+            if review_entry:
+                try:
+                    cand = model_factory(review_entry)
+                    if cand is not None and not self._is_acp_model(cand):
+                        chat_model = cand
+                        owned_handle = True
+                except Exception:
+                    chat_model = None
+                    owned_handle = False
+
         if chat_model is None:
+            if not callable(model_factory):
+                return ""
+            if getattr(self.life, "model_factory", None) is not None and callable(getattr(self.life, "_model", None)):
+                try:
+                    chat_model = self.life._model(MAIN)
+                    owned_handle = False
+                except Exception:
+                    chat_model = None
+            if chat_model is None:
+                try:
+                    chat_model = model_factory("blank_evolution")
+                    owned_handle = True
+                except TypeError:
+                    try:
+                        chat_model = model_factory()
+                        owned_handle = True
+                    except Exception:
+                        chat_model = None
+                        owned_handle = False
+                except Exception:
+                    chat_model = None
+                    owned_handle = False
+
+        if chat_model is None or self._is_acp_model(chat_model):
+            if owned_handle and chat_model is not None and hasattr(chat_model, "close") and callable(chat_model.close):
+                try:
+                    chat_model.close()
+                except Exception:
+                    pass
             return ""
+
         sys_prompt = str(request.get("system_prompt") or "")
         user_prompt = str(request.get("prompt") or "")
         try:
@@ -3525,8 +3598,10 @@ class MaintenanceEngine:
             if isinstance(reply, dict):
                 reply = reply.get("text") or reply.get("content") or ""
             return str(reply or "")
+        except Exception:
+            return ""
         finally:
-            if hasattr(chat_model, "close") and callable(chat_model.close):
+            if owned_handle and hasattr(chat_model, "close") and callable(chat_model.close):
                 try:
                     chat_model.close()
                 except Exception:
@@ -4465,9 +4540,46 @@ class MaintenanceEngine:
             ),
             "prompt": blank_ctx.get("full_rendered") or prompt,
         }
-        reply_text = self._invoke_blank_model(blank_request, blank_runner=blank_runner)
-        if max_ep_id > 0:
-            self._advance_blank_cursor(max_ep_id)
+        reply_text = ""
+        try:
+            reply_text = self._invoke_blank_model(blank_request, blank_runner=blank_runner)
+        except Exception:
+            reply_text = ""
+        finally:
+            if max_ep_id > 0:
+                self._advance_blank_cursor(max_ep_id)
+
+        if not (reply_text or "").strip():
+            now = float(self.life.clock())
+            last_fb: dict[str, Any] = {"verdict": "", "target_branch": "", "dynamics_updated": False}
+            for ep in reversed(settled):
+                if ep.get("has_substantive_work"):
+                    det_verdict = "valuable"
+                elif ep.get("was_silent") and not ep.get("has_substantive_work"):
+                    det_verdict = "wasted"
+                else:
+                    det_verdict = ""
+                if det_verdict:
+                    last_fb = self._apply_wake_verdict_feedback(
+                        verdict=det_verdict,
+                        target_branch=str(ep.get("branch") or "").strip(),
+                        context_nodes=list(ep.get("context_nodes") or ()),
+                        now=now,
+                    )
+            det_verdict_meta: dict[str, Any] = {
+                "wake_verdict": last_fb["verdict"],
+                "target_branch": last_fb["target_branch"],
+                "dynamics_updated": last_fb["dynamics_updated"],
+                **({"slow_weight": last_fb["slow_weight"]} if "slow_weight" in last_fb else {}),
+            }
+            return {
+                "solidified": False,
+                "action": "none",
+                "reason": "deterministic_verdict_no_blank_model",
+                "has_cognitive_context": False,
+                **det_verdict_meta,
+            }
+
         parsed = extract_json_object(reply_text)
         if not parsed:
             return {
