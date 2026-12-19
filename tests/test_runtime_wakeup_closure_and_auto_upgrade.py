@@ -57,7 +57,8 @@ from harness_agent.memory.state import Identity, RETIRED
 from harness_agent.places.chats import MAIN
 from harness_agent.runtime.life import Life
 from harness_agent.tree import migration
-from harness_agent.tree.reactions import SUCCESS, Tree
+from harness_agent.tree.evolution import build_blank_maintenance_prompt
+from harness_agent.tree.reactions import SUCCESS, Tree, _match_value, check_condition, holds
 from harness_agent.tree.tree_git import write_node_file
 from harness_app import terminal as app_terminal
 
@@ -522,6 +523,113 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
             life.world = orig_world
         self.assertIn("state", agent_host.api)
         self.assertIn("world", agent_host.api)
+
+    # ── 6. Real-LLM blank maintenance matching, trigger_data exposure & fallback node_name ──
+
+    def test_07_match_value_list_subset_and_scalar_membership(self) -> None:
+        # List `have` matched against list `wanted`: exact match & superset match, missing item & empty rejected
+        self.assertTrue(_match_value(["heartbeat", "routine"], ["heartbeat", "routine"]))
+        self.assertTrue(_match_value(["heartbeat", "routine", "ops"], ["heartbeat", "routine"]))
+        self.assertTrue(_match_value(("heartbeat", "routine"), ["routine"]))
+        self.assertFalse(_match_value(["heartbeat"], ["heartbeat", "routine"]))
+        self.assertFalse(_match_value(["heartbeat", "routine"], []))
+        # Nested list literal still matches via `have in wanted`
+        self.assertTrue(_match_value(["a", "b"], [["a", "b"], ["c"]]))
+        # Scalar `have` preserves original `have in wanted` semantics
+        self.assertTrue(_match_value("info", ["info", "debug"]))
+        self.assertFalse(_match_value("error", ["info", "debug"]))
+        self.assertFalse(_match_value("info", []))
+
+        cond = check_condition({"event": "world.heartbeat", "match": {"tags": ["heartbeat", "routine"]}})
+        self.assertTrue(
+            holds(cond, {"event": {"kind": "world.heartbeat", "data": {"tags": ["heartbeat", "routine", "ops"]}}})
+        )
+        self.assertFalse(
+            holds(cond, {"event": {"kind": "world.heartbeat", "data": {"tags": ["heartbeat"]}}})
+        )
+
+    def test_08_blank_maintenance_exposes_trigger_data_matches_list_tags_and_avoids_learned_node_collision(self) -> None:
+        # Prompt must instruct blank model on trigger_data scalar/list matching and required node_name
+        sample_prompt = build_blank_maintenance_prompt([], [])
+        self.assertIn("trigger_data", sample_prompt)
+        self.assertIn("contains", sample_prompt)
+        self.assertIn("node_name", sample_prompt)
+
+        replies = [
+            # Real Haiku-style pass 1: matches list `tags` directly and omits `node_name`
+            json.dumps({
+                "wake_verdict": "wasted",
+                "target_branch": "unhandled_world",
+                "action": "solidify_reflex",
+                "parent": "awake_own",
+                "when": {"event": "world.heartbeat", "match": {"tags": ["heartbeat", "routine"]}},
+                "do": {"nothing": True},
+                "about": "Ignore routine heartbeat pings",
+            }),
+            # Real Haiku-style pass 2: second distinct rule on same trigger_kind, also omitting `node_name`
+            json.dumps({
+                "wake_verdict": "wasted",
+                "target_branch": "unhandled_world",
+                "action": "solidify_reflex",
+                "parent": "awake_own",
+                "when": {"event": "world.heartbeat", "match": {"severity": "debug"}},
+                "do": {"nothing": True},
+                "about": "Ignore debug heartbeat pings",
+            }),
+        ]
+        life, _ident, clock, stub = self._make_life("p5b-haiku-fix", replies=replies)
+
+        # Episode 1 with objective trigger_data (`severity`, `level`) + `tags`
+        life._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "unhandled_world"}),
+            [{
+                "kind": "world.heartbeat",
+                "place": "ops",
+                "scope": "world",
+                "own": False,
+                "data": {"severity": "info", "level": "routine", "tags": ["heartbeat", "routine"]},
+            }],
+            [],
+            has_substantive_work=False,
+            ended_silently=True,
+        )
+        res1 = life.maintenance.maintain_from_settled_episodes(chat=MAIN)
+        self.assertTrue(res1["solidified"], f"expected solidification to succeed, got {res1}")
+        self.assertNotEqual(res1["node_name"], "learned_node")
+        self.assertTrue(res1["node_name"].startswith("reflex_world_heartbeat"), res1["node_name"])
+        self.assertTrue(res1["commit_sha"])
+        self.assertIsNotNone(life.tree.node(res1["node_name"]))
+        self.assertIsNone(life.tree.node("learned_node"))
+
+        # Verify `settled_summary` exposed `trigger_data` (`severity`/`level`) to the blank model
+        prompt1 = "\n".join(str(m.get("content") or "") for m in stub.calls[0])
+        self.assertIn("trigger_data", prompt1)
+        self.assertIn('"severity": "info"', prompt1)
+        self.assertIn('"level": "routine"', prompt1)
+
+        # Episode 2 on same trigger_kind with different `severity` -> fallback name must not collide
+        clock.advance(10.0)
+        life._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "unhandled_world"}),
+            [{
+                "kind": "world.heartbeat",
+                "place": "ops",
+                "scope": "world",
+                "own": False,
+                "data": {"severity": "debug", "tags": ["heartbeat", "debug"]},
+            }],
+            [],
+            has_substantive_work=False,
+            ended_silently=True,
+        )
+        res2 = life.maintenance.maintain_from_settled_episodes(chat=MAIN)
+        self.assertTrue(res2["solidified"], f"second omitted-name solidification failed: {res2}")
+        self.assertNotEqual(res2["node_name"], "learned_node")
+        self.assertNotEqual(res2["node_name"], res1["node_name"])
+        self.assertTrue(res2["node_name"].startswith("reflex_world_heartbeat"), res2["node_name"])
+        self.assertIsNotNone(life.tree.node(res2["node_name"]))
 
 
 if __name__ == "__main__":

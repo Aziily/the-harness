@@ -485,6 +485,8 @@ def _value(obj: Any, path: str) -> Any:
 
 def _match_value(have: Any, wanted: Any) -> bool:
     if isinstance(wanted, list):
+        if isinstance(have, (list, tuple, set)):
+            return bool(wanted) and (have in wanted or all(item in have for item in wanted))
         return have in wanted
     if isinstance(wanted, dict):
         if not wanted:

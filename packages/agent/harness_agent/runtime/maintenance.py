@@ -4416,6 +4416,7 @@ class MaintenanceEngine:
                 "trigger_provenance": ep["trigger_provenance"],
                 "trigger_tags": ep["trigger_tags"],
                 "trigger_text": ep["trigger_text"],
+                "trigger_data": ep["trigger_data"],
                 "verbs": ep["verbs"],
                 "was_silent": ep["was_silent"],
                 "has_substantive_work": ep["has_substantive_work"],
@@ -4602,18 +4603,32 @@ class MaintenanceEngine:
                     **verdict_meta,
                 }
 
-        node_name = sanitize_node_name(str(parsed.get("node_name") or ""))
-        if self.life.tree.node(node_name) is not None:
-            return {
-                "solidified": False,
-                "action": action,
-                "reason": f"duplicate_node_name:{node_name}",
-                "has_cognitive_context": False,
-                **verdict_meta,
-            }
+        when_canon = json.dumps(checked_when, sort_keys=True, ensure_ascii=False)
+        raw_node_name = str(parsed.get("node_name") or "").strip()
+        if raw_node_name:
+            node_name = sanitize_node_name(raw_node_name)
+            if self.life.tree.node(node_name) is not None:
+                return {
+                    "solidified": False,
+                    "action": action,
+                    "reason": f"duplicate_node_name:{node_name}",
+                    "has_cognitive_context": False,
+                    **verdict_meta,
+                }
+        else:
+            prefix = "reflex" if action == "solidify_reflex" else "inject"
+            kind_slug = str(latest_ep.get("trigger_kind") or "event").strip()
+            base_name = sanitize_node_name(f"{prefix}_{kind_slug}")
+            node_name = base_name
+            if self.life.tree.node(node_name) is not None:
+                suffix = sha256(f"{parent}|{when_canon}")[:6]
+                node_name = sanitize_node_name(f"{base_name[:57]}_{suffix}")
+                seq_idx = 2
+                while self.life.tree.node(node_name) is not None:
+                    node_name = sanitize_node_name(f"{base_name[:54]}_{suffix}_{seq_idx}")
+                    seq_idx += 1
 
         # Deduplicate identical (parent, when) among existing soft nodes.
-        when_canon = json.dumps(checked_when, sort_keys=True, ensure_ascii=False)
         for existing in nodes:
             if (
                 isinstance(existing, dict)
