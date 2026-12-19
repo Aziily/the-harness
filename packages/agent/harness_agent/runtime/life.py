@@ -2773,6 +2773,19 @@ class Life(
             if demoted:
                 self.chats.record(chat, "learned", kind="reaction", name=taken["node"], evidence="demoted")
             return ok
+        elif "body" in answer:
+            body_hook = self.hooks.get("body")
+            if body_hook is not None:
+                try:
+                    body_hook(chat, dict(answer["body"]), event, taken)
+                except Exception:
+                    pass
+            ctx_cseqs = tick_ctx.get("consume_seqs") if isinstance(tick_ctx, dict) else None
+            pop_seqs = ctx_cseqs or ([event["seq"]] if isinstance(event, dict) and event.get("seq") is not None else [])
+            if pop_seqs:
+                self._pop_waiting_seqs(chat, set(pop_seqs))
+            self.tree.counted(taken["node"], True)
+            return True
         else:
             if answer.get("nothing"):
                 ctx_cseqs = tick_ctx.get("consume_seqs") if isinstance(tick_ctx, dict) else None

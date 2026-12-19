@@ -31,6 +31,7 @@ RECOVERABLE_JSON_FILES = (
     "intentions.json",
     "norms.json",
     "tree-stats.json",
+    "tree-dynamics.json",
     "places.json",
     "calendar.json",
     "approvals.json",

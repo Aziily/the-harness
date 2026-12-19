@@ -39,10 +39,16 @@ from typing import Any, Callable, Iterable
 
 from harness.sdk import Reflexes, atomic_write
 from harness_agent.memory.state import read
+from harness_agent.tree.dynamics import (
+    DYNAMICS_FILENAME,
+    HYSTERESIS_MARGIN,
+    CognitiveDynamics,
+)
 from harness_agent.tree.tree_git import (
     CANONICAL_CONTROL_NODES,
     FORMAT,
     SEED_NODE_NAMES,
+    SELECTOR_SELECTIONS,
     T_MIN_HARD_NODES,
     TreeGitRepo,
     _canonical_node_payload,
@@ -64,7 +70,8 @@ STATUSES = (SUCCESS, FAILURE, RUNNING)
 NODE_KINDS = ("selector", "sequence", "parallel", "leaf")
 PARALLEL_POLICIES = ("collect", "all", "any")
 INVARIANTS = ("hard", "soft")
-ANSWERS = ("skill", "inject", "wake", "stop", "remind", "nothing")
+ANSWERS = ("skill", "inject", "wake", "stop", "remind", "body", "nothing")
+BODY_FRAME_FIELDS = frozenset({"mood", "activity", "gesture", "note"})
 NOTIFY_KINDS = ("approval", "limit", "failed", "login")
 EVIDENCE = ("builtin", "owner", "proposed", "own_test", "replayed", "effective")
 EVIDENCE_RANK = {"proposed": 0, "own_test": 1, "replayed": 2, "effective": 3}
@@ -328,6 +335,13 @@ def check_condition(condition, depth=0) -> dict:
         if not isinstance(ends, list) or not ends or not set(ends) <= {"done", "refused", "failed", "cancelled", "unknown"}:
             raise ValueError("outcome lists ends: done, refused, failed, cancelled, unknown")
         return dict(condition)
+    if "drive_gte" in keys:
+        if keys != {"drive_gte"}:
+            raise ValueError("a drive_gte condition is {'drive_gte': number}")
+        val = condition["drive_gte"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError("drive_gte must be a number")
+        return {"drive_gte": float(val)}
     if "fact" in keys:
         path = condition["fact"]
         if not isinstance(path, str) or not path.strip():
@@ -344,15 +358,15 @@ def check_condition(condition, depth=0) -> dict:
 
 
 def check_answer(answer):
-    """Validate an action leaf answer: skill, inject, wake, stop(+remind), remind, or nothing."""
+    """Validate an action leaf answer: skill, inject, wake, stop(+remind), remind, body, or nothing."""
     if answer is None:
         return None
     if not isinstance(answer, dict) or not answer:
-        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, or nothing")
+        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, body, or nothing")
     kinds = set(answer) - {"args", "notify"}
-    valid = ({"skill"}, {"inject"}, {"wake"}, {"stop"}, {"stop", "remind"}, {"remind"}, {"nothing"})
+    valid = ({"skill"}, {"inject"}, {"wake"}, {"stop"}, {"stop", "remind"}, {"remind"}, {"body"}, {"nothing"})
     if kinds not in valid or ("args" in answer and kinds != {"skill"}):
-        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, or nothing "
+        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, body, or nothing "
                          "(stopping may come with a reminder)")
     if "notify" in answer and answer["notify"] not in NOTIFY_KINDS:
         raise ValueError(f"notify is one of {', '.join(NOTIFY_KINDS)}")
@@ -418,6 +432,28 @@ def check_answer(answer):
             pass
         else:
             raise ValueError("stop is true, 'chat', 'all', {'place_kind': ...} or {'place': ...}")
+    if "body" in answer:
+        body = answer["body"]
+        if not isinstance(body, dict) or not body:
+            raise ValueError("body must be a nonempty object with mood, activity, gesture, or note")
+        unknown_body = set(body) - BODY_FRAME_FIELDS
+        if unknown_body:
+            raise ValueError(
+                f"unknown body key(s): {', '.join(sorted(unknown_body))} "
+                f"(allowed: {', '.join(sorted(BODY_FRAME_FIELDS))})"
+            )
+        cleaned_body: dict[str, str] = {}
+        for k, v in body.items():
+            if v is None:
+                continue
+            if not isinstance(v, str):
+                raise ValueError(f"body.{k} must be a string")
+            s = v.strip()
+            if s:
+                cleaned_body[k] = s
+        if not cleaned_body:
+            raise ValueError("body must specify at least one nonempty field from mood, activity, gesture, or note")
+        return {**answer, "body": cleaned_body}
     return dict(answer)
 
 
@@ -582,6 +618,18 @@ def holds(condition: dict, view: dict) -> bool:
         if condition.get("verb") and event.get("verb") != condition["verb"]:
             return False
         return not condition.get("place") or event.get("place") == condition["place"]
+    if "drive_gte" in condition:
+        threshold = float(condition["drive_gte"])
+        dyn = view.get("_dynamics") or view.get("dynamics")
+        node_ref = view.get("_node")
+        if dyn is not None and node_ref is not None:
+            now_val = float(view.get("now") if view.get("now") is not None else time.time())
+            loops = view.get("loops") or ()
+            return dyn.effective_drive(node_ref, now=now_val, loops=loops) >= threshold
+        facts = view.get("facts") or {}
+        if "drive" in facts and isinstance(facts["drive"], (int, float)):
+            return float(facts["drive"]) >= threshold
+        return 1.0 >= threshold
     if "fact" in condition:
         facts = view.get("facts") or {}
         path = condition["fact"]
@@ -717,6 +765,17 @@ def holds_tri(
         return None if res is None else (not res)
     if "event" in condition or "action" in condition or "outcome" in condition:
         return holds(condition, view)
+    if "drive_gte" in condition:
+        dyn = view.get("_dynamics") or view.get("dynamics")
+        node_ref = view.get("_node")
+        if dyn is not None and node_ref is not None:
+            return holds(condition, view)
+        facts = view.get("facts")
+        if isinstance(facts, dict) and isinstance(facts.get("drive"), (int, float)):
+            return float(facts["drive"]) >= float(condition["drive_gte"])
+        if missing_out is not None:
+            missing_out.add("drive_gte")
+        return None
     if "fact" in condition:
         facts = view.get("facts")
         path = condition["fact"]
@@ -800,7 +859,7 @@ def is_situation(condition: dict) -> bool:
         return all(is_situation(part) for part in (condition.get("all") or condition.get("any") or ()))
     if "not" in condition:
         return is_situation(condition["not"])
-    return "fact" in condition or "action" in condition
+    return "fact" in condition or "action" in condition or "drive_gte" in condition
 
 
 def is_event_driven(condition: dict) -> bool:
@@ -996,6 +1055,8 @@ def condition_is_narrowed(condition: Any) -> bool:
     if "outcome" in condition:
         ends = condition.get("outcome")
         return isinstance(ends, list) and bool(ends)
+    if "drive_gte" in condition:
+        return isinstance(condition.get("drive_gte"), (int, float)) and not isinstance(condition.get("drive_gte"), bool)
     if "fact" in condition:
         return isinstance(condition.get("fact"), str) and bool(condition["fact"].strip())
     return False
@@ -1274,6 +1335,8 @@ def _condition_specificity(condition: Any) -> int:
         if condition.get("place"):
             score += 2
         return score
+    if "drive_gte" in condition:
+        return 2
     if "fact" in condition:
         return 2
     return 0
@@ -2080,6 +2143,17 @@ def validate_tree_invariants(
             raise ValueError(f"node {name!r} has invalid kind {kind!r}")
         if kind == "parallel" and node.get("policy", "collect") not in PARALLEL_POLICIES:
             raise ValueError(f"parallel node {name!r} has invalid policy {node.get('policy')!r}")
+        raw_sel = node.get("selection")
+        if raw_sel is not None:
+            clean_sel = str(raw_sel).strip().lower()
+            if clean_sel not in SELECTOR_SELECTIONS:
+                raise ValueError(f"node {name!r} has invalid selection {raw_sel!r}")
+            if clean_sel != "ordered" and kind != "selector":
+                raise ValueError(f"non-selector node {name!r} cannot set selection={raw_sel!r}")
+            if clean_sel == "modulated" and node.get("invariant") == "hard":
+                raise ValueError(
+                    f"hard invariant selector {name!r} cannot use selection='modulated'"
+                )
         check_condition(node.get("when"))
         check_answer(node.get("do"))
         if node.get("decorator") is not None:
@@ -2115,6 +2189,10 @@ def validate_tree_invariants(
         if actual.get("stage") is not None and str(actual.get("stage") or "").strip().lower() != "active":
             raise ValueError(
                 f"hard kernel node {hard_name!r} cannot have non-active stage {actual.get('stage')!r}"
+            )
+        if actual.get("selection") is not None and str(actual.get("selection") or "").strip().lower() != "ordered":
+            raise ValueError(
+                f"hard kernel node {hard_name!r} cannot have non-ordered selection {actual.get('selection')!r}"
             )
         if authority in ("git", "own") and not actual.get("enabled", True):
             raise ValueError(f"hard kernel node {hard_name!r} cannot be disabled under {authority!r} gate")
@@ -2169,10 +2247,281 @@ class TickResult:
     halted: list[str] = field(default_factory=list)
     lit_paths: list[list[str]] = field(default_factory=list)
     next_cooldown_at: float | None = None
+    body_frame: dict[str, Any] | None = None
+    modulated_scores: dict[str, float] = field(default_factory=dict)
 
     @property
     def primary(self) -> dict[str, Any] | None:
         return self.taken[0] if self.taken else None
+
+
+def _condition_has_drive_gte(cond: Any) -> bool:
+    if not isinstance(cond, dict):
+        return False
+    if "drive_gte" in cond:
+        return True
+    for key in ("all", "any"):
+        sub = cond.get(key)
+        if isinstance(sub, list) and any(_condition_has_drive_gte(c) for c in sub):
+            return True
+    if isinstance(cond.get("not"), dict):
+        return _condition_has_drive_gte(cond["not"])
+    return False
+
+
+def _extract_drive_thresholds(cond: Any) -> tuple[float, ...]:
+    if not isinstance(cond, dict):
+        return ()
+    out: list[float] = []
+    if "drive_gte" in cond:
+        val = cond["drive_gte"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out.append(float(val))
+    for key in ("all", "any"):
+        sub = cond.get(key)
+        if isinstance(sub, list):
+            for c in sub:
+                out.extend(_extract_drive_thresholds(c))
+    # Do not extract under `not` since `not drive_gte` flips downward rather than upward
+    return tuple(out)
+
+
+def _extract_required_events(cond: Any) -> frozenset[str] | None:
+    """Return exact set of `event.kind` values required by `cond`, or None if wildcard/non-event."""
+    if not isinstance(cond, dict) or not cond:
+        return None
+    if "event" in cond:
+        kinds = cond["event"]
+        if kinds == "*":
+            return None
+        if isinstance(kinds, str):
+            return frozenset({kinds})
+        if isinstance(kinds, list):
+            if "*" in kinds:
+                return None
+            return frozenset(str(k) for k in kinds)
+        return None
+    if "outcome" in cond:
+        return frozenset({"asp.outcome"})
+    if "all" in cond and isinstance(cond["all"], list):
+        narrowed: frozenset[str] | None = None
+        for sub in cond["all"]:
+            sk = _extract_required_events(sub)
+            if sk is not None:
+                narrowed = sk if narrowed is None else (narrowed & sk)
+        return narrowed
+    if "any" in cond and isinstance(cond["any"], list) and cond["any"]:
+        union: set[str] = set()
+        for sub in cond["any"]:
+            sk = _extract_required_events(sub)
+            if sk is None:
+                return None
+            union.update(sk)
+        return frozenset(union)
+    return None
+
+
+def _extract_required_places(cond: Any) -> frozenset[str] | None:
+    """Return exact set of `event.place` values required by `cond`, or None if unconstrained."""
+    if not isinstance(cond, dict) or not cond:
+        return None
+    if "event" in cond or "outcome" in cond:
+        pl = cond.get("place")
+        if isinstance(pl, str) and pl:
+            return frozenset({pl})
+        return None
+    if "all" in cond and isinstance(cond["all"], list):
+        narrowed: frozenset[str] | None = None
+        for sub in cond["all"]:
+            sp = _extract_required_places(sub)
+            if sp is not None:
+                narrowed = sp if narrowed is None else (narrowed & sp)
+        return narrowed
+    if "any" in cond and isinstance(cond["any"], list) and cond["any"]:
+        union: set[str] = set()
+        for sub in cond["any"]:
+            sp = _extract_required_places(sub)
+            if sp is None:
+                return None
+            union.update(sp)
+        return frozenset(union)
+    return None
+
+
+def _extract_required_actions(cond: Any) -> frozenset[str] | None:
+    """Return exact set of `action` verbs required by `cond`, or None if unconstrained."""
+    if not isinstance(cond, dict) or not cond:
+        return None
+    if "action" in cond:
+        verbs = cond["action"]
+        if verbs == "*":
+            return None
+        if isinstance(verbs, str):
+            return frozenset({verbs})
+        if isinstance(verbs, list):
+            if "*" in verbs:
+                return None
+            return frozenset(str(v) for v in verbs)
+        return None
+    if "all" in cond and isinstance(cond["all"], list):
+        narrowed: frozenset[str] | None = None
+        for sub in cond["all"]:
+            sa = _extract_required_actions(sub)
+            if sa is not None:
+                narrowed = sa if narrowed is None else (narrowed & sa)
+        return narrowed
+    if "any" in cond and isinstance(cond["any"], list) and cond["any"]:
+        union: set[str] = set()
+        for sub in cond["any"]:
+            sa = _extract_required_actions(sub)
+            if sa is None:
+                return None
+            union.update(sa)
+        return frozenset(union)
+    return None
+
+
+class _SignalIndex:
+    """Value-bucketed child index per parent node for O(K_match) signal dispatch.
+
+    Provably equivalent to linear child scanning: nodes with `inverter` or `force_success`
+    decorators are always retained as wildcards, and parents fall back to full ordered
+    children whenever `running` is non-empty so standard BT preemption/halting is preserved.
+    """
+
+    def __init__(
+        self,
+        children_map: dict[str | None, list[dict[str, Any]]],
+        by_name: dict[str, dict[str, Any]],
+    ) -> None:
+        self.all_children: dict[str, list[dict[str, Any]]] = {}
+        self.event_buckets: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        self.event_wildcards: dict[str, list[dict[str, Any]]] = {}
+        self.req_places: dict[str, frozenset[str]] = {}
+        self.req_actions: dict[str, frozenset[str]] = {}
+        self.has_drive_gte: dict[str, bool] = {}
+        self.threshold_nodes: list[tuple[dict[str, Any], tuple[float, ...]]] = []
+        self.modulated_selectors: list[dict[str, Any]] = []
+
+        for name, node in by_name.items():
+            when = node.get("when")
+            has_dg = _condition_has_drive_gte(when)
+            self.has_drive_gte[name] = has_dg
+            enabled = bool(node.get("enabled", True))
+            stage_active = (
+                node.get("invariant") == "hard"
+                or str(node.get("stage") or "active").strip().lower() not in ("proposed", "shadow")
+            )
+            if enabled and stage_active:
+                if has_dg:
+                    ths = _extract_drive_thresholds(when)
+                    if ths:
+                        self.threshold_nodes.append((node, ths))
+                kind = _infer_kind(node, bool(children_map.get(name)))
+                if (
+                    kind == "selector"
+                    and node.get("invariant") != "hard"
+                    and str(node.get("selection") or "ordered").strip().lower() == "modulated"
+                ):
+                    self.modulated_selectors.append(node)
+
+        for parent, kids in children_map.items():
+            if parent is None:
+                continue
+            self.all_children[parent] = list(kids)
+            buckets: dict[str, list[dict[str, Any]]] = {}
+            wilds: list[dict[str, Any]] = []
+            for child in kids:
+                cname = child["name"]
+                if not child.get("enabled", True):
+                    continue
+                if child.get("invariant") != "hard" and str(child.get("stage") or "active").strip().lower() in ("proposed", "shadow"):
+                    continue
+                dec = child.get("decorator") if isinstance(child.get("decorator"), dict) else {}
+                if dec.get("inverter") or dec.get("force_success"):
+                    wilds.append(child)
+                    continue
+                when = child.get("when")
+                req_ev = _extract_required_events(when)
+                req_pl = _extract_required_places(when)
+                req_act = _extract_required_actions(when)
+                if req_pl is not None:
+                    self.req_places[cname] = req_pl
+                if req_act is not None:
+                    self.req_actions[cname] = req_act
+                if req_ev is None:
+                    wilds.append(child)
+                else:
+                    for k in req_ev:
+                        buckets.setdefault(k, []).append(child)
+            self.event_buckets[parent] = buckets
+            self.event_wildcards[parent] = wilds
+
+    def candidate_children(
+        self,
+        parent: str,
+        view: dict,
+        *,
+        running: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        all_kids = self.all_children.get(parent)
+        if not all_kids:
+            return []
+        if running:
+            return list(all_kids)
+
+        buckets = self.event_buckets.get(parent)
+        wilds = self.event_wildcards.get(parent, ())
+        event = view.get("event") if isinstance(view, dict) else None
+        ev_kind = event.get("kind") if isinstance(event, dict) else None
+        ev_place = event.get("place") if isinstance(event, dict) else None
+
+        if not buckets:
+            candidates = list(wilds)
+        elif ev_kind is None:
+            candidates = list(wilds)
+        else:
+            matched = buckets.get(str(ev_kind))
+            if not matched:
+                candidates = list(wilds)
+            elif not wilds:
+                candidates = list(matched)
+            else:
+                candidates = list(matched) + list(wilds)
+                candidates.sort(key=_sort_key)
+
+        if not candidates:
+            return []
+
+        act = view.get("action") if isinstance(view, dict) else None
+        if act is None and isinstance(view, dict):
+            facts = view.get("facts")
+            if isinstance(facts, dict):
+                act = facts.get("action")
+        act_verbs: set[str] | None = None
+        if isinstance(act, dict):
+            act_verbs = {
+                v for v in (act.get("name"), act.get("verb"), act.get("tool"))
+                if isinstance(v, str) and v
+            }
+            aliases = act.get("aliases")
+            if isinstance(aliases, (list, tuple, set)):
+                for a in aliases:
+                    if isinstance(a, str) and a:
+                        act_verbs.add(a)
+
+        out: list[dict[str, Any]] = []
+        for child in candidates:
+            cname = child["name"]
+            rpl = self.req_places.get(cname)
+            if rpl is not None and ev_place not in rpl:
+                continue
+            ract = self.req_actions.get(cname)
+            if ract is not None:
+                if act_verbs is None or ract.isdisjoint(act_verbs):
+                    continue
+            out.append(child)
+        return out
 
 
 class Tree:
@@ -2183,6 +2532,7 @@ class Tree:
         self.identity = identity
         self.repo_dir: Path = identity.directory / "tree"
         self.stats_path: Path = identity.directory / "tree-stats.json"
+        self.dynamics_path: Path = identity.directory / DYNAMICS_FILENAME
         self.legacy_path: Path = identity.directory / "reactions.json"
         self.path: Path = self.repo_dir / "manifest.json"
         self._lock = threading.RLock()
@@ -2196,6 +2546,7 @@ class Tree:
         self._stats_fingerprint: tuple[bool, int, int, str] | None = None
         self.lit: list[str] = []
         self.git = TreeGitRepo(self.repo_dir)
+        self.dynamics = CognitiveDynamics(path=self.dynamics_path)
 
         with tree_migration_lock(identity.directory):
             with self._lock:
@@ -2224,6 +2575,7 @@ class Tree:
             clone.identity = self.identity
             clone.repo_dir = self.repo_dir
             clone.stats_path = self.stats_path
+            clone.dynamics_path = self.dynamics_path
             clone.legacy_path = self.legacy_path
             clone.path = self.path
             clone._lock = threading.RLock()
@@ -2237,6 +2589,7 @@ class Tree:
             clone._stats_fingerprint = None
             clone.lit = []
             clone.git = None
+            clone.dynamics = self.dynamics.clone_memory()
             clone._in_memory = True
             clone._manifest = deepcopy(self._manifest)
             clone._stats = deepcopy(self._stats)
@@ -2401,6 +2754,20 @@ class Tree:
             row["stage"] = clean_stage
         else:
             row["stage"] = "active"
+        raw_sel_val = raw_node.get("selection")
+        if raw_sel_val is not None:
+            clean_sel = str(raw_sel_val).strip().lower()
+            if clean_sel not in SELECTOR_SELECTIONS:
+                raise ValueError(f"node {row['name']!r} has invalid selection {raw_sel_val!r}")
+            if clean_sel != "ordered" and row.get("kind") != "selector":
+                raise ValueError(f"non-selector node {row['name']!r} cannot have selection={raw_sel_val!r}")
+            if (row.get("invariant") == "hard" or row.get("name") in T_MIN_HARD_NODES) and clean_sel == "modulated":
+                raise ValueError(
+                    f"hard invariant selector {row['name']!r} cannot use selection='modulated'"
+                )
+            row["selection"] = clean_sel
+        elif row.get("kind") == "selector":
+            row["selection"] = "ordered"
         if st.get("promoted_from"):
             row["promoted_from"] = st["promoted_from"]
         if st.get("promoted_by"):
@@ -2568,6 +2935,8 @@ class Tree:
                     self._cooldowns = {}
                     self._stats = self._load_stats()
                     reloaded_stats = True
+                if hasattr(self, "dynamics") and self.dynamics is not None:
+                    self.dynamics.reload_if_changed()
                 manifest, raw_nodes = load_nodes_from_dir(self.repo_dir)
                 for nname, nraw in raw_nodes.items():
                     if nraw.get("stage") is not None:
@@ -2580,6 +2949,20 @@ class Tree:
                             raise ValueError(
                                 f"hard invariant node {nname!r} on disk has forbidden non-active stage "
                                 f"{nraw.get('stage')!r}"
+                            )
+                    if nraw.get("selection") is not None:
+                        clean_sel = str(nraw.get("selection")).strip().lower()
+                        if clean_sel not in SELECTOR_SELECTIONS:
+                            raise ValueError(
+                                f"node {nname!r} on disk has invalid selection {nraw.get('selection')!r}"
+                            )
+                        if clean_sel != "ordered" and nraw.get("kind") != "selector":
+                            raise ValueError(
+                                f"non-selector node {nname!r} on disk cannot set selection={nraw.get('selection')!r}"
+                            )
+                        if (nraw.get("invariant") == "hard" or nname in T_MIN_HARD_NODES) and clean_sel == "modulated":
+                            raise ValueError(
+                                f"hard invariant selector {nname!r} on disk cannot use selection='modulated'"
                             )
                 self._manifest = manifest
                 merged = [self._merge_runtime_view(n) for n in raw_nodes.values()]
@@ -3006,6 +3389,7 @@ class Tree:
             plist.sort(key=_sort_key)
         self._by_name = by_name
         self._children = children
+        self._signal_index = _SignalIndex(children, by_name)
 
         ordered = self._in_order()
         self.data["nodes"] = ordered
@@ -3253,6 +3637,89 @@ class Tree:
             if changed:
                 self._save_stats()
 
+    def candidate_children(self, parent_name: str, view: dict) -> list[dict[str, Any]]:
+        """Return value-bucketed candidate children for `parent_name` under `view`."""
+        with self._lock:
+            return self._signal_index.candidate_children(parent_name, view)
+
+    def next_flip_time(
+        self,
+        *,
+        now: float | None = None,
+        horizon_seconds: float = 7200.0,
+        loops: Iterable[Any] | None = None,
+    ) -> float | None:
+        """Unified zero-polling flip clock aggregating active cooldown expiries, exact
+        `drive_gte` threshold crossings, and modulated selector incumbent crossovers."""
+        with self._lock:
+            now_val = float(now) if now is not None else time.time()
+            horizon = max(0.0, float(horizon_seconds))
+            if horizon <= 0.0:
+                return None
+            deadline = now_val + horizon
+            loop_tuple = tuple(loops) if loops else ()
+            candidates: list[float] = []
+
+            # 1. Active cooldown expiries
+            for (nname, _scope), last_at in self._cooldowns.items():
+                node = self._by_name.get(nname)
+                if node is None or not node.get("enabled", True):
+                    continue
+                dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+                cd = dec.get("cooldown")
+                if not cd:
+                    continue
+                exp = float(last_at) + float(cd)
+                if now_val < exp <= deadline:
+                    candidates.append(exp)
+
+            # 2. Exact Rolle threshold crossings for enabled `drive_gte` nodes
+            for node, thresholds in self._signal_index.threshold_nodes:
+                for th in thresholds:
+                    t_cross = self.dynamics.next_threshold_crossing(
+                        node,
+                        threshold=th,
+                        now=now_val,
+                        loops=loop_tuple,
+                        horizon_seconds=horizon,
+                    )
+                    if t_cross is not None and now_val < t_cross <= deadline:
+                        candidates.append(t_cross)
+
+            # 3. Exact Rolle crossovers for enabled modulated soft selectors
+            for sel in self._signal_index.modulated_selectors:
+                kids = [
+                    c for c in self._children.get(sel["name"], ())
+                    if c.get("enabled", True)
+                    and (
+                        c.get("invariant") == "hard"
+                        or str(c.get("stage") or "active").strip().lower() not in ("proposed", "shadow")
+                    )
+                ]
+                if len(kids) < 2:
+                    continue
+                inc_name = self.dynamics.get_incumbent(sel["name"])
+                inc_node = next((c for c in kids if c["name"] == inc_name), None)
+                if inc_node is None:
+                    ranked, _ = self.dynamics.rank_children(sel["name"], kids, now=now_val, loops=loop_tuple)
+                    inc_node = ranked[0] if ranked else None
+                if inc_node is None:
+                    continue
+                for ch in kids:
+                    if ch["name"] == inc_node["name"]:
+                        continue
+                    t_x = self.dynamics.next_selector_crossover(
+                        inc_node,
+                        ch,
+                        now=now_val,
+                        loops=loop_tuple,
+                        horizon_seconds=horizon,
+                    )
+                    if t_x is not None and now_val < t_x <= deadline:
+                        candidates.append(t_x)
+
+            return min(candidates) if candidates else None
+
     # ── Canonical Standard Behavior Tree Evaluator (Single-Root, Zero Dialects) ──
 
     def _eval_node(
@@ -3272,6 +3739,9 @@ class Tree:
         call_stack: set[str],
         running: set[str],
         cooldown_blocked_out: list[float] | None = None,
+        body_frames_out: list[dict[str, Any]] | None = None,
+        modulated_scores_out: dict[str, float] | None = None,
+        dynamics_dirty_out: list[bool] | None = None,
     ) -> str:
         name = node["name"]
         if not node.get("enabled", True):
@@ -3285,18 +3755,25 @@ class Tree:
         now = float(view.get("now") if view.get("now") is not None else time.time())
         scope_key = self._cooldown_scope(view, node)
 
+        def _check_when() -> bool:
+            if eval_when is not None:
+                return bool(eval_when(node, view))
+            if self._signal_index.has_drive_gte.get(name):
+                return holds(node["when"], {**view, "_dynamics": self.dynamics, "_node": node})
+            return holds(node["when"], view)
+
         # Cooldown decorator gate
         if dec.get("cooldown"):
             last_at = self._cooldowns.get((name, scope_key))
             if last_at is not None and (now - last_at) < float(dec["cooldown"]):
                 if cooldown_blocked_out is not None:
-                    cond_ok = eval_when(node, view) if eval_when is not None else holds(node["when"], view)
+                    cond_ok = _check_when()
                     if cond_ok and (accept is None or node.get("do") is None or accept(node)):
                         cooldown_blocked_out.append(last_at + float(dec["cooldown"]))
                 return FAILURE
 
         # Guard (`when`) condition evaluation
-        cond_ok = eval_when(node, view) if eval_when is not None else holds(node["when"], view)
+        cond_ok = _check_when()
         if not cond_ok:
             self._halt_subtree(name, halted_out, running, on_halt)
             status = FAILURE
@@ -3317,6 +3794,8 @@ class Tree:
                     eval_when=eval_when, record_use=record_use, taken_out=taken_out,
                     contexts_out=contexts_out, halted_out=halted_out, lit_out=lit_out,
                     call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
+                    body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
+                    dynamics_dirty_out=dynamics_dirty_out,
                 )
             finally:
                 call_stack.discard(target_name)
@@ -3330,13 +3809,20 @@ class Tree:
         for _attempt in range(max_attempts):
             if kind == "parallel" and kids:
                 policy = str(node.get("policy") or "collect").lower()
+                eval_kids = (
+                    self._signal_index.candidate_children(name, view, running=running)
+                    if (policy == "collect" and eval_when is None)
+                    else kids
+                )
                 child_statuses: list[str] = []
-                for ch in kids:
+                for ch in eval_kids:
                     st = self._eval_node(
                         ch, view, executor=executor, on_halt=on_halt, accept=accept,
                         eval_when=eval_when, record_use=record_use, taken_out=taken_out,
                         contexts_out=contexts_out, halted_out=halted_out, lit_out=lit_out,
                         call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
+                        body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
+                        dynamics_dirty_out=dynamics_dirty_out,
                     )
                     child_statuses.append(st)
                 if policy == "all":
@@ -3368,6 +3854,8 @@ class Tree:
                         eval_when=eval_when, record_use=record_use, taken_out=taken_out,
                         contexts_out=contexts_out, halted_out=halted_out, lit_out=lit_out,
                         call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
+                        body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
+                        dynamics_dirty_out=dynamics_dirty_out,
                     )
                     if st != SUCCESS:
                         for rest in kids[idx + 1:]:
@@ -3376,15 +3864,35 @@ class Tree:
                         break
             elif kind == "selector" and kids:
                 status = FAILURE
-                for idx, ch in enumerate(kids):
+                cand_kids = (
+                    list(kids)
+                    if eval_when is not None
+                    else self._signal_index.candidate_children(name, view, running=running)
+                )
+                is_modulated = (
+                    node.get("invariant") != "hard"
+                    and str(node.get("selection") or "ordered").strip().lower() == "modulated"
+                )
+                if is_modulated and cand_kids:
+                    loops = view.get("loops") if isinstance(view.get("loops"), (list, tuple)) else ()
+                    cand_kids, scores = self.dynamics.rank_children(name, cand_kids, now=now, loops=loops)
+                    if modulated_scores_out is not None:
+                        modulated_scores_out.update(scores)
+                for idx, ch in enumerate(cand_kids):
                     st = self._eval_node(
                         ch, view, executor=executor, on_halt=on_halt, accept=accept,
                         eval_when=eval_when, record_use=record_use, taken_out=taken_out,
                         contexts_out=contexts_out, halted_out=halted_out, lit_out=lit_out,
                         call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
+                        body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
+                        dynamics_dirty_out=dynamics_dirty_out,
                     )
                     if st in (SUCCESS, RUNNING):
-                        for rest in kids[idx + 1:]:
+                        if is_modulated and record_use:
+                            self.dynamics.set_incumbent(name, ch["name"], now=now, persist=False)
+                            if dynamics_dirty_out is not None:
+                                dynamics_dirty_out.append(True)
+                        for rest in cand_kids[idx + 1:]:
                             self._halt_subtree(rest["name"], halted_out, running, on_halt)
                         status = st
                         break
@@ -3392,6 +3900,7 @@ class Tree:
                     status = self._exec_leaf(
                         node, view, executor=executor, accept=accept, record_use=record_use,
                         taken_out=taken_out, contexts_out=contexts_out, lit_out=lit_out, running=running,
+                        body_frames_out=body_frames_out, dynamics_dirty_out=dynamics_dirty_out,
                     )
             else:
                 if node.get("do") is None:
@@ -3403,6 +3912,7 @@ class Tree:
                     status = self._exec_leaf(
                         node, view, executor=executor, accept=accept, record_use=record_use,
                         taken_out=taken_out, contexts_out=contexts_out, lit_out=lit_out, running=running,
+                        body_frames_out=body_frames_out, dynamics_dirty_out=dynamics_dirty_out,
                     )
 
             if status != FAILURE:
@@ -3443,6 +3953,8 @@ class Tree:
         contexts_out: list[dict[str, Any]],
         lit_out: list[list[str]],
         running: set[str],
+        body_frames_out: list[dict[str, Any]] | None = None,
+        dynamics_dirty_out: list[bool] | None = None,
     ) -> str:
         if accept is not None and not accept(node):
             return FAILURE
@@ -3483,6 +3995,17 @@ class Tree:
                 node["uses"] = st["uses"]
                 node["last"] = now
                 self.lit = list(path)
+                if node.get("invariant") != "hard":
+                    self.dynamics.record_activation(node["name"], now=now, persist=False)
+                    if dynamics_dirty_out is not None:
+                        dynamics_dirty_out.append(True)
+            if "body" in answer and body_frames_out is not None:
+                body_frames_out.append({
+                    "node": node["name"],
+                    "path": path,
+                    "at": now,
+                    **deepcopy(answer["body"]),
+                })
             taken_out.append({
                 "node": node["name"],
                 "answer": deepcopy(answer),
@@ -3510,7 +4033,8 @@ class Tree:
 
         Zero custom traversal dialects: `root` (`Parallel[collect]`) runs `safety`, context
         `inject` subtrees, and `dispatch` (`Selector`) under pure textbook BT semantics.
-        Telemetry writes go strictly to `tree-stats.json`, keeping `<identity>/tree` Git clean.
+        Telemetry writes go strictly to `tree-stats.json` and `tree-dynamics.json`, keeping
+        `<identity>/tree` Git clean.
         """
         with self._lock:
             res = TickResult()
@@ -3519,6 +4043,8 @@ class Tree:
             if root is None:
                 return res
             cooldown_blocked: list[float] = []
+            body_frames: list[dict[str, Any]] = []
+            dynamics_dirty: list[bool] = []
             res.status = self._eval_node(
                 root,
                 view,
@@ -3534,11 +4060,19 @@ class Tree:
                 call_stack=set(),
                 running=self._running if record_use else self._running.copy(),
                 cooldown_blocked_out=cooldown_blocked,
+                body_frames_out=body_frames,
+                modulated_scores_out=res.modulated_scores,
+                dynamics_dirty_out=dynamics_dirty,
             )
             if cooldown_blocked:
                 res.next_cooldown_at = min(cooldown_blocked)
+            if body_frames:
+                res.body_frame = body_frames[-1]
             if record_use and (res.taken or res.contexts):
                 self._save_stats()
+            if record_use and dynamics_dirty and not getattr(self, "_in_memory", False):
+                now = float(view.get("now") if view.get("now") is not None else time.time())
+                self.dynamics.persist(now=now)
             return res
 
     def assemble_context(
@@ -4062,6 +4596,7 @@ class Tree:
             newly = [item for item in active if item["node"] not in held]
             held.clear()
             held.update(active_names)
+            dynamics_dirty = False
             for item in newly:
                 nname = item["node"]
                 node = self._by_name.get(nname)
@@ -4079,9 +4614,14 @@ class Tree:
                     st["last"] = now
                     node["uses"] = st["uses"]
                     node["last"] = now
+                    if node.get("invariant") != "hard":
+                        self.dynamics.record_activation(nname, now=now, persist=False)
+                        dynamics_dirty = True
                 self.lit = list(item["path"])
             if newly:
                 self._save_stats()
+            if dynamics_dirty and not getattr(self, "_in_memory", False):
+                self.dynamics.persist(now=now)
             return newly
 
     def judge_situation(self, view: dict, held: set) -> dict[str, Any] | None:
@@ -4412,6 +4952,13 @@ class Tree:
                     eff_policy = str(spec.get("policy") or "collect").strip().lower()
                     if eff_policy not in PARALLEL_POLICIES:
                         raise ValueError(f"batch ops[{idx}]: parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
+                eff_selection = None
+                if spec.get("selection") is not None:
+                    eff_selection = str(spec["selection"]).strip().lower()
+                    if eff_selection not in SELECTOR_SELECTIONS:
+                        raise ValueError(f"batch ops[{idx}]: selection must be one of {', '.join(SELECTOR_SELECTIONS)}")
+                    if eff_selection != "ordered" and eff_kind != "selector":
+                        raise ValueError(f"batch ops[{idx}]: only selector nodes may set selection={eff_selection!r}")
                 if authority == "own":
                     self._check_own_skill_and_leaf(checked_when, checked_do, kind=eff_kind, skills=skills)
                 elif skills is not None:
@@ -4432,6 +4979,8 @@ class Tree:
                     "order": eff_order,
                     "kind": eff_kind,
                     **({"policy": eff_policy} if eff_policy else {}),
+                    **({"selection": eff_selection} if eff_selection == "modulated" else {}),
+                    **({"tags": list(spec["tags"])} if isinstance(spec.get("tags"), (list, tuple)) else {}),
                     **({"decorator": checked_dec} if checked_dec else {}),
                     "invariant": "soft",
                     "enabled": True,
@@ -4464,6 +5013,13 @@ class Tree:
                     eff_policy = str(spec.get("policy") or "collect").strip().lower()
                     if eff_policy not in PARALLEL_POLICIES:
                         raise ValueError(f"batch ops[{idx}]: parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
+                eff_selection = None
+                if spec.get("selection") is not None:
+                    eff_selection = str(spec["selection"]).strip().lower()
+                    if eff_selection not in SELECTOR_SELECTIONS:
+                        raise ValueError(f"batch ops[{idx}]: selection must be one of {', '.join(SELECTOR_SELECTIONS)}")
+                    if eff_selection != "ordered" and eff_kind != "selector":
+                        raise ValueError(f"batch ops[{idx}]: only selector nodes may set selection={eff_selection!r}")
                 checked_when = check_condition(spec["when"] if spec.get("when") else {"always": True})
                 proposed[sub_name] = _canonical_node_payload({
                     "name": sub_name,
@@ -4471,6 +5027,7 @@ class Tree:
                     "order": float(tgt["order"]),
                     "kind": eff_kind,
                     **({"policy": eff_policy} if eff_policy else {}),
+                    **({"selection": eff_selection} if eff_selection == "modulated" else {}),
                     "invariant": "soft",
                     "enabled": True,
                     "about": str(spec.get("about") or "").strip() or sub_name,
@@ -4516,11 +5073,31 @@ class Tree:
                         updated["policy"] = "collect"
                     elif k != "parallel":
                         updated.pop("policy", None)
+                    if k != "selector":
+                        updated.pop("selection", None)
                 if spec.get("policy") is not None:
                     p = str(spec["policy"]).strip().lower()
                     if p not in PARALLEL_POLICIES:
                         raise ValueError(f"batch ops[{idx}]: parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
                     updated["policy"] = p
+                if spec.get("selection") is not None:
+                    sel = str(spec["selection"]).strip().lower()
+                    if sel not in SELECTOR_SELECTIONS:
+                        raise ValueError(f"batch ops[{idx}]: selection must be one of {', '.join(SELECTOR_SELECTIONS)}")
+                    if sel != "ordered" and updated.get("kind") != "selector":
+                        raise ValueError(f"batch ops[{idx}]: only selector nodes may set selection={sel!r}")
+                    if sel == "modulated" and node.get("invariant") == "hard":
+                        raise ValueError(f"batch ops[{idx}]: hard invariant selector {sub_name!r} cannot use selection='modulated'")
+                    if sel == "modulated":
+                        updated["selection"] = sel
+                    else:
+                        updated.pop("selection", None)
+                if "tags" in spec:
+                    raw_tags = spec.get("tags")
+                    if raw_tags:
+                        updated["tags"] = [str(t).strip() for t in raw_tags if str(t).strip()]
+                    else:
+                        updated.pop("tags", None)
                 if spec.get("decorator") is not None:
                     dec = check_decorator(spec["decorator"])
                     if dec:
@@ -4640,6 +5217,8 @@ class Tree:
         about=None,
         kind: str | None = None,
         policy: str | None = None,
+        selection: str | None = None,
+        tags: list[str] | tuple[str, ...] | None = None,
         decorator: dict | None = None,
         stage: str | None = None,
         l4_verified_promotion: bool = False,
@@ -4670,6 +5249,7 @@ class Tree:
                     kind=kind or "selector",
                     when=when,
                     policy=policy,
+                    selection=selection,
                     about=about or "",
                     authority=authority,
                     origin=origin,
@@ -4717,6 +5297,8 @@ class Tree:
                     about=about or "",
                     kind=eff_kind,
                     policy=policy,
+                    selection=selection,
+                    tags=tags,
                     decorator=checked_dec,
                     stage=stage,
                     authority=authority,
@@ -4746,6 +5328,8 @@ class Tree:
                     do=new_do if do is not None else None,
                     kind=kind,
                     policy=policy,
+                    selection=selection,
+                    tags=tags,
                     decorator=new_dec if decorator is not None else None,
                     stage=stage,
                     l4_verified_promotion=l4_verified_promotion,
@@ -4829,6 +5413,8 @@ class Tree:
         about: str = "",
         kind: str | None = None,
         policy: str | None = None,
+        selection: str | None = None,
+        tags: list[str] | tuple[str, ...] | None = None,
         decorator: dict | None = None,
         stage: str | None = None,
         invariant: str = "soft",
@@ -4872,6 +5458,16 @@ class Tree:
                 eff_policy = str(policy or "collect").strip().lower()
                 if eff_policy not in PARALLEL_POLICIES:
                     raise ValueError(f"parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
+            eff_selection: str | None = None
+            if selection is not None:
+                eff_selection = str(selection).strip().lower()
+                if eff_selection not in SELECTOR_SELECTIONS:
+                    raise ValueError(f"selector selection must be one of {', '.join(SELECTOR_SELECTIONS)}")
+                if eff_selection != "ordered" and eff_kind != "selector":
+                    raise ValueError(f"non-selector node {name!r} cannot set selection={selection!r}")
+                if eff_selection == "modulated" and invariant == "hard":
+                    raise ValueError(f"hard invariant selector {name!r} cannot use selection='modulated'")
+            eff_tags = [str(t).strip() for t in tags if str(t).strip()] if isinstance(tags, (list, tuple)) else None
 
             raw_parent = parent if parent is not None else under
             has_explicit_placement = (
@@ -5274,6 +5870,8 @@ class Tree:
                 "order": eff_order,
                 "kind": eff_kind,
                 **({"policy": eff_policy} if eff_policy else {}),
+                **({"selection": eff_selection} if eff_selection == "modulated" else {}),
+                **({"tags": eff_tags} if eff_tags else {}),
                 **({"decorator": dec} if dec else {}),
                 **({"stage": eff_stage} if eff_stage in ("proposed", "shadow") else {}),
                 "invariant": invariant,
@@ -5305,6 +5903,7 @@ class Tree:
         kind: str = "selector",
         when=None,
         policy: str | None = None,
+        selection: str | None = None,
         about: str = "",
         authority: str = "owner",
         origin=None,
@@ -5333,6 +5932,13 @@ class Tree:
                 eff_policy = str(policy or "collect").strip().lower()
                 if eff_policy not in PARALLEL_POLICIES:
                     raise ValueError(f"parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
+            eff_selection: str | None = None
+            if selection is not None:
+                eff_selection = str(selection).strip().lower()
+                if eff_selection not in SELECTOR_SELECTIONS:
+                    raise ValueError(f"selector selection must be one of {', '.join(SELECTOR_SELECTIONS)}")
+                if eff_selection != "ordered" and eff_kind != "selector":
+                    raise ValueError(f"wrap kind {eff_kind!r} cannot set selection={selection!r}")
             checked_when = check_condition(when if when else {"always": True})
             node_origin = dict(origin) if isinstance(origin, dict) else ({"by": "owner"} if authority == "owner" else None)
 
@@ -5342,6 +5948,7 @@ class Tree:
                 "order": float(tgt["order"]),
                 "kind": eff_kind,
                 **({"policy": eff_policy} if eff_policy else {}),
+                **({"selection": eff_selection} if eff_selection == "modulated" else {}),
                 "invariant": "soft",
                 "enabled": True,
                 "about": about or wrapper_name,
@@ -5414,12 +6021,14 @@ class Tree:
         do=None,
         kind: str | None = None,
         policy: str | None = None,
+        selection: str | None = None,
+        tags: list[str] | tuple[str, ...] | None = None,
         decorator: dict | None = None,
         stage: str | None = None,
         l4_verified_promotion: bool = False,
         authority: str = "owner",
     ) -> dict[str, Any]:
-        """Update a node's description, condition, action, composite kind, decorator, or maturation stage."""
+        """Update a node's description, condition, action, composite kind, selection, decorator, or maturation stage."""
         with self._mutation_lock(sync_disk=True):
             node = self.node(name)
             if node is None:
@@ -5429,6 +6038,10 @@ class Tree:
             if node.get("invariant") == "hard" and stage is not None and str(stage).strip().lower() != "active":
                 raise ValueError(
                     f"hard invariant node {name!r} cannot be set to non-active stage {stage!r}"
+                )
+            if node.get("invariant") == "hard" and selection is not None and str(selection).strip().lower() != "ordered":
+                raise ValueError(
+                    f"hard invariant selector {name!r} cannot use selection={selection!r}"
                 )
             updated = _canonical_node_payload(node)
             if stage is not None:
@@ -5457,11 +6070,31 @@ class Tree:
                     updated["policy"] = "collect"
                 elif k != "parallel":
                     updated.pop("policy", None)
+                if k != "selector":
+                    updated.pop("selection", None)
             if policy is not None:
                 p = str(policy).strip().lower()
                 if p not in PARALLEL_POLICIES:
                     raise ValueError(f"parallel policy must be one of {', '.join(PARALLEL_POLICIES)}")
                 updated["policy"] = p
+            if selection is not None:
+                sel = str(selection).strip().lower()
+                if sel not in SELECTOR_SELECTIONS:
+                    raise ValueError(f"selector selection must be one of {', '.join(SELECTOR_SELECTIONS)}")
+                if sel != "ordered" and updated.get("kind") != "selector":
+                    raise ValueError(f"non-selector node {name!r} cannot set selection={selection!r}")
+                if sel == "modulated" and node.get("invariant") == "hard":
+                    raise ValueError(f"hard invariant selector {name!r} cannot use selection='modulated'")
+                if sel == "modulated":
+                    updated["selection"] = sel
+                else:
+                    updated.pop("selection", None)
+            if tags is not None:
+                clean_tags = [str(t).strip() for t in tags if str(t).strip()]
+                if clean_tags:
+                    updated["tags"] = clean_tags
+                else:
+                    updated.pop("tags", None)
             if decorator is not None:
                 dec = check_decorator(decorator)
                 if dec:

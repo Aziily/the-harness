@@ -36,6 +36,7 @@ from typing import Any, Callable, cast
 from harness.sdk import atomic_write, file_lock, hidden_window_kwargs
 
 FORMAT = 8
+SELECTOR_SELECTIONS = ("ordered", "modulated")
 
 # A sentinel distinguishes normal discovery from explicit test overrides.
 _UNSET = object()
@@ -214,6 +215,16 @@ def _canonical_node_payload(node: dict[str, Any]) -> dict[str, Any]:
     }
     if out["kind"] == "parallel":
         out["policy"] = str(node.get("policy") or "collect")
+    if node.get("selection") is not None:
+        sel = str(node.get("selection")).strip().lower()
+        if sel != "ordered":
+            out["selection"] = sel
+    if node.get("tags"):
+        raw_tags = node.get("tags")
+        if isinstance(raw_tags, (list, tuple)):
+            clean_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+            if clean_tags:
+                out["tags"] = clean_tags
     if node.get("decorator"):
         out["decorator"] = deepcopy(node["decorator"])
     if node.get("origin"):

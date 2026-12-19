@@ -787,6 +787,8 @@ class PolicyCompiler:
             about=str(request.get("about") or "") if request.get("about") is not None else None,
             kind=request.get("kind"),
             policy=request.get("policy"),
+            selection=request.get("selection"),
+            tags=request.get("tags"),
             decorator=request.get("decorator"),
             ops=request.get("ops"),
             skills=skills,
