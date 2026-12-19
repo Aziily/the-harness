@@ -649,6 +649,12 @@ class MaintenanceEngine:
             for k, v in list(raw_leaf_pos.items())[-64:]
             if isinstance(k, str) and k and isinstance(v, dict)
         }
+        raw_solved = raw.get("solved_signatures") if isinstance(raw.get("solved_signatures"), dict) else {}
+        solved_signatures = {
+            str(k): int(v or 0)
+            for k, v in list(raw_solved.items())[-128:]
+            if isinstance(k, str) and k
+        }
         return {
             "cursors": {k: int(v or 0) for k, v in cursors.items()},
             "processed_event_ids": [str(x) for x in (raw.get("processed_event_ids") or ())][-400:],
@@ -666,6 +672,7 @@ class MaintenanceEngine:
             "last_blank_episode_id": last_blank_id,
             "context_gap_branches": ctx_gaps,
             "leaf_positives": leaf_positives,
+            "solved_signatures": solved_signatures,
         }
 
     def _write_state_unlocked(self, st: dict[str, Any]) -> None:
@@ -3558,16 +3565,42 @@ class MaintenanceEngine:
                     chat_model = None
                     owned_handle = False
 
-        if chat_model is None or self._is_acp_model(chat_model):
-            if owned_handle and chat_model is not None and hasattr(chat_model, "close") and callable(chat_model.close):
-                try:
-                    chat_model.close()
-                except Exception:
-                    pass
-            return ""
-
         sys_prompt = str(request.get("system_prompt") or "")
         user_prompt = str(request.get("prompt") or "")
+        if chat_model is None:
+            return ""
+        if self._is_acp_model(chat_model):
+            try:
+                agent_name = str(getattr(chat_model, "agent", None) or "").strip()
+                if agent_name.startswith("acp:"):
+                    from harness.sdk import first as sdk_first
+
+                    blank_hook = sdk_first("blank_complete")
+                    if callable(blank_hook):
+                        acp_cfg = {
+                            "backend": "acp",
+                            "agent": agent_name,
+                            "model": getattr(chat_model, "model", None),
+                            "reasoning_effort": getattr(chat_model, "reasoning_effort", None),
+                        }
+                        timeout = float(request.get("timeout") or 45.0)
+                        reply = blank_hook(
+                            acp_cfg,
+                            system_prompt=sys_prompt,
+                            prompt=user_prompt,
+                            timeout=timeout,
+                        )
+                        if isinstance(reply, str) and reply.strip():
+                            return reply.strip()
+            except Exception:
+                pass
+            finally:
+                if owned_handle and hasattr(chat_model, "close") and callable(chat_model.close):
+                    try:
+                        chat_model.close()
+                    except Exception:
+                        pass
+            return ""
         try:
             messages = [
                 {"role": "system", "content": sys_prompt},
@@ -4103,6 +4136,8 @@ class MaintenanceEngine:
         was_silent: bool = False,
         has_substantive_work: bool = False,
         context_nodes: list[str] | tuple[str, ...] = (),
+        precursor_nodes: list[str] | tuple[str, ...] = (),
+        crowding_cost: float = 0.0,
         status: str = "completed",
         now: float | None = None,
     ) -> dict[str, Any] | None:
@@ -4115,6 +4150,24 @@ class MaintenanceEngine:
         tkind = str(ev.get("kind") or ev.get("type") or "").strip()
         if not tkind:
             tkind = "turn.settled"
+        tplace = str(ev.get("place") or "main").strip() or "main"
+        tbranch = str(branch or "").strip()
+        entity_hint = str(
+            ev_data.get("room")
+            or ev_data.get("entity_id")
+            or ev_data.get("rule")
+            or ev_data.get("severity")
+            or ""
+        ).strip()[:64]
+        trig_sig = f"{tkind}|{tplace}|{entity_hint}|{tbranch}"
+        clean_precursors: list[str] = []
+        for p in precursor_nodes or ():
+            pn = str(p or "").strip()
+            if pn and pn != tbranch and pn not in clean_precursors:
+                clean_precursors.append(pn)
+                if len(clean_precursors) >= 6:
+                    break
+        clean_crowd = round(max(0.0, min(0.75, float(crowding_cost or 0.0))), 4)
         ts = float(self.life.clock() if now is None else now)
         with self._lock, file_lock(self._lock_path):
             st = self._read_state_unlocked()
@@ -4122,12 +4175,13 @@ class MaintenanceEngine:
             row: dict[str, Any] = {
                 "episode_id": ep_id,
                 "chat": str(chat or MAIN),
-                "branch": str(branch or "").strip(),
+                "branch": tbranch,
                 "trigger_kind": tkind,
-                "trigger_place": str(ev.get("place") or "main").strip() or "main",
+                "trigger_place": tplace,
                 "trigger_scope": str(ev.get("scope") or "world").strip() or "world",
                 "trigger_provenance": str(ev.get("provenance") or ("own" if ev.get("own") else "world")).strip(),
                 "trigger_own": bool(ev.get("own", False)),
+                "trigger_signature": trig_sig,
                 "trigger_tags": [str(t).strip() for t in (ev_data.get("tags") or ()) if str(t).strip()][:12],
                 "trigger_text": str(ev_data.get("text") or "")[:200],
                 "trigger_data": {
@@ -4139,6 +4193,8 @@ class MaintenanceEngine:
                 "was_silent": bool(was_silent),
                 "has_substantive_work": bool(has_substantive_work),
                 "context_nodes": [str(n).strip() for n in (context_nodes or ()) if str(n).strip()][:16],
+                "precursor_nodes": clean_precursors,
+                "crowding_cost": clean_crowd,
                 "all_done": True,
                 "status": clean_status,
                 "ts": ts,
@@ -4298,6 +4354,7 @@ class MaintenanceEngine:
                 "trigger_scope": str(item.get("trigger_scope") or item.get("scope") or "world").strip(),
                 "trigger_provenance": str(item.get("trigger_provenance") or item.get("provenance") or "world").strip(),
                 "trigger_own": bool(item.get("trigger_own", item.get("own", False))),
+                "trigger_signature": str(item.get("trigger_signature") or "").strip(),
                 "trigger_tags": [str(t) for t in (item.get("trigger_tags") or item.get("tags") or ()) if str(t).strip()],
                 "trigger_text": str(item.get("trigger_text") or item.get("text") or "")[:200],
                 "trigger_data": dict(item.get("trigger_data") or item.get("data") or {}),
@@ -4305,6 +4362,8 @@ class MaintenanceEngine:
                 "was_silent": bool(item.get("was_silent", False)),
                 "has_substantive_work": bool(item.get("has_substantive_work", not bool(item.get("was_silent", False)))),
                 "context_nodes": [str(n) for n in (item.get("context_nodes") or ()) if str(n).strip()],
+                "precursor_nodes": [str(p) for p in (item.get("precursor_nodes") or ()) if str(p).strip()],
+                "crowding_cost": float(item.get("crowding_cost") or 0.0),
                 "all_done": bool(item.get("all_done", True)),
                 "ts": ts,
             })
@@ -4321,6 +4380,14 @@ class MaintenanceEngine:
                 st["last_blank_episode_id"] = int(episode_id)
                 self._write_state_unlocked(st)
 
+    _OPEN_SOCIAL_TRIGGERS = frozenset({
+        "owner.message",
+        "commons.message",
+        "room.handoff",
+        "world.rule.room_active",
+        "world.peer_observed",
+    })
+
     def _apply_wake_verdict_feedback(
         self,
         *,
@@ -4328,8 +4395,12 @@ class MaintenanceEngine:
         target_branch: str,
         context_nodes: list[str] | tuple[str, ...],
         now: float,
+        precursor_nodes: list[str] | tuple[str, ...] = (),
+        trigger_signature: str = "",
+        trigger_kind: str = "",
+        crowding_cost: float = 0.0,
     ) -> dict[str, Any]:
-        """Apply objective wake_verdict attribution and causal dynamics modulation feedback."""
+        """Apply objective wake_verdict attribution, novelty/crowding net-value, and causal chain modulation."""
         clean_verdict = str(verdict or "").strip().lower()
         if clean_verdict not in ("valuable", "wasted", "context_gap"):
             return {"verdict": "", "target_branch": target_branch, "dynamics_updated": False}
@@ -4342,16 +4413,59 @@ class MaintenanceEngine:
 
         dynamics = getattr(self.life.tree, "dynamics", None)
         clean_branch = str(target_branch or "").strip()
+        clean_sig = str(trigger_signature or "").strip()
+        clean_kind = str(trigger_kind or "").strip()
+        crowd = max(0.0, min(0.75, float(crowding_cost or 0.0)))
         new_weight: float | None = None
+        net_val: float | None = None
+        is_novel: bool | None = None
+        precursor_weights: dict[str, float] = {}
+        edges_updated: list[str] = []
         dynamics_updated = False
         if clean_verdict == "valuable" and clean_branch and dynamics is not None:
-            new_weight = dynamics.reinforce(clean_branch, reward=1.0, now=now)
+            if clean_kind in self._OPEN_SOCIAL_TRIGGERS or not clean_sig:
+                is_novel = True
+                novelty_credit = 1.0
+            else:
+                with self._lock, file_lock(self._lock_path):
+                    st = self._read_state_unlocked()
+                    solved = dict(st.get("solved_signatures") or {})
+                    prior = int(solved.get(clean_sig) or 0)
+                    solved[clean_sig] = prior + 1
+                    if len(solved) > 128:
+                        for old_k in list(solved.keys())[:-128]:
+                            solved.pop(old_k, None)
+                    st["solved_signatures"] = solved
+                    self._write_state_unlocked(st)
+                is_novel = prior == 0
+                novelty_credit = 1.0 if prior == 0 else (0.25 if prior == 1 else 0.0)
+            net_val = round(max(-0.5, novelty_credit - crowd), 5)
+            chain_res = dynamics.reinforce_chain(
+                clean_branch,
+                precursor_nodes,
+                net_value=net_val,
+                now=now,
+            )
+            new_weight = chain_res["target_weight"]
+            precursor_weights = dict(chain_res.get("precursors") or {})
+            edges_updated = list(chain_res.get("edges_updated") or ())
             dynamics_updated = True
         elif clean_verdict == "wasted" and clean_branch and dynamics is not None:
-            new_weight = dynamics.reinforce(clean_branch, reward=-1.0, fatigue_delta=0.25, now=now)
+            disturbance = 0.25 if clean_kind in ("world.idle", "active_idle", "cognitive_world_probe") else 0.0
+            net_val = round(-(1.0 + crowd + disturbance), 5)
+            chain_res = dynamics.reinforce_chain(
+                clean_branch,
+                precursor_nodes,
+                net_value=net_val,
+                fatigue_delta=0.25,
+                now=now,
+            )
+            new_weight = chain_res["target_weight"]
+            precursor_weights = dict(chain_res.get("precursors") or {})
+            edges_updated = list(chain_res.get("edges_updated") or ())
             dynamics_updated = True
         elif clean_verdict == "context_gap":
-            # Do NOT penalize the wake branch itself; mark context injection branch(es) for refinement.
+            # Do NOT penalize the wake branch or precursors; mark context injection branch(es) for refinement.
             marked = [str(n).strip() for n in (context_nodes or ()) if str(n).strip()]
             if not marked and clean_branch:
                 marked = [clean_branch]
@@ -4370,6 +4484,10 @@ class MaintenanceEngine:
             "target_branch": clean_branch,
             "dynamics_updated": dynamics_updated,
             **({"slow_weight": new_weight} if new_weight is not None else {}),
+            **({"net_value": net_val} if net_val is not None else {}),
+            **({"is_novel": is_novel} if is_novel is not None else {}),
+            **({"precursor_weights": precursor_weights} if precursor_weights else {}),
+            **({"edges_updated": edges_updated} if edges_updated else {}),
         }
 
     @staticmethod
@@ -4489,6 +4607,7 @@ class MaintenanceEngine:
                 "trigger_kind": ep["trigger_kind"],
                 "trigger_place": ep["trigger_place"],
                 "trigger_provenance": ep["trigger_provenance"],
+                "trigger_signature": ep.get("trigger_signature", ""),
                 "trigger_tags": ep["trigger_tags"],
                 "trigger_text": ep["trigger_text"],
                 "trigger_data": ep["trigger_data"],
@@ -4496,6 +4615,8 @@ class MaintenanceEngine:
                 "was_silent": ep["was_silent"],
                 "has_substantive_work": ep["has_substantive_work"],
                 "context_nodes": ep["context_nodes"],
+                "precursor_nodes": ep.get("precursor_nodes") or [],
+                "crowding_cost": float(ep.get("crowding_cost") or 0.0),
                 "all_done": ep["all_done"],
             }
             for ep in settled
@@ -4565,12 +4686,19 @@ class MaintenanceEngine:
                         target_branch=str(ep.get("branch") or "").strip(),
                         context_nodes=list(ep.get("context_nodes") or ()),
                         now=now,
+                        precursor_nodes=list(ep.get("precursor_nodes") or ()),
+                        trigger_signature=str(ep.get("trigger_signature") or ""),
+                        trigger_kind=str(ep.get("trigger_kind") or ""),
+                        crowding_cost=float(ep.get("crowding_cost") or 0.0),
                     )
             det_verdict_meta: dict[str, Any] = {
                 "wake_verdict": last_fb["verdict"],
                 "target_branch": last_fb["target_branch"],
                 "dynamics_updated": last_fb["dynamics_updated"],
                 **({"slow_weight": last_fb["slow_weight"]} if "slow_weight" in last_fb else {}),
+                **({"net_value": last_fb["net_value"]} if "net_value" in last_fb else {}),
+                **({"is_novel": last_fb["is_novel"]} if "is_novel" in last_fb else {}),
+                **({"precursor_weights": last_fb["precursor_weights"]} if "precursor_weights" in last_fb else {}),
             }
             return {
                 "solidified": False,
@@ -4607,12 +4735,19 @@ class MaintenanceEngine:
             target_branch=target_branch,
             context_nodes=ctx_nodes,
             now=now,
+            precursor_nodes=list(latest_ep.get("precursor_nodes") or ()),
+            trigger_signature=str(latest_ep.get("trigger_signature") or ""),
+            trigger_kind=str(latest_ep.get("trigger_kind") or ""),
+            crowding_cost=float(latest_ep.get("crowding_cost") or 0.0),
         )
         verdict_meta: dict[str, Any] = {
             "wake_verdict": fb["verdict"],
             "target_branch": fb["target_branch"],
             "dynamics_updated": fb["dynamics_updated"],
             **({"slow_weight": fb["slow_weight"]} if "slow_weight" in fb else {}),
+            **({"net_value": fb["net_value"]} if "net_value" in fb else {}),
+            **({"is_novel": fb["is_novel"]} if "is_novel" in fb else {}),
+            **({"precursor_weights": fb["precursor_weights"]} if "precursor_weights" in fb else {}),
         }
 
         action = str(parsed.get("action") or "none").strip().lower()

@@ -322,6 +322,42 @@ def conversation_runner(config, directory, *, cwd, restore=None, authority="owne
     )
 
 
+def blank_complete(
+    config,
+    *,
+    system_prompt: str = "",
+    prompt: str = "",
+    timeout: float = 45.0,
+    peer_pool=None,
+) -> str | None:
+    """Zero-context, zero-tool single-turn completion on an ACP agent for blank-model maintenance."""
+    main = getattr(config, "main", None) if not isinstance(config, dict) else config
+    if not isinstance(main, dict) or main.get("backend") != "acp":
+        return None
+    name = main.get("agent")
+    if not isinstance(name, str) or not name.startswith("acp:"):
+        return None
+    settings = _acp_settings(name)
+    if not isinstance(settings, dict):
+        return None
+    from .conversation import blank_complete_acp
+
+    launch_argv = command(settings)
+    launch_env = apply_codex_binary_path(name, launch_argv, environment(settings))
+    return blank_complete_acp(
+        name,
+        launch_argv,
+        system_prompt=system_prompt,
+        prompt=prompt,
+        model=main.get("model"),
+        effort=main.get("reasoning_effort"),
+        environment=launch_env,
+        auth_method=settings.get("auth_method"),
+        timeout=timeout,
+        peer_pool=peer_pool,
+    )
+
+
 def agent_ready(name, log=None):
     """Have the ACP agent `name` ("acp:<id>") ready to be started: one the user configured is
     taken as it is; one of the ACP Registry gets its pinned adapter installed when it is not

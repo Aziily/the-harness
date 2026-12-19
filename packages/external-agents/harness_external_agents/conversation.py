@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
+import tempfile
 import threading
 import time
 import tomllib
@@ -39,6 +40,7 @@ from .acp import AcpError, explicit_acp_mcp_server, format_acp_notice, is_acp_ho
 from .acp_runtime import (
     PEERS,
     SharedAcpPeer,
+    SharedPeerPool,
     apply_claude_model_env,
     claude_launch_model,
     configure_session,
@@ -3158,3 +3160,130 @@ class AcpConversationRun:
         if should_close_hooks:
             self._close_bt_hook_session()
         self._inbox.put(None)
+
+
+class _BlankAcpCollector:
+    """Minimal fail-closed ACP handler for zero-context, zero-tool single-turn blank completion."""
+
+    def __init__(self, shared: SharedAcpPeer) -> None:
+        self._shared = shared
+        self._updates: Queue = Queue()
+
+    def on_acp_update(self, update: dict) -> None:
+        self._updates.put(update)
+
+    def on_acp_permission(self, identifier, _params: dict) -> None:
+        # Fail-closed: blank maintenance never grants tool, file, or shell permissions.
+        try:
+            self._shared.reply(identifier, result={"outcome": {"outcome": "cancelled"}})
+        except Exception:
+            pass
+
+    def on_acp_elicitation(self, identifier, _params: dict) -> None:
+        try:
+            self._shared.reply(identifier, result={"action": "decline"})
+        except Exception:
+            pass
+
+    def on_acp_lost(self, problem: str) -> None:
+        self._updates.put({"_lost": str(problem or "connection lost")})
+
+
+def blank_complete_acp(
+    agent: str,
+    argv: list[str],
+    *,
+    system_prompt: str = "",
+    prompt: str = "",
+    model: str | None = None,
+    effort: str | None = None,
+    environment: dict[str, str] | None = None,
+    auth_method: str | None = None,
+    timeout: float = 45.0,
+    peer_pool: SharedPeerPool | None = None,
+) -> str:
+    """Run one strictly isolated zero-context, zero-tool completion on an ACP agent.
+
+    Opens an ephemeral `session/new` in an empty temporary directory with `mcpServers: []`
+    and fail-closed permission denial, sends one `session/prompt`, collects the assistant's
+    plain-text reply, and closes the remote session cleanly in `finally`.
+    """
+    pool = peer_pool if peer_pool is not None else PEERS
+    shared = pool.get(
+        agent,
+        list(argv),
+        environment,
+        auth_method,
+        scope_key="blank_evolution",
+    )
+    deadline = time.monotonic() + max(1.0, float(timeout or 45.0))
+    collector = _BlankAcpCollector(shared)
+    sid: str | None = None
+    with tempfile.TemporaryDirectory(prefix="harness-blank-", ignore_cleanup_errors=True) as empty_cwd:
+        peer = shared.ensure_peer()
+        try:
+            ans = peer.request(
+                "session/new",
+                {
+                    "cwd": empty_cwd,
+                    "mcpServers": [],
+                },
+            ).result(max(1.0, min(30.0, deadline - time.monotonic())))
+            sid = str(ans["sessionId"])
+            shared.register(sid, collector)
+            try:
+                configure_session(
+                    peer,
+                    sid,
+                    ans,
+                    agent=agent,
+                    model=model if model and model != "default" else None,
+                    effort=effort if effort and effort != "default" else None,
+                    asking_modes=RESTRICTED_MODES,
+                )
+            except Exception:
+                # Some adapters do not expose configurable model/mode options; continue safely.
+                pass
+            full_prompt = (
+                f"{system_prompt.strip()}\n\n{prompt.strip()}".strip()
+                if system_prompt.strip()
+                else str(prompt or "").strip()
+            )
+            future = peer.request(
+                "session/prompt",
+                {
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": full_prompt}],
+                },
+            )
+            chunks: list[str] = []
+            lost_error: str | None = None
+            while not future.done() or not collector._updates.empty():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and not future.done():
+                    try:
+                        peer.notify("session/cancel", {"sessionId": sid})
+                    except Exception:
+                        pass
+                    raise TimeoutError(f"blank ACP completion timed out after {timeout}s")
+                try:
+                    update = collector._updates.get(timeout=min(0.05, max(0.005, remaining)))
+                except Empty:
+                    continue
+                if "_lost" in update:
+                    lost_error = str(update["_lost"])
+                    break
+                if update.get("sessionUpdate") == "agent_message_chunk":
+                    part = update.get("content") or {}
+                    if part.get("type") == "text" and part.get("text"):
+                        chunks.append(str(part["text"]))
+            if lost_error is not None:
+                raise OSError(f"{agent} ended during blank completion: {lost_error}")
+            future.result(max(0.5, deadline - time.monotonic()))
+            return "".join(chunks).strip()
+        finally:
+            if sid is not None:
+                try:
+                    shared.unregister(sid, close_remote=True)
+                except Exception:
+                    pass

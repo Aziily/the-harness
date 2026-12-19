@@ -945,6 +945,21 @@ class _LifeCommonsMixin:
         if self.closing.is_set() or not deltas:
             return
         for item in deltas:
+            world = getattr(self, "world", None)
+            if world is not None and isinstance(item, dict):
+                try:
+                    world.record_feed_item(
+                        str(item.get("feed_id") or item.get("feed") or "feed"),
+                        str(item.get("item_id") or item.get("id") or ""),
+                        title=str(item.get("title") or ""),
+                        url=str(item.get("url") or item.get("link") or ""),
+                        summary=str(item.get("summary") or item.get("text") or ""),
+                        feed_title=str(item.get("feed_title") or ""),
+                        actor="feed",
+                        place="commons",
+                    )
+                except Exception:
+                    pass
             row = self.chats.record(
                 MAIN,
                 "event",

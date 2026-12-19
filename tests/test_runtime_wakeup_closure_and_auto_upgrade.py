@@ -680,11 +680,12 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         )
         self.assertEqual(life._view(chat=MAIN, now=clock())["facts"]["settled_unmaintained_episodes"], 2)
 
-        # Advance 305s and tick: must NOT raise ValueError from AgentChoice.complete(), must advance cursor
-        # and deterministically update valuable_wakes / wasted_wakes and dynamics slow_weight.
+        # Advance 305s and tick with no ACP blank_complete hook installed: must NOT raise ValueError
+        # from AgentChoice.complete(), must advance cursor and deterministically update verdicts.
         clock.advance(305.0)
         life.held.clear()
-        life._tick()
+        with mock.patch("harness.sdk.first", return_value=None):
+            life._tick()
 
         st1 = life.state_snapshot(MAIN)["maintenance"]
         self.assertEqual(st1["blank_maintenance_runs"], 1)

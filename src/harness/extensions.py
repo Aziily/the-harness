@@ -25,6 +25,9 @@ by name and imports no package itself. A host module may define:
     conversation_runner(config, directory, *, cwd, restore, authority, mode)
                                       the conversation of an agent that runs its own turns, for a
                                       role whose `backend` is acp (runtime/decision/model.py)
+    blank_complete(config, *, system_prompt, prompt, timeout) -> str
+                                      zero-context, zero-tool single-turn completion on an ACP
+                                      agent for isolated blank-model maintenance (backend parity)
     agents() -> list                  the external agents it knows ({id, name, kind, installed, ...})
     agent_ready(name, log)            have the ACP agent "acp:<id>" installed (onboarding.py); a
                                       ValueError says what is missing

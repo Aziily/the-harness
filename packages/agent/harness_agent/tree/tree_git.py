@@ -987,8 +987,9 @@ EXT_NEXTGEN_NODES: tuple[dict[str, Any], ...] = (
         "order": 100.0,
         "kind": "leaf",
         "invariant": "soft",
+        "tags": ["idle", "body", "rest"],
         "about": "high-drive idle moment -> settle embodied posture at zero model cost",
-        "when": {"all": [{"event": "world.idle"}, {"drive_gte": 1.15}]},
+        "when": {"all": [{"event": "world.idle"}, {"drive_gte": 1.12}]},
         "do": {"body": {"mood": "calm", "activity": "idle", "gesture": "rest"}},
     },
     {
@@ -997,6 +998,7 @@ EXT_NEXTGEN_NODES: tuple[dict[str, Any], ...] = (
         "order": 200.0,
         "kind": "leaf",
         "invariant": "soft",
+        "tags": ["world", "explore", "probe", "novelty"],
         "decorator": {"cooldown": 180.0},
         "about": "high-drive world or idle signal -> wake for novel exploration",
         "when": {

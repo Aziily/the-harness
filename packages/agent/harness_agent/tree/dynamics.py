@@ -591,6 +591,74 @@ class CognitiveDynamics:
                 self.persist(now=now)
             return round(st.slow_weight, 5)
 
+    def reinforce_chain(
+        self,
+        target_node: str,
+        precursor_nodes: Sequence[str] = (),
+        *,
+        net_value: float,
+        now: float,
+        learning_rate: float = 0.08,
+        precursor_decay: float = 0.6,
+        fatigue_delta: float = 0.0,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Propagate net-value outcome (`net_value`) to `target_node` and causally preceding nodes.
+
+        Positive `net_value` (valuable novel wake) strengthens both `target_node` and the
+        precursor zero-LLM/exploration nodes that led into it (with exponential hop decay),
+        relieves their fatigue, and reinforces directed causal edges `precursor -> target`.
+        Negative `net_value` (wasted/ignored wake) weakens them and adds local fatigue.
+        """
+        r = _clamp(net_value, -1.5, 1.5)
+        decay = _clamp(precursor_decay, 0.1, 0.95)
+        seen: set[str] = {str(target_node or "").strip()}
+        chain: list[str] = []
+        for raw in precursor_nodes or ():
+            cname = str(raw or "").strip()
+            if cname and cname not in seen:
+                seen.add(cname)
+                chain.append(cname)
+                if len(chain) >= 6:
+                    break
+        precursor_weights: dict[str, float] = {}
+        edges_updated: list[str] = []
+        with self._lock:
+            t_st = self._materialize_unlocked(target_node, now)
+            t_st.slow_weight = _clamp(t_st.slow_weight + learning_rate * r, 0.1, 2.0)
+            if r > 0.0:
+                t_st.fatigue = _clamp(t_st.fatigue - 0.10 * r, 0.0, 1.5)
+            elif r < 0.0:
+                t_st.fast_activation = _clamp(t_st.fast_activation + 0.25 * r, -1.0, 1.0)
+                if fatigue_delta > 0.0:
+                    t_st.fatigue = _clamp(t_st.fatigue + float(fatigue_delta), 0.0, 1.5)
+            target_weight = round(t_st.slow_weight, 5)
+
+            for hop, pname in enumerate(chain):
+                hop_r = r * (decay ** (hop + 1))
+                p_st = self._materialize_unlocked(pname, now)
+                p_st.slow_weight = _clamp(p_st.slow_weight + learning_rate * hop_r, 0.1, 2.0)
+                if hop_r > 0.0:
+                    p_st.fatigue = _clamp(p_st.fatigue - 0.08 * hop_r, 0.0, 1.5)
+                elif hop_r < 0.0:
+                    p_st.fast_activation = _clamp(p_st.fast_activation + 0.15 * hop_r, -1.0, 1.0)
+                    p_st.fatigue = _clamp(p_st.fatigue + 0.12 * abs(hop_r), 0.0, 1.5)
+                precursor_weights[pname] = round(p_st.slow_weight, 5)
+
+                old_edge = self._edges.get(pname, {}).get(target_node, 0.0)
+                edge_delta = 0.12 * hop_r if hop_r >= 0.0 else 0.10 * hop_r
+                self._set_edge_unlocked(pname, target_node, old_edge + edge_delta)
+                edges_updated.append(f"{pname}->{target_node}")
+
+            if persist:
+                self.persist(now=now)
+        return {
+            "target_weight": target_weight,
+            "net_value": round(r, 5),
+            "precursors": precursor_weights,
+            "edges_updated": edges_updated,
+        }
+
     def inject_impulse(
         self,
         node_name: str,

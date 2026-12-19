@@ -439,6 +439,157 @@ def _rule_quality_to_board(engine: WorldEngine, event: dict[str, Any]) -> list[d
     return produced
 
 
+def _extract_topic_tokens(text: str) -> set[str]:
+    """Extract lowercase alphanumeric/CJK topic tokens (>= 3 chars) for objective overlap matching."""
+    raw = str(text or "").lower()
+    tokens: set[str] = set()
+    buf: list[str] = []
+    for ch in raw:
+        if ch.isalnum() or ch in ("_", "-"):
+            buf.append(ch)
+        else:
+            if len(buf) >= 3:
+                tokens.add("".join(buf))
+            buf.clear()
+    if len(buf) >= 3:
+        tokens.add("".join(buf))
+    # Drop ultra-common stopwords.
+    tokens -= {"the", "and", "for", "with", "from", "that", "this", "into", "about", "http", "https", "www", "com"}
+    return tokens
+
+
+def _rule_shared_file_to_artifact(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Track cross-agent edits on shared files and emit `world.rule.artifact_collided`."""
+    if str(event.get("kind") or "") != "world.shared_file_changed":
+        return []
+    path = str(event.get("path") or "").strip()
+    if not path:
+        return []
+    actor = str(event.get("actor") or "").strip()
+    op = str(event.get("op") or "write").strip()
+    eid = f"artifact:{path}"
+    existing = engine.get_entity(eid)
+    prev_data = dict(existing.data) if existing is not None else {}
+    authors: list[str] = [str(a) for a in (prev_data.get("authors") or ()) if str(a).strip()]
+    if actor and actor not in authors:
+        authors.append(actor)
+    edit_count = int(prev_data.get("edit_count") or 0) + 1
+    ent, meta = engine.upsert_entity(
+        eid,
+        "artifact",
+        source="rule:shared_file_to_artifact",
+        place="commons",
+        data={
+            "path": path,
+            "op": op,
+            "sha256": str(event.get("sha256") or ""),
+            "last_actor": actor,
+            "authors": authors[-12:],
+            "multi_author": len(authors) > 1,
+            "edit_count": edit_count,
+        },
+    )
+    if ent is None or not meta.get("changed"):
+        return []
+    return [
+        {
+            "kind": "world.rule.artifact_collided",
+            "rule": "shared_file_to_artifact",
+            "place": "commons",
+            "entity_id": eid,
+            "subject_id": eid,
+            "path": path,
+            "op": op,
+            "actor": actor,
+            "authors": authors[-12:],
+            "multi_author": len(authors) > 1,
+            "edit_count": edit_count,
+            "version": ent.version,
+            "world_seq": ent.version,
+            "world_state_hash": ent.content_hash,
+            "mediated": True,
+            "rule_cascade": True,
+        }
+    ]
+
+
+def _rule_feed_to_topic(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collide newly ingested world feed items against existing world entities (boards, shared files, rooms)."""
+    if str(event.get("kind") or "") != "world.feed_ingested":
+        return []
+    eid = str(event.get("entity_id") or "").strip()
+    title = str(event.get("title") or "").strip()
+    summary = str(event.get("summary") or "").strip()
+    if not eid or not title:
+        return []
+    item_tokens = _extract_topic_tokens(f"{title} {summary}")
+    related: list[str] = []
+    if item_tokens:
+        for cand_kind in ("board", "shared_file", "artifact", "room"):
+            for ent in engine.list_entities(kind=cand_kind):
+                cand_text = " ".join(
+                    str(ent.data.get(k) or "")
+                    for k in ("path", "item_id", "title", "slug", "last_preview", "board_id")
+                )
+                if item_tokens & _extract_topic_tokens(cand_text):
+                    related.append(ent.entity_id)
+                    if len(related) >= 6:
+                        break
+            if len(related) >= 6:
+                break
+    ev_ver = int(event.get("version") or engine.version)
+    return [
+        {
+            "kind": "world.rule.world_signal",
+            "rule": "feed_to_topic",
+            "place": str(event.get("place") or "commons"),
+            "entity_id": eid,
+            "subject_id": eid,
+            "feed_id": str(event.get("feed_id") or ""),
+            "feed_title": str(event.get("feed_title") or ""),
+            "title": title[:160],
+            "url": str(event.get("url") or "")[:240],
+            "related_entities": related,
+            "actor": str(event.get("actor") or ""),
+            "version": ev_ver,
+            "world_seq": ev_ver,
+            "world_state_hash": str(event.get("world_state_hash") or canonical_entity_hash({"eid": eid, "related": related})),
+            "mediated": True,
+            "rule_cascade": True,
+        }
+    ]
+
+
+def _rule_room_activity_to_presence(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Surface real ambient shared-room activity as `world.rule.room_active`."""
+    kind = str(event.get("kind") or "")
+    if kind != "world.room_updated":
+        return []
+    room = str(event.get("room") or "").strip()
+    if not room:
+        return []
+    actor = str(event.get("actor") or "").strip()
+    ev_ver = int(event.get("version") or engine.version)
+    eid = f"room:{room}"
+    return [
+        {
+            "kind": "world.rule.room_active",
+            "rule": "room_activity_to_presence",
+            "place": "commons",
+            "room": room,
+            "entity_id": eid,
+            "subject_id": eid,
+            "source_kind": kind,
+            "actor": actor,
+            "version": ev_ver,
+            "world_seq": ev_ver,
+            "world_state_hash": str(event.get("world_state_hash") or canonical_entity_hash({"room": room, "ver": ev_ver})),
+            "mediated": True,
+            "rule_cascade": True,
+        }
+    ]
+
+
 def _rule_peer_co_observation(engine: WorldEngine, event: dict[str, Any]) -> list[dict[str, Any]]:
     """Compute peers in the shared causal cone whose observation watermark lags behind this state change.
 
@@ -587,6 +738,30 @@ class WorldEngine:
         )
         self.register_rule(
             LocalRule(
+                name="shared_file_to_artifact",
+                triggers=("world.shared_file_changed",),
+                handler=_rule_shared_file_to_artifact,
+                description="Track cross-agent shared artifact edits and emit artifact_collided transitions.",
+            )
+        )
+        self.register_rule(
+            LocalRule(
+                name="feed_to_topic",
+                triggers=("world.feed_ingested",),
+                handler=_rule_feed_to_topic,
+                description="Match newly ingested world feed items against active boards, rooms, and shared files.",
+            )
+        )
+        self.register_rule(
+            LocalRule(
+                name="room_activity_to_presence",
+                triggers=("world.room_updated",),
+                handler=_rule_room_activity_to_presence,
+                description="Surface real shared-room activity as ambient room_active signals.",
+            )
+        )
+        self.register_rule(
+            LocalRule(
                 name="peer_co_observation",
                 triggers=(
                     "world.room_updated",
@@ -596,6 +771,9 @@ class WorldEngine:
                     "world.rule.quality_stale",
                     "world.rule.quality_changed",
                     "world.rule.board_collided",
+                    "world.rule.artifact_collided",
+                    "world.rule.world_signal",
+                    "world.rule.room_active",
                 ),
                 handler=_rule_peer_co_observation,
                 description="Notify co-located peers whose observation watermark lags behind a state transition.",
@@ -1128,6 +1306,70 @@ class WorldEngine:
                     "entity_id": eid,
                     "seq": int(seq or 0),
                     "actor": str(sender or ""),
+                    "version": ent.version,
+                    "world_state_hash": ent.content_hash,
+                }
+            )
+        return {"ok": True, "entity": ent.to_dict(), "changed": bool(meta.get("changed")), "events": emitted}
+
+    def record_feed_item(
+        self,
+        feed_id: str,
+        item_id: str,
+        *,
+        title: str,
+        url: str = "",
+        summary: str = "",
+        feed_title: str = "",
+        actor: str = "",
+        place: str = "commons",
+        emit_rules: bool = True,
+    ) -> dict[str, Any]:
+        """Ingest a real external world feed item into `WorldEngine` and trigger local topic rules."""
+        fid = str(feed_id or "feed").strip() or "feed"
+        iid = str(item_id or "").strip()
+        clean_title = str(title or "").strip()
+        if not iid:
+            iid = canonical_entity_hash({"feed_id": fid, "title": clean_title, "url": str(url or "")})[:16]
+        eid = f"feed:{fid}:{iid}"
+        # Keep bounded feed-item history (at most 24 newest feed entities) so feeds never crowd out core entities.
+        existing_feeds = sorted(
+            self.list_entities(kind="feed_item"),
+            key=lambda e: (e.updated_at, e.version),
+        )
+        while len(existing_feeds) >= 24 and existing_feeds[0].entity_id != eid:
+            old = existing_feeds.pop(0)
+            self.remove_entity(old.entity_id)
+        ent, meta = self.upsert_entity(
+            eid,
+            "feed_item",
+            source=f"feed:{fid}",
+            place=str(place or "commons"),
+            data={
+                "feed_id": fid,
+                "feed_title": str(feed_title or "")[:120],
+                "item_id": iid,
+                "title": clean_title[:200],
+                "url": str(url or "")[:300],
+                "summary": str(summary or "")[:300],
+            },
+        )
+        if ent is None:
+            return meta
+        emitted: list[dict[str, Any]] = []
+        if meta.get("changed") and emit_rules:
+            emitted = self.step_rules(
+                {
+                    "kind": "world.feed_ingested",
+                    "place": str(place or "commons"),
+                    "entity_id": eid,
+                    "feed_id": fid,
+                    "feed_title": str(feed_title or "")[:120],
+                    "item_id": iid,
+                    "title": clean_title[:200],
+                    "url": str(url or "")[:300],
+                    "summary": str(summary or "")[:300],
+                    "actor": str(actor or ""),
                     "version": ent.version,
                     "world_state_hash": ent.content_hash,
                 }

@@ -444,7 +444,15 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
         self.assertEqual(api_world_snap["entity_cap"], MAX_ENTITIES)
         self.assertEqual(
             api_world_snap["active_rules"],
-            ["file_to_quality", "quality_to_board", "peer_co_observation", "boundary_guard"],
+            [
+                "file_to_quality",
+                "quality_to_board",
+                "shared_file_to_artifact",
+                "feed_to_topic",
+                "room_activity_to_presence",
+                "peer_co_observation",
+                "boundary_guard",
+            ],
         )
         self.assertEqual(api_world_snap["watermarks"][ident.id], expected_ver)
 

@@ -308,6 +308,8 @@ class Life(
         self.paused = bool(saved.get("paused"))
         self.inbox = queue.Queue()
         self.places = {}
+        self._recent_precursors: list[tuple[str, str, float, str]] = []
+        self._next_world_flip_at: float | None = None
         self.channel_kinds = {}                # place -> what its channel declares (channels.py)
         self.logged_in = {}                    # channel account -> whether its login stands
         self.workers = {}
@@ -2384,7 +2386,13 @@ class Life(
                 facts["room_from_owner"] = True
         if isinstance(action, dict):
             facts["action"] = action
-        return {"event": event, "action": action, "facts": facts, "now": t}
+        unread_world_changes, loops = self._build_drive_loops(
+            now=t,
+            last_act=last_act,
+            has_pending_work=has_pending_work,
+        )
+        facts["unread_world_changes"] = unread_world_changes
+        return {"event": event, "action": action, "facts": facts, "now": t, "loops": loops}
 
     @staticmethod
     def _valid_seqs(raw) -> list[int]:
@@ -2760,6 +2768,10 @@ class Life(
             if isinstance(event, dict) and (
                 event.get("kind") in (
                     "world.ready",
+                    "world.idle",
+                    "world.changed",
+                    "world.collision",
+                    "world.peer_observed",
                     "turn.settled",
                     "skill.escalated",
                     "skill.unachieved",
@@ -2769,6 +2781,7 @@ class Life(
                     "session.model_changed",
                     "session.compacted",
                 )
+                or str(event.get("kind") or "").startswith("world.rule.")
                 or (event.get("own") and event.get("kind") == "folder.changed")
             ):
                 extra["trigger_events"] = [event]
@@ -2796,6 +2809,12 @@ class Life(
                 self._pop_waiting_seqs(chat, set(tick_ctx["consume_seqs"]))
             self.tree.counted(taken["node"], True)
             self.contagion.record_zero_llm(1)
+            self._record_precursor(
+                taken["node"],
+                str((event or {}).get("kind") or "remind"),
+                chat,
+                float(view.get("now") if isinstance(view, dict) and view.get("now") is not None else self.clock()),
+            )
             return True
         elif "skill" in answer:
             runner = self.hooks.get("skill")
@@ -2832,6 +2851,13 @@ class Life(
                         if pop_seqs:
                             self._pop_waiting_seqs(chat, set(pop_seqs))
                 self.contagion.record_zero_llm(1)
+                if not is_builtin_lifecycle_skill:
+                    self._record_precursor(
+                        taken["node"],
+                        str((event or {}).get("kind") or "skill"),
+                        chat,
+                        now_ts,
+                    )
             demoted = self.tree.counted(taken["node"], ok, force_demote=force_demote)
             if demoted:
                 self.chats.record(chat, "learned", kind="reaction", name=taken["node"], evidence="demoted")
@@ -2848,6 +2874,12 @@ class Life(
                 self._pop_waiting_seqs(chat, set(pop_seqs))
             self.tree.counted(taken["node"], True)
             self.contagion.record_zero_llm(1)
+            self._record_precursor(
+                taken["node"],
+                str((event or {}).get("kind") or "body"),
+                chat,
+                float(view.get("now") if isinstance(view, dict) and view.get("now") is not None else self.clock()),
+            )
             self._handle_soft_leaf_execution(chat, taken, event, True)
             return True
         else:
@@ -3183,6 +3215,7 @@ class Life(
                 if (taken.get("answer") or {}).get("notify") == "limit":
                     self._sleep_notified = True
                 self._answer(MAIN, taken, view=sit_view)
+        self._tick_drive_flip(sit_view, now=now)
 
     def _release_cooldown_waiting(self, now: float) -> None:
         """Re-route chats whose waiting events were suppressed solely by a BT cooldown

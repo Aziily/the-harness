@@ -768,14 +768,23 @@ def pending_upgrade_remediation(
 
 
 def _is_upgradable_builtin_placeholder(name: str, node: dict[str, Any]) -> bool:
-    """Return True when `node` is a legacy builtin placeholder or superseded default leaf eligible for
+    """Return True when `node` is a legacy builtin placeholder or superseded default node eligible for
     lossless in-place upgrade (e.g. `evolution_blank_maintenance` carrying the old placeholder `do.wake`
-    or the earlier 60s quiet / 120s cooldown default instead of the canonical 300s gated definition)."""
-    if name != "evolution_blank_maintenance" or not isinstance(node, dict):
+    or the earlier 60s quiet / 120s cooldown default, or `body_idle_settle` /
+    `cognitive_world_probe` missing canonical drive tags)."""
+    if not isinstance(node, dict):
         return False
-    if node.get("invariant") != "soft" or node.get("kind") != "leaf":
+    if node.get("invariant") != "soft":
         return False
     if (node.get("origin") or {}).get("by") == "owner":
+        return False
+    if name == "body_idle_settle" and node.get("kind") == "leaf":
+        ex_do = node.get("do") if isinstance(node.get("do"), dict) else {}
+        return "body" in ex_do and not node.get("tags")
+    if name == "cognitive_world_probe" and node.get("kind") == "leaf":
+        ex_do = node.get("do") if isinstance(node.get("do"), dict) else {}
+        return "wake" in ex_do and not node.get("tags")
+    if name != "evolution_blank_maintenance" or node.get("kind") != "leaf":
         return False
     ex_do = node.get("do") if isinstance(node.get("do"), dict) else {}
     if "wake" in ex_do and "skill" not in ex_do:

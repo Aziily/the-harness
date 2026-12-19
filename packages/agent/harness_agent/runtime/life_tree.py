@@ -38,6 +38,157 @@ class _LifeTreeMixin:
         except Exception:
             self._boot_upgrade_report = None
 
+    def _record_precursor(self, node_name: str, event_kind: str, chat: str, now: float) -> None:
+        """Record a recent non-wake precursor node firing for causal credit propagation."""
+        clean_node = str(node_name or "").strip()
+        if not clean_node:
+            return
+        buf = getattr(self, "_recent_precursors", None)
+        if not isinstance(buf, list):
+            buf = []
+            self._recent_precursors = buf
+        buf.append((clean_node, str(event_kind or ""), float(now), str(chat or MAIN)))
+        if len(buf) > 24:
+            del buf[:-24]
+
+    def _recent_precursors_for(self, chat: str, now: float, *, window: float = 1800.0) -> list[str]:
+        """Return recent causal precursor node names (most recent first) within `window` seconds."""
+        buf = getattr(self, "_recent_precursors", None)
+        if not isinstance(buf, list) or not buf:
+            return []
+        cutoff = float(now) - max(1.0, float(window))
+        out: list[str] = []
+        for nname, _ek, ts, c in reversed(buf):
+            if ts < cutoff:
+                continue
+            if c not in (chat, MAIN) and chat != MAIN:
+                continue
+            if nname not in out:
+                out.append(nname)
+                if len(out) >= 6:
+                    break
+        return out
+
+    def _build_drive_loops(
+        self,
+        *,
+        now: float,
+        last_act: float,
+        has_pending_work: bool,
+    ) -> tuple[int, list[dict]]:
+        """Build objective open loops for continuous cognitive dynamics & analytic flip-clock crossings."""
+        unread_world_changes = 0
+        oldest_pending_ts: float | None = None
+        world = getattr(self, "world", None)
+        if world is not None:
+            try:
+                pending_world = world.pending_for(self.identity.id)
+                unread_world_changes = len(pending_world)
+                for pev in pending_world:
+                    pts = pev.get("time") if isinstance(pev, dict) else None
+                    if isinstance(pts, (int, float)) and pts > 0:
+                        if oldest_pending_ts is None or float(pts) < oldest_pending_ts:
+                            oldest_pending_ts = float(pts)
+            except Exception:
+                unread_world_changes = 0
+        loops: list[dict] = []
+        try:
+            for item in self.intentions.all() if hasattr(self, "intentions") else ():
+                if not isinstance(item, dict):
+                    continue
+                st = str(item.get("status") or "").strip().lower()
+                if st not in ("active", "incubating"):
+                    continue
+                created = float(item.get("created") or item.get("touched_at") or last_act or now)
+                itags = {"world", "explore", "probe"}
+                for k in ("kind", "place"):
+                    v = str(item.get(k) or "").strip().lower()
+                    if v:
+                        itags.add(v)
+                loops.append({
+                    "id": str(item.get("id") or ""),
+                    "status": st,
+                    "created_at": created,
+                    "salience": 0.45 if st == "active" else 0.28,
+                    "tau_seconds": 3600.0,
+                    "tags": sorted(itags),
+                })
+        except Exception:
+            pass
+        if unread_world_changes > 0:
+            loops.append({
+                "id": "world_unread_changes",
+                "status": "active",
+                "created_at": oldest_pending_ts if oldest_pending_ts is not None else max(0.0, now - 60.0),
+                "salience": round(min(0.65, 0.28 + 0.10 * unread_world_changes), 4),
+                "tau_seconds": 240.0,
+                "tags": ["world", "explore", "probe", "novelty"],
+            })
+        if not has_pending_work:
+            loops.append({
+                "id": "ambient_quiet_tension",
+                "status": "incubating",
+                "created_at": float(last_act),
+                "salience": 0.42,
+                "tau_seconds": 600.0,
+                "tags": ["idle", "body", "rest", "world", "explore"],
+            })
+        return unread_world_changes, loops
+
+    def _tick_drive_flip(self, sit_view: dict, *, now: float) -> None:
+        """Analytic flip-clock evaluation for continuous-drive branches (`body_idle_settle` /
+        `cognitive_world_probe`): zero polling timers — dispatches `world.idle` ONLY when an
+        enabled `drive_gte` node actually crosses its threshold at `now` or `next_flip_time`."""
+        if self.busy or self.asleep_since or self.paused:
+            return
+        if not hasattr(self.tree, "next_flip_time") or not hasattr(self.tree, "dynamics"):
+            return
+        loops = tuple(sit_view.get("loops") or ())
+        dyn = self.tree.dynamics
+        should_probe = bool(self._next_world_flip_at is not None and now >= self._next_world_flip_at)
+        if not should_probe:
+            for node in self.tree.data.get("nodes") or ():
+                if not isinstance(node, dict) or not node.get("enabled", True):
+                    continue
+                if node.get("parent") != "cognitive_branches":
+                    continue
+                when = node.get("when")
+                if not isinstance(when, dict):
+                    continue
+                thresh = None
+                if "drive_gte" in when:
+                    thresh = float(when["drive_gte"])
+                elif isinstance(when.get("all"), list):
+                    for clause in when["all"]:
+                        if isinstance(clause, dict) and "drive_gte" in clause:
+                            thresh = float(clause["drive_gte"])
+                            break
+                if thresh is not None and dyn.effective_drive(node, now=now, loops=loops) >= thresh:
+                    should_probe = True
+                    break
+        if should_probe:
+            idle_ev = {
+                "kind": "world.idle",
+                "scope": "internal",
+                "place": "main",
+                "time": now,
+                "data": {
+                    "idle_seconds": sit_view.get("facts", {}).get("idle_seconds", 0.0),
+                    "unread_world_changes": sit_view.get("facts", {}).get("unread_world_changes", 0),
+                },
+            }
+            idle_view = {**sit_view, "event": idle_ev}
+            res = self.tree.judge_tick(idle_view)
+            for taken in res.taken:
+                path = taken.get("path") or ()
+                if "cognitive_branches" in path or str(taken.get("node") or "") in ("body_idle_settle", "cognitive_world_probe"):
+                    self._answer(MAIN, taken, idle_ev, view=idle_view)
+                    break
+        try:
+            self._next_world_flip_at = self.tree.next_flip_time(now=now, loops=loops)
+        except Exception:
+            self._next_world_flip_at = None
+
     def _record_settled_turn_episode(
         self,
         chat: str,
@@ -78,6 +229,15 @@ class _LifeTreeMixin:
                     if ev_k not in verbs:
                         verbs.append(ev_k)
             ctx_nodes = list((getattr(self, "_last_assembled_context_nodes", None) or {}).get(chat) or ())
+            now_ts = float(self.clock())
+            precursors = [p for p in self._recent_precursors_for(chat, now_ts) if p != branch]
+            competing_waiting = sum(
+                len(evs or ())
+                for c, evs in (getattr(self, "waiting", None) or {}).items()
+                if c != chat
+            )
+            budget_ratio = self._world_budget_ratio() if hasattr(self, "_world_budget_ratio") else 1.0
+            crowding_cost = min(0.4, 0.1 * competing_waiting) + (0.2 if budget_ratio < 0.25 else 0.0)
             self.maintenance.record_settled_episode(
                 chat=chat,
                 branch=branch,
@@ -86,8 +246,10 @@ class _LifeTreeMixin:
                 was_silent=bool(ended_silently and not has_substantive_work),
                 has_substantive_work=bool(has_substantive_work),
                 context_nodes=ctx_nodes,
+                precursor_nodes=precursors,
+                crowding_cost=crowding_cost,
                 status="completed",
-                now=float(self.clock()),
+                now=now_ts,
             )
         except Exception:
             pass
@@ -1632,6 +1794,13 @@ class _LifeTreeMixin:
         actor = str(ev.get("actor") or "").strip()
         place = str(ev.get("place") or "").strip() or None
         ev_ver = int(ev.get("version") or ev.get("world_seq") or 0)
+        if kind == "world.rule.room_active":
+            # Room messages already have native etiquette-aware delivery (`commons.message`,
+            # including sidebar bystander suppression). Keep `room_active` in WorldEngine state
+            # and `unread_world_changes` without bypassing room etiquette with a duplicate wake.
+            return
+        if kind == "world.rule.artifact_collided" and actor == aid and not ev.get("multi_author"):
+            return
         if kind == "world.peer_observed":
             # Room messages & ambient member updates already have native ASP delivery
             # (`commons.message`, `commons.presence`, `commons.body`); avoid duplicating them
@@ -1640,7 +1809,7 @@ class _LifeTreeMixin:
             if aid not in targets:
                 return
             src_kind = str(ev.get("source_event_kind") or "")
-            if src_kind in ("world.room_updated", "world.agent_updated"):
+            if src_kind in ("world.room_updated", "world.agent_updated", "world.rule.room_active"):
                 if ev_ver > 0:
                     self.world.advance_watermark(aid, ev_ver)
                 return

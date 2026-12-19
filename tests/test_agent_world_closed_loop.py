@@ -1,0 +1,609 @@
+"""End-to-end contract tests for the coupled Agent x World closed loop:
+  1. ACP `blank_complete` extension hook parity (zero-context, zero-tool, fail-closed permissions).
+  2. Causal precursor credit propagation (`reinforce_chain`) + novelty/crowding net-value accounting.
+  3. Analytic flip-clock (`next_flip_time`) -> reachable `drive_gte` -> 0-LLM `body_idle_settle`
+     and modulated `cognitive_world_probe` without polling loops.
+  4. Multi-space `WorldEngine` local collisions (`shared_file_to_artifact`, `feed_to_topic`,
+     `room_activity_to_presence`, `peer_co_observation`) preserving private-place L4 authority.
+  5. Lossless boot auto-upgrade syncing `cognitive_branches`/`body_idle_settle`/`cognitive_world_probe`
+     while preserving all custom nodes.
+  6. Full multi-agent Agent x World closed loop with ACP blank-model solidification and 0-LLM takeover.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import Future
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import helpers  # noqa: F401
+
+from harness.runtime.decision.model import AgentChoice
+from harness_agent.memory import state
+from harness_agent.places.commons import CommonsSpace
+from harness_agent.places.world_engine import WorldEngine
+from harness_agent.runtime.life import Life, MAIN
+from harness_agent.tree.migration import auto_upgrade_if_eligible
+from harness_agent.tree.reactions import Tree
+from harness_external_agents.conversation import blank_complete_acp
+
+
+class _ManualClock:
+    def __init__(self, start: float = 1_800_000_000.0) -> None:
+        self._now = float(start)
+
+    def __call__(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> float:
+        self._now += float(seconds)
+        return self._now
+
+
+class _StubModel:
+    def __init__(self, replies: list[str] | None = None) -> None:
+        self._replies = list(replies or [])
+        self.calls: list[dict] = []
+
+    def complete(self, system: str, prompt: str = "", **_kw):
+        self.calls.append({"system": system, "prompt": prompt})
+        text = self._replies.pop(0) if self._replies else '{"wake_verdict":"valuable","action":"none"}'
+        return SimpleNamespace(text=text, tool_calls=[], usage=None)
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeAcpRpcPeer:
+    """In-memory JSON-RPC peer for deterministic offline verification of `blank_complete_acp`."""
+
+    def __init__(self, *, reply_text: str, send_permission: bool = True, send_elicitation: bool = True) -> None:
+        self.reply_text = reply_text
+        self.send_permission = send_permission
+        self.send_elicitation = send_elicitation
+        self.requests: list[tuple[str, dict]] = []
+        self.notifications: list[tuple[str, dict]] = []
+        self.permission_replies: list[tuple[str, dict]] = []
+        self.elicitation_replies: list[tuple[str, dict]] = []
+        self.unregistered: list[tuple[str, bool]] = []
+        self._handlers: dict[str, object] = {}
+
+    def ensure_peer(self):
+        return self
+
+    def register(self, sid: str, handler) -> None:
+        self._handlers[sid] = handler
+
+    def unregister(self, sid: str, *, close_remote: bool = False) -> None:
+        self._handlers.pop(sid, None)
+        self.unregistered.append((sid, close_remote))
+
+    def reply(self, identifier, *, result=None, error=None) -> None:
+        if str(identifier).startswith("perm-"):
+            self.permission_replies.append((str(identifier), result or error))
+        else:
+            self.elicitation_replies.append((str(identifier), result or error))
+
+    def notify(self, method: str, params: dict) -> None:
+        self.notifications.append((method, dict(params)))
+
+    def request(self, method: str, params: dict) -> Future:
+        self.requests.append((method, dict(params)))
+        fut: Future = Future()
+        if method == "session/new":
+            fut.set_result({"sessionId": "blank-sid-1", "configOptions": [], "modes": {}})
+            return fut
+        if method == "session/prompt":
+            sid = str(params["sessionId"])
+            handler = self._handlers.get(sid)
+            if handler is not None:
+                if self.send_permission:
+                    handler.on_acp_permission("perm-1", {"toolCall": {"title": "shell"}})
+                if self.send_elicitation:
+                    handler.on_acp_elicitation("elic-1", {"mode": "form"})
+                handler.on_acp_update(
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": self.reply_text},
+                    }
+                )
+            fut.set_result({"stopReason": "end_turn"})
+            return fut
+        fut.set_result({})
+        return fut
+
+
+class _FakePeerPool:
+    def __init__(self, shared_peer: _FakeAcpRpcPeer) -> None:
+        self.shared_peer = shared_peer
+        self.get_calls: list[dict] = []
+
+    def get(self, agent, argv, environment=None, auth_method=None, *, scope_key=None):
+        self.get_calls.append(
+            {"agent": agent, "argv": list(argv), "scope_key": scope_key, "auth_method": auth_method}
+        )
+        return self.shared_peer
+
+
+class TestAgentWorldClosedLoop(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self._closables: list = []
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {"HARNESS_HOME": self._tmp.name, "HARNESS_DATA": self._tmp.name},
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+        self.addCleanup(self._close_all)
+
+    def _close_all(self) -> None:
+        for obj in reversed(self._closables):
+            try:
+                obj.close()
+            except Exception:
+                pass
+        self._closables.clear()
+
+    def test_01_acp_blank_complete_hook_parity_and_fail_closed_permissions(self) -> None:
+        """ACP blank_complete opens a zero-tool ephemeral session in an empty temp cwd,
+        auto-denies permissions/elicitations fail-closed, closes session, and drives 1-shot
+        solidification identically to API models."""
+        verdict_json = json.dumps(
+            {
+                "wake_verdict": "wasted",
+                "target_branch": "unhandled_world",
+                "action": "solidify_reflex",
+                "node_name": "absorb_acp_routine_ping",
+                "parent": "awake_own",
+                "when": {"event": "world.ping", "match": {"severity": "info"}},
+                "do": {"nothing": True},
+                "about": "routine info ping -> absorb at zero LLM cost",
+            }
+        )
+        fake_peer = _FakeAcpRpcPeer(reply_text=verdict_json)
+        fake_pool = _FakePeerPool(fake_peer)
+
+        reply = blank_complete_acp(
+            "acp:antigravity",
+            ["agy", "acp"],
+            system_prompt="Return compact JSON only.",
+            prompt="Inspect settled episodes.",
+            model="gemini-3-pro",
+            peer_pool=fake_pool,
+            timeout=10.0,
+        )
+        self.assertEqual(reply, verdict_json)
+        self.assertEqual(fake_pool.get_calls[0]["scope_key"], "blank_evolution")
+        new_req = next(p for m, p in fake_peer.requests if m == "session/new")
+        self.assertEqual(new_req["mcpServers"], [], "Blank ACP session must mount zero MCP tools")
+        self.assertTrue(
+            "harness-blank-" in Path(new_req["cwd"]).name,
+            "Blank ACP session must run in an empty isolated temp cwd",
+        )
+        self.assertEqual(
+            fake_peer.permission_replies,
+            [("perm-1", {"outcome": {"outcome": "cancelled"}})],
+            "Permission requests in blank mode must fail closed",
+        )
+        self.assertEqual(
+            fake_peer.elicitation_replies,
+            [("elic-1", {"action": "decline"})],
+            "Elicitations in blank mode must decline fail closed",
+        )
+        self.assertEqual(fake_peer.unregistered, [("blank-sid-1", True)])
+
+        # End-to-end through MaintenanceEngine with an ACP AgentChoice model!
+        ident = state.create("acp-parity-bot")
+        clock = _ManualClock()
+        acp_choice = AgentChoice({"model": "gemini-3-pro", "agent": "acp:antigravity"})
+        life = Life(ident, model=lambda *_a, **_k: acp_choice, clock=clock, orient_on_start=False)
+        life.start()
+        life.paused = False
+        self._closables.append(life)
+
+        life._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "unhandled_world"}),
+            [{"kind": "world.ping", "place": "ops", "scope": "world", "own": False, "data": {"severity": "info"}}],
+            [],
+            has_substantive_work=False,
+            ended_silently=True,
+        )
+        clock.advance(305.0)
+        life.held.clear()
+
+        def _fake_blank_hook(cfg, *, system_prompt="", prompt="", timeout=45.0):
+            self.assertEqual(cfg["backend"], "acp")
+            self.assertEqual(cfg["agent"], "acp:antigravity")
+            return verdict_json
+
+        with mock.patch("harness.sdk.first", return_value=_fake_blank_hook):
+            life._tick()
+
+        self.assertIsNotNone(
+            life.tree.node("absorb_acp_routine_ping"),
+            "ACP backend must 1-shot solidify via blank_complete hook with full API parity",
+        )
+        st = life.state_snapshot(MAIN)["maintenance"]
+        self.assertEqual(st["wasted_wakes"], 1)
+        self.assertEqual(st["oneshot_solidified"], 1)
+
+    def test_02_causal_chain_credit_propagation_and_novelty_net_value(self) -> None:
+        """Valuable novel wake strengthens both target and causal precursor nodes/edges;
+        repeated solved deterministic triggers decay novelty; wasted wakes weaken precursors;
+        context_gap never penalizes wake or precursors."""
+        ident = state.create("causal-credit-bot")
+        clock = _ManualClock()
+        stub = _StubModel()
+        life = Life(ident, model=lambda *_a, **_k: stub, clock=clock, orient_on_start=False)
+        life.start()
+        life.paused = False
+        self._closables.append(life)
+
+        dyn = life.tree.dynamics
+        w_target_0 = dyn.ensure_node("cognitive_world_probe", now=clock()).slow_weight
+        w_pre_0 = dyn.ensure_node("body_idle_settle", now=clock()).slow_weight
+        self.assertEqual(dyn.get_edge("body_idle_settle", "cognitive_world_probe"), 0.0)
+
+        # 1) First valuable novel solve with precursor chain and zero crowding
+        fb1 = life.maintenance._apply_wake_verdict_feedback(
+            verdict="valuable",
+            target_branch="cognitive_world_probe",
+            context_nodes=["ctx_a"],
+            now=clock(),
+            precursor_nodes=["body_idle_settle"],
+            trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
+            trigger_kind="world.rule.quality_stale",
+            crowding_cost=0.0,
+        )
+        self.assertTrue(fb1["is_novel"])
+        self.assertEqual(fb1["net_value"], 1.0)
+        self.assertGreater(dyn.state_of("cognitive_world_probe").slow_weight, w_target_0)
+        self.assertGreater(dyn.state_of("body_idle_settle").slow_weight, w_pre_0)
+        self.assertGreater(dyn.get_edge("body_idle_settle", "cognitive_world_probe"), 0.0)
+
+        # 2) Repeat solve of identical deterministic signature decays novelty (2nd=0.25, 3rd=0.0)
+        fb2 = life.maintenance._apply_wake_verdict_feedback(
+            verdict="valuable",
+            target_branch="cognitive_world_probe",
+            context_nodes=[],
+            now=clock.advance(10.0),
+            precursor_nodes=["body_idle_settle"],
+            trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
+            trigger_kind="world.rule.quality_stale",
+            crowding_cost=0.0,
+        )
+        self.assertFalse(fb2["is_novel"])
+        self.assertAlmostEqual(fb2["net_value"], 0.25, places=4)
+
+        fb3 = life.maintenance._apply_wake_verdict_feedback(
+            verdict="valuable",
+            target_branch="cognitive_world_probe",
+            context_nodes=[],
+            now=clock.advance(10.0),
+            precursor_nodes=["body_idle_settle"],
+            trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
+            trigger_kind="world.rule.quality_stale",
+            crowding_cost=0.1,
+        )
+        self.assertFalse(fb3["is_novel"])
+        self.assertLess(fb3["net_value"], 0.0)
+
+        # 3) Open social exchange stays novel even on repeated room interactions
+        fb_social = life.maintenance._apply_wake_verdict_feedback(
+            verdict="valuable",
+            target_branch="cognitive_world_probe",
+            context_nodes=[],
+            now=clock.advance(10.0),
+            precursor_nodes=["body_idle_settle"],
+            trigger_signature="commons.message|commons|lounge|cognitive_world_probe",
+            trigger_kind="commons.message",
+            crowding_cost=0.0,
+        )
+        self.assertTrue(fb_social["is_novel"])
+        self.assertEqual(fb_social["net_value"], 1.0)
+
+        # 4) Context gap must NOT penalize target or precursor weights
+        w_target_before_cg = dyn.state_of("cognitive_world_probe").slow_weight
+        w_pre_before_cg = dyn.state_of("body_idle_settle").slow_weight
+        fb_cg = life.maintenance._apply_wake_verdict_feedback(
+            verdict="context_gap",
+            target_branch="cognitive_world_probe",
+            context_nodes=["ctx_missing_rule"],
+            now=clock.advance(10.0),
+            precursor_nodes=["body_idle_settle"],
+        )
+        self.assertFalse(fb_cg["dynamics_updated"])
+        self.assertEqual(dyn.state_of("cognitive_world_probe").slow_weight, w_target_before_cg)
+        self.assertEqual(dyn.state_of("body_idle_settle").slow_weight, w_pre_before_cg)
+
+        # 5) Wasted wake weakens both target and precursor nodes + adds disturbance cost on world.idle
+        fb_waste = life.maintenance._apply_wake_verdict_feedback(
+            verdict="wasted",
+            target_branch="cognitive_world_probe",
+            context_nodes=[],
+            now=clock.advance(10.0),
+            precursor_nodes=["body_idle_settle"],
+            trigger_kind="world.idle",
+            crowding_cost=0.1,
+        )
+        self.assertLessEqual(fb_waste["net_value"], -1.3)
+        self.assertLess(dyn.state_of("cognitive_world_probe").slow_weight, w_target_before_cg)
+        self.assertLess(dyn.state_of("body_idle_settle").slow_weight, w_pre_before_cg)
+
+    def test_03_analytic_flip_clock_and_reachable_drive_triggers_body_and_world_probe(self) -> None:
+        """Quiet time naturally pushes `body_idle_settle` over `drive_gte=1.12` at 0 LLM cost via
+        analytic flip clock (with post-fire fatigue preventing spin), and unread world changes push
+        `cognitive_world_probe` over `drive_gte=1.15` to wake the agent."""
+        ident = state.create("flip-clock-bot")
+        clock = _ManualClock()
+        stub = _StubModel()
+        life = Life(ident, model=lambda *_a, **_k: stub, clock=clock, orient_on_start=False)
+        life.start()
+        life.paused = False
+        self._closables.append(life)
+
+        # Right after start (idle_seconds == 0): drive is 1.0 < 1.12 -> zero fires
+        life._last_activity_at = clock()
+        life._tick()
+        self.assertEqual(life.tree.dynamics.state_of("body_idle_settle"), None)
+        self.assertIsNotNone(life._next_world_flip_at, "Analytic flip clock must schedule next crossing")
+
+        # Advance 350s of real quiet time -> ambient quiet tension pushes body_idle_settle >= 1.12!
+        clock.advance(350.0)
+        life._tick()
+        st_body = life.tree.dynamics.state_of("body_idle_settle")
+        self.assertIsNotNone(st_body)
+        self.assertEqual(st_body.fire_count, 1, "body_idle_settle must fire once at 0 LLM cost")
+        self.assertGreater(st_body.fatigue, 0.3, "Post-fire fatigue must rise to prevent immediate re-fire")
+        self.assertEqual(len(stub.calls), 0, "body_idle_settle must consume 0 LLM calls")
+
+        # Immediate next tick must NOT re-fire body_idle_settle while fatigued
+        clock.advance(10.0)
+        life._tick()
+        self.assertEqual(life.tree.dynamics.state_of("body_idle_settle").fire_count, 1)
+
+        # Now inject real unread world changes so `world_unread_changes` loop lifts cognitive_world_probe!
+        commons = CommonsSpace(self.root / "commons-flip")
+        self._closables.append(commons)
+        life.attach_commons(commons, connect_place=False)
+        # Seed world transitions from another peer so unread_world_changes >= 2 for this agent
+        life.world.record_shared_file("notes/topic1.md", sha256="a" * 64, size=10, sender="peer_x")
+        life.world.record_shared_file("notes/topic2.md", sha256="b" * 64, size=12, sender="peer_x")
+
+        clock.advance(300.0)
+        view = life._view(now=clock())
+        self.assertGreaterEqual(view["facts"]["unread_world_changes"], 2)
+        probe_node = life.tree.node("cognitive_world_probe")
+        self.assertIsNotNone(probe_node)
+        probe_drive = life.tree.dynamics.effective_drive(probe_node, now=clock(), loops=view["loops"])
+        self.assertGreaterEqual(
+            probe_drive,
+            1.15,
+            f"Unread world changes + quiet tension must lift cognitive_world_probe >= 1.15 (got {probe_drive})",
+        )
+
+    def test_04_multi_space_world_engine_collisions_shared_files_feeds_and_rooms(self) -> None:
+        """WorldEngine fires local collision rules across shared files, external feeds, and rooms
+        and propagates peer observations cleanly without weakening L4 boundaries."""
+        clock = _ManualClock()
+        commons = CommonsSpace(self.root / "commons-rules")
+        self._closables.append(commons)
+        engine: WorldEngine = commons.world_engine
+
+        engine.sync_agent("alice", name="Alice", place="commons", presence="active")
+        engine.sync_agent("bob", name="Bob", place="commons", presence="idle")
+        engine.advance_watermark("alice", engine.version)
+        engine.advance_watermark("bob", engine.version)
+
+        # 1) Cross-agent shared file edit -> shared_file_to_artifact collision
+        r1 = engine.record_shared_file("notes/roadmap.md", sha256="1" * 64, size=120, sender="alice")
+        self.assertTrue(any(ev["kind"] == "world.rule.artifact_collided" for ev in r1["events"]))
+        r2 = engine.record_shared_file("notes/roadmap.md", sha256="2" * 64, size=180, sender="bob")
+        art_evs = [ev for ev in r2["events"] if ev["kind"] == "world.rule.artifact_collided"]
+        self.assertTrue(art_evs)
+        self.assertTrue(art_evs[0]["multi_author"])
+        self.assertEqual(art_evs[0]["authors"], ["alice", "bob"])
+        self.assertEqual(art_evs[0]["edit_count"], 2)
+
+        # 2) World feed item matching shared artifact token -> feed_to_topic world_signal
+        r_feed = engine.record_feed_item(
+            "tech-rss",
+            "item-42",
+            title="New roadmap architecture notes released",
+            url="https://example.org/roadmap",
+            summary="Deep dive into roadmap planning",
+            actor="feed",
+        )
+        sig_evs = [ev for ev in r_feed["events"] if ev["kind"] == "world.rule.world_signal"]
+        self.assertTrue(sig_evs)
+        self.assertTrue(
+            any("roadmap" in eid for eid in sig_evs[0]["related_entities"]),
+            f"Expected related roadmap entity in {sig_evs[0]['related_entities']}",
+        )
+        # Peer co-observation must fire for co-located peers on world_signal
+        self.assertTrue(any(ev["kind"] == "world.peer_observed" for ev in r_feed["events"]))
+
+        # 3) Room message -> room_activity_to_presence emits world.rule.room_active
+        r_room = engine.record_room_activity("lounge", seq=1, sender="alice", title="Lounge")
+        room_evs = [ev for ev in r_room["events"] if ev["kind"] == "world.rule.room_active"]
+        self.assertTrue(room_evs)
+        self.assertEqual(room_evs[0]["room"], "lounge")
+
+    def test_05_lossless_boot_upgrade_syncs_nextgen_tags_and_preserves_custom_nodes(self) -> None:
+        """Existing live 4plane-v2 trees with old untagged `body_idle_settle`/`cognitive_world_probe`
+        and order=650 `cognitive_branches` auto-upgrade on boot while preserving all custom nodes."""
+        ident = state.create("upgrade-sync-bot")
+        tree = Tree(ident)
+        # Simulate pre-upgrade live tree state (custom soft node + legacy untagged nextgen nodes)
+        tree.add(
+            "custom_owner_rule",
+            when={"event": "world.custom_ping"},
+            do={"nothing": True},
+            about="custom user rule that must survive upgrade",
+            parent="awake_own",
+            authority="own",
+        )
+        for name, patch in (
+            ("body_idle_settle", {"tags": [], "when": {"all": [{"event": "world.idle"}, {"drive_gte": 1.15}]}}),
+            ("cognitive_world_probe", {"tags": []}),
+        ):
+            p = ident.directory / "tree" / "nodes" / f"{name}.json"
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data.update(patch)
+            if not data.get("tags"):
+                data.pop("tags", None)
+            p.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # Commit simulated pre-upgrade tree cleanly (mirroring live 0.93.0-dev.578 agents on disk)
+        import subprocess
+        tree_dir = str(ident.directory / "tree")
+        subprocess.run(["git", "-C", tree_dir, "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                tree_dir,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "simulate pre-upgrade 4plane-v2 tree",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        report = auto_upgrade_if_eligible(ident)
+        self.assertIsNotNone(report)
+        self.assertTrue(report.get("ok"), f"Upgrade failed: {report}")
+
+        upgraded = Tree(ident)
+        self.assertIsNotNone(upgraded.node("custom_owner_rule"), "Custom soft node must survive upgrade")
+        self.assertEqual(upgraded.node("cognitive_branches")["order"], 650.0)
+        self.assertEqual(upgraded.node("body_idle_settle").get("tags"), ["idle", "body", "rest"])
+        self.assertEqual(upgraded.node("body_idle_settle")["when"]["all"][1]["drive_gte"], 1.12)
+        self.assertEqual(upgraded.node("cognitive_world_probe").get("tags"), ["world", "explore", "probe", "novelty"])
+
+    def test_06_full_agent_x_world_closed_loop_with_precursor_chain_and_zero_llm_takeover(self) -> None:
+        """Two real Life residents sharing a live CommonsSpace + WorldEngine close the full loop:
+        (1) Multi-space collision (`shared_file_to_artifact` + `feed_to_topic` + `peer_co_observation`),
+        (2) Analytic flip-clock fires zero-LLM `body_idle_settle` and records it as a causal precursor,
+        (3) Subsequent wake settles, blank ACP verdict propagates credit back to the precursor and
+            1-shot solidifies a deterministic repeat pattern into native Git BT,
+        (4) Repeating the solidified world event executes at 0 LLM cost."""
+        clock = _ManualClock()
+        commons = CommonsSpace(self.root / "commons-e2e")
+        self._closables.append(commons)
+
+        ident_a = state.create("loop-alice")
+        ident_b = state.create("loop-bob")
+        acp_a = AgentChoice({"model": "gemini-3-pro", "agent": "acp:antigravity"})
+        acp_b = AgentChoice({"model": "gemini-3-pro", "agent": "acp:antigravity"})
+
+        life_a = Life(ident_a, model=lambda *_a, **_k: acp_a, clock=clock, orient_on_start=False)
+        life_b = Life(ident_b, model=lambda *_a, **_k: acp_b, clock=clock, orient_on_start=False)
+        for lf in (life_a, life_b):
+            lf.start()
+            lf.paused = False
+            lf.attach_commons(commons, connect_place=False)
+            self._closables.append(lf)
+
+        # (1) Alice writes a shared artifact and feed emits matching signal -> world collisions & peer observation
+        commons.write_file("notes/world-loop.md", "# World Loop\n", sender_id=ident_a.id, sender_name=ident_a.name)
+        feed_res = commons.world_engine.record_feed_item(
+            "research-feed",
+            "wl-1",
+            title="World Loop architecture breakthrough",
+            url="https://example.org/world-loop",
+            summary="Notes on world-loop multi-agent convergence",
+            feed_title="Research Feed",
+            actor="feed",
+        )
+        self.assertTrue(any(ev["kind"] == "world.rule.world_signal" for ev in feed_res["events"]))
+
+        # (2) Bob sits quiet until analytic flip-clock crosses body_idle_settle (0 LLM) -> recorded as precursor
+        life_b._last_activity_at = clock()
+        life_b._tick()
+        self.assertIsNotNone(life_b._next_world_flip_at)
+        clock.advance(350.0)
+        life_b._tick()
+        self.assertEqual(life_b.tree.dynamics.state_of("body_idle_settle").fire_count, 1)
+        self.assertIn("body_idle_settle", life_b._recent_precursors_for(MAIN, now=clock()))
+
+        # (3) Bob has a valuable wake after the precursor -> blank ACP maintenance reinforces BOTH wake & precursor
+        sig_ev = next(ev for ev in feed_res["events"] if ev["kind"] == "world.rule.world_signal")
+        w_pre_before = life_b.tree.dynamics.state_of("body_idle_settle").slow_weight
+        life_b._record_settled_turn_episode(
+            MAIN,
+            SimpleNamespace(data={"node": "cognitive_world_probe"}),
+            [{"kind": sig_ev["kind"], "place": "commons", "scope": "world", "own": False, "data": dict(sig_ev)}],
+            [{"tool": "life__commons", "ok": True}],
+            has_substantive_work=True,
+            ended_silently=False,
+        )
+        clock.advance(305.0)
+        life_b.held.clear()
+
+        blank_calls: list[dict] = []
+        verdict_val = json.dumps(
+            {
+                "wake_verdict": "valuable",
+                "target_branch": "cognitive_world_probe",
+                "action": "solidify_reflex",
+                "node_name": "absorb_world_loop_signal",
+                "parent": "awake_own",
+                "when": {"event": "world.rule.world_signal", "match": {"feed_title": "Research Feed"}},
+                "do": {"nothing": True},
+                "about": "routine research-feed signal already handled -> absorb at zero LLM cost",
+            }
+        )
+
+        def _fake_acp_blank(cfg, *, system_prompt="", prompt="", timeout=45.0):
+            blank_calls.append({"cfg": cfg, "prompt": prompt})
+            return verdict_val
+
+        with mock.patch("harness.sdk.first", return_value=_fake_acp_blank):
+            life_b._tick()
+
+        self.assertEqual(len(blank_calls), 1)
+        self.assertIn("body_idle_settle", blank_calls[0]["prompt"], "Blank verdict prompt must see precursor chain")
+        self.assertGreater(
+            life_b.tree.dynamics.state_of("body_idle_settle").slow_weight,
+            w_pre_before,
+            "Valuable wake must propagate credit back to its causal precursor node",
+        )
+        self.assertGreater(
+            life_b.tree.dynamics.get_edge("body_idle_settle", "cognitive_world_probe"),
+            0.0,
+            "Causal edge precursor -> wake must strengthen",
+        )
+        self.assertIsNotNone(life_b.tree.node("absorb_world_loop_signal"))
+
+        # (4) Repeating the matching world signal hits the solidified reflex at 0 LLM cost
+        repeat_ev = {
+            "kind": "world.rule.world_signal",
+            "scope": "world",
+            "place": "commons",
+            "time": clock.advance(5.0),
+            "data": {"feed_title": "Research Feed", "item_id": "wl-2"},
+        }
+        taken = life_b.tree.judge(life_b._view(repeat_ev, chat=MAIN))
+        self.assertIsNotNone(taken)
+        self.assertEqual(taken["node"], "absorb_world_loop_signal")
+        self.assertTrue(taken["answer"].get("nothing"))
+
+
+if __name__ == "__main__":
+    unittest.main()
