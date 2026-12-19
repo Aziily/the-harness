@@ -1290,6 +1290,130 @@ class _LifeContextMixin:
         base["memory_ledger"] = self.tree_memory_ledger(chat=chat)
         return base
 
+    def build_blank_maintenance_context(
+        self,
+        *,
+        event: dict | None = None,
+        settled_episodes: list[dict] | None = None,
+        task_prompt: str = "",
+        limit: int = 8,
+    ) -> dict:
+        """Assemble strictly objective, persona-free context for `evolution.*` blank-model
+        maintenance passes (`has_cognitive_context == False`).
+
+        Never mounts SOUL.md, USER.md, hot memory, private chat transcripts, or cognitive
+        providers—only the soft Behavior Tree JSON view, objective settled episodes, and the
+        explicit maintenance task prompt/schema.
+        """
+        ev = event if isinstance(event, dict) else {}
+        ev_data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        slices: list[dict] = []
+
+        # 1. Objective soft Behavior Tree JSON outline (no private metadata)
+        soft_nodes = [
+            {
+                "name": n.get("name"),
+                "kind": n.get("kind"),
+                "parent": n.get("parent"),
+                "order": n.get("order"),
+                "enabled": bool(n.get("enabled", True)),
+                "when": n.get("when"),
+                "do": n.get("do"),
+                "about": n.get("about", ""),
+            }
+            for n in (self.tree.data.get("nodes") or ())
+            if isinstance(n, dict) and n.get("invariant") == "soft"
+        ]
+        slices.append({
+            "source": "evolution",
+            "label": "tree_outline",
+            "content": json.dumps(soft_nodes, ensure_ascii=False)[:2400],
+        })
+
+        # 2. Objective settled episodes (caller-provided or scrubbed from experience stream)
+        ep_rows: list[dict] = []
+        raw_eps = settled_episodes
+        if raw_eps is None and isinstance(ev_data.get("settled_episodes"), list):
+            raw_eps = ev_data["settled_episodes"]
+        if raw_eps is None and hasattr(self, "experience"):
+            try:
+                for row in reversed(self.experience.entries()):
+                    if not isinstance(row, dict) or row.get("kind") != "self_action":
+                        continue
+                    if str(row.get("status") or "") not in ("completed", "handled"):
+                        continue
+                    trig_ev = row.get("trigger_event") if isinstance(row.get("trigger_event"), dict) else {}
+                    ep_rows.append({
+                        "trigger_kind": str(trig_ev.get("kind") or row.get("trigger") or ""),
+                        "trigger_place": str(trig_ev.get("place") or row.get("place") or ""),
+                        "trigger_provenance": str(trig_ev.get("provenance") or row.get("trigger_provenance") or ""),
+                        "outcome": str(row.get("outcome") or "")[:160],
+                        "status": str(row.get("status") or ""),
+                    })
+                    if len(ep_rows) >= max(1, int(limit)):
+                        break
+            except Exception:
+                ep_rows = []
+        elif isinstance(raw_eps, list):
+            ep_rows = [dict(r) for r in raw_eps[: max(1, int(limit))] if isinstance(r, dict)]
+
+        if ep_rows:
+            slices.append({
+                "source": "evolution",
+                "label": "objective_episodes",
+                "content": json.dumps(ep_rows, ensure_ascii=False)[:2200],
+            })
+
+        # 3. Objective maintenance task prompt / output schema
+        prompt_text = str(task_prompt or ev_data.get("task_prompt") or ev.get("text") or "").strip()
+        if prompt_text:
+            slices.append({
+                "source": "evolution",
+                "label": "maintenance_task",
+                "content": prompt_text[:3600],
+            })
+
+        rendered = "\n\n".join(f"[{s['label']}]\n{s['content']}" for s in slices if s.get("content"))
+        return {
+            "providers": [],
+            "texts": [],
+            "memory": [],
+            "memory_sources": {},
+            "skills": [],
+            "nodes": [],
+            "all_nodes": [],
+            "items": [],
+            "provider_blocks": [],
+            "slices": slices,
+            "rendered": rendered,
+            "full_rendered": rendered,
+            "blank_mode": True,
+            "has_cognitive_context": False,
+            "event_kind": str(ev.get("kind") or "evolution.maintain_settled"),
+        }
+
+    @staticmethod
+    def _is_blank_evolution_request(
+        action: dict | None,
+        cand_events: list[dict],
+        *,
+        job_kind: str = "owner",
+    ) -> dict | None:
+        if str(job_kind or "").strip().lower() == "blank_evolution":
+            for ev in cand_events:
+                if isinstance(ev, dict):
+                    return ev
+            return {"kind": "evolution.maintain_settled", "scope": "internal", "data": {}}
+        for ev in cand_events:
+            if isinstance(ev, dict) and str(ev.get("kind") or "").startswith("evolution."):
+                return ev
+        if isinstance(action, dict):
+            for k in ("name", "verb", "tool"):
+                val = str(action.get(k) or "")
+                if val.startswith("evolution."):
+                    return {"kind": val, "scope": "internal", "data": {}}
+        return None
+
     def assemble_context(
         self,
         chat: str,
@@ -1305,7 +1429,13 @@ class _LifeContextMixin:
     ) -> dict:
         """Evaluate the Behavior Tree's `inject` subtrees (Parallel merge + Selector
         override + Sequence) for any cognitive entry or action, returning stateless provider
-        blocks plus ephemeral working context (micro-prompts, scoped/hot memories, skills)."""
+        blocks plus ephemeral working context (micro-prompts, scoped/hot memories, skills).
+
+        For `evolution.*` events (or `job_kind == 'blank_evolution'`), strictly enforces
+        zero-context blank-model isolation (`has_cognitive_context == False`): strips all
+        persona/SOUL/hot-memory/private-history providers and surfaces only objective tree
+        JSON, settled episodes, and the maintenance schema.
+        """
         if event is not None or events is not None:
             explicit_raw: list[dict] = []
             if isinstance(event, dict):
@@ -1315,6 +1445,10 @@ class _LifeContextMixin:
             cand_events = self._filter_context_events(chat, explicit_raw)
         else:
             cand_events = self._current_events_for_chat(chat)
+
+        evo_event = self._is_blank_evolution_request(action, cand_events, job_kind=job_kind)
+        if evo_event is not None:
+            return self.build_blank_maintenance_context(event=evo_event)
 
         if not cand_events:
             bb = self._view(chat=chat, action=action)
@@ -1759,6 +1893,8 @@ class _LifeContextMixin:
             "provider_blocks": provider_blocks,
             "rendered": rendered,
             "full_rendered": "\n\n".join(full_parts),
+            "blank_mode": False,
+            "has_cognitive_context": True,
             **({"first_fire_provenance": first_fire_provenance} if first_fire_provenance else {}),
             **({"inject_errors": inject_errors} if inject_errors else {}),
             **({"archived_skips": archived_skips} if archived_skips else {}),

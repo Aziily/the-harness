@@ -1,0 +1,6 @@
+---
+agent: minor
+---
+Add 1-shot reversible Behavior Tree solidification (`MaintenanceEngine.solidify_one_shot` with Gate 0 hard prohibition on irreversible effects and objective `action_settled` success gating), in-place counterexample `wrap` splitting (`split_on_counterexample` with non-generalizable predicate filtering and replay gate), contested whole-cell drift vs. irreducible semantic ambiguity tracking (`record_contested_resolution`, persisted outside Git), `slow_weight`-based bounded pruning and redundant sibling merging (`prune_and_merge`), and a strictly persona-free zero-context blank-model maintenance channel (`evolution.*` context isolation with `has_cognitive_context=False` and `maintain_from_settled_episodes` enforcing 5 deterministic gates), with live telemetry exposed in `Life.state_snapshot()["maintenance"]`.
+<!-- zh -->
+新增可逆动作一次即固化（`MaintenanceEngine.solidify_one_shot`，含 Gate 0 不可逆效果硬禁令与客观 `action_settled` 成功门禁）、反例原地 `wrap` 拆细（`split_on_counterexample`，含不可泛化谓词过滤与回放校验）、`contested` 环境整体漂移与不可约语义歧义分流（`record_contested_resolution`，状态持久化于 Git 之外）、基于 `slow_weight` 的有界复杂度剪枝与等价兄弟合并（`prune_and_merge`），以及严格屏蔽人物设定/记忆/私聊历史的零上下文白模独立维护通道（`evolution.*` 事件强制 `has_cognitive_context=False`，`maintain_from_settled_episodes` 执行 5 道确定性门禁），并在 `Life.state_snapshot()["maintenance"]` 暴露维护遥测计数。

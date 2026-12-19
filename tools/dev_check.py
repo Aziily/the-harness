@@ -103,6 +103,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_bt_behavior_skill_guard",
     "test_bt_dynamics_and_modulated_selection",
     "test_world_novelty_coalescing_and_contagion",
+    "test_oneshot_solidify_and_blank_maintenance",
     "test_cooldown_scope_and_waiting_release",
     "test_departure_suspension",
     "test_tree_evolve_target_alias",
