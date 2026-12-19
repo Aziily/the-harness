@@ -104,6 +104,13 @@ from harness_agent.runtime.scope import Scope, resolve_action_targets, scope_of
 from harness_agent.runtime.session import Interrupted, Session
 from harness_agent.runtime.worker import WorkerRegistry
 from harness_agent.safety.approvals import Approvals, parse as parse_code
+from harness_agent.safety.novelty import (
+    ContagionMonitor,
+    NOVELTY_STATE_FILENAME,
+    SelfWakeNoveltyGuard,
+    event_coalesce_key,
+    event_delivery_seq,
+)
 from harness_agent.tree.policy_compiler import (
     PolicyCompiler,
     classify_error,
@@ -444,6 +451,9 @@ class Life(
                     self._commons_seen_seq[str(seen_chat)] = int(seen_value)
             except (TypeError, ValueError):
                 continue
+        self._observed_seq: dict[str, int] = dict(self._commons_seen_seq)
+        self.novelty = SelfWakeNoveltyGuard(identity.directory / NOVELTY_STATE_FILENAME, clock=clock)
+        self.contagion = ContagionMonitor(clock=clock)
         self._last_room_to_personal_wake_at: float | None = None
         self.feeds = FeedWatch(identity.directory, clock=clock, fetcher=feed_fetcher)
         self.showcase_store = Showcase(identity, clock=clock)
@@ -1800,7 +1810,12 @@ class Life(
             row = self.chats.record(chat, "event", quiet=quiet_ws, kind=kind, place=place, data=data,
                                     source=entry.get("source"), addressed=bool(data.get("addressed")),
                                     **({"own": True} if own else {}))
-        if own and kind not in ("asp.outcome", "folder.changed"):
+        if kind == "commons.message" and not own:
+            self.novelty.record_reciprocation(f"room:{str(data.get('room') or COMMONS_DEFAULT_ROOM).strip()}")
+        is_mediated_ev = self._event_is_mediated(data)
+        if own and kind not in ("asp.outcome", "folder.changed") and not is_mediated_ev:
+            if kind not in self._INTERNAL_KINDS and kind != "commons.message":
+                self.contagion.record_self_wake_suppressed(1)
             return
         if own and kind == "folder.changed" and from_skill:
             return
@@ -1838,25 +1853,37 @@ class Life(
                 others=bool(how.get("others")),
                 timestamp=row.get("time") if isinstance(row, dict) else None,
             )
-        if kind == "commons.message" and not own:
-            msg_seq = int(data.get("seq") or 0)
-            delivered_seq = int(self._commons_seen_seq.get(chat, 0) or 0)
-            if msg_seq > 0 and delivered_seq > 0 and msg_seq <= delivered_seq:
-                # Already delivered to this room session via pre-send freshness guard or
-                # `commons(op='read')`; chat history recorded it above, so skip re-queue/re-wake.
-                return
+        ev_is_self = bool(
+            own
+            or str(data.get("provenance") or "").strip().lower() in ("self", "own")
+            or str(data.get("origin_actor") or "").strip() in (self.identity.id, f"resident:{self.identity.id}")
+        )
         ev_provenance = (
             "own"
             if own
             else (
-                "owner"
-                if bool(data.get("owner") or data.get("from_owner"))
-                else ("peer" if kind.startswith("commons.") else "external")
+                "self"
+                if ev_is_self
+                else (
+                    "owner"
+                    if bool(data.get("owner") or data.get("from_owner"))
+                    else ("peer" if kind.startswith("commons.") else "external")
+                )
             )
         )
         event = {"seq": row["seq"], "time": float(self.clock()), "kind": kind, "scope": scope, "place": place, "data": data,
                  "addressed": bool(data.get("addressed")), "end": entry.get("end"), "verb": entry.get("verb"),
-                 "own": own, "provenance": ev_provenance, "others": how.get("others")}
+                 "own": (False if (ev_is_self and is_mediated_ev) else own), "provenance": ev_provenance, "others": how.get("others")}
+        if event_coalesce_key(event) is not None and not own:
+            dseq = event_delivery_seq(event)
+            obs_seq = self._observed_seq_for(chat)
+            if dseq > 0 and obs_seq > 0 and dseq <= obs_seq:
+                self.contagion.record_coalesced(1)
+                return
+        if ev_is_self and not (kind == "folder.changed" and not is_mediated_ev):
+            allowed_nov, _ = self._check_and_record_self_wake_novelty(chat, event, record_on_allow=False)
+            if not allowed_nov:
+                return
         # Zero-hidden-timer event-driven CDL receipt check closure & lazy expiration.
         if self._pending_checks:
             try:
@@ -1870,6 +1897,9 @@ class Life(
         )
         if queued_waiting:
             self.waiting.setdefault(chat, []).append(event)
+            if event_coalesce_key(event) is not None and len(self.waiting.get(chat) or ()) > 1:
+                self._coalesce_waiting_for(chat)
+                event = (self.waiting.get(chat) or [event])[-1]
         if departed:
             # Departure-Scoped Suspension: while departed from `chat`, persist events into
             # history & `self.waiting[chat]` without waking `chat`, advancing `_commons_seen_seq`,
@@ -2390,7 +2420,15 @@ class Life(
         """Evaluate the Behavior Tree from its root on `event`. Supports multi-step `Sequence`
         skill subtrees (halting on first skill failure) and `Selector` fallbacks (advancing to
         the next fallback sibling or model wake when a skill leaf fails at runtime)."""
-        if event.get("own") and event.get("kind") not in ("room.handoff", "folder.changed"):
+        allowed_nov, mediated_self = self._check_and_record_self_wake_novelty(chat, event, record_on_allow=True)
+        if not allowed_nov:
+            drop_seqs = set(self._valid_seqs(event.get("coalesced_seqs"))) if isinstance(event, dict) else set()
+            if isinstance(event, dict) and event.get("seq") is not None:
+                drop_seqs.add(event["seq"])
+            if drop_seqs:
+                self._pop_waiting_seqs(chat, drop_seqs)
+            return None
+        if event.get("own") and event.get("kind") not in ("room.handoff", "folder.changed") and not mediated_self:
             return None
         if event.get("scope") == "muted":
             return None
@@ -2730,6 +2768,7 @@ class Life(
                 self.remind(answer["remind"], chat=chat, node=taken["node"])
             self._maybe_notify(answer, chat, event)
             self.tree.counted(taken["node"], True)
+            self.contagion.record_zero_llm(1)
             return True
         elif "remind" in answer:
             self.remind(answer["remind"], chat=chat, node=taken["node"])
@@ -2737,6 +2776,7 @@ class Life(
             if isinstance(tick_ctx, dict) and tick_ctx.get("consume_seqs"):
                 self._pop_waiting_seqs(chat, set(tick_ctx["consume_seqs"]))
             self.tree.counted(taken["node"], True)
+            self.contagion.record_zero_llm(1)
             return True
         elif "skill" in answer:
             runner = self.hooks.get("skill")
@@ -2766,9 +2806,13 @@ class Life(
                     if out_cseqs and isinstance(tick_ctx, dict) and taken.get("_has_next_step"):
                         tick_ctx["consume_seqs"] = out_cseqs
                     elif not (ctx_cseqs and not out_cseqs and taken.get("_has_next_step")):
-                        pop_seqs = out_cseqs or ctx_cseqs or ([event["seq"]] if isinstance(event, dict) and event.get("seq") is not None else [])
+                        ev_seqs = self._valid_seqs(event.get("coalesced_seqs")) if isinstance(event, dict) else []
+                        if isinstance(event, dict) and event.get("seq") is not None and event["seq"] not in ev_seqs:
+                            ev_seqs.append(event["seq"])
+                        pop_seqs = out_cseqs or ctx_cseqs or ev_seqs
                         if pop_seqs:
                             self._pop_waiting_seqs(chat, set(pop_seqs))
+                self.contagion.record_zero_llm(1)
             demoted = self.tree.counted(taken["node"], ok, force_demote=force_demote)
             if demoted:
                 self.chats.record(chat, "learned", kind="reaction", name=taken["node"], evidence="demoted")
@@ -2781,18 +2825,26 @@ class Life(
                 except Exception:
                     pass
             ctx_cseqs = tick_ctx.get("consume_seqs") if isinstance(tick_ctx, dict) else None
-            pop_seqs = ctx_cseqs or ([event["seq"]] if isinstance(event, dict) and event.get("seq") is not None else [])
+            ev_seqs = self._valid_seqs(event.get("coalesced_seqs")) if isinstance(event, dict) else []
+            if isinstance(event, dict) and event.get("seq") is not None and event["seq"] not in ev_seqs:
+                ev_seqs.append(event["seq"])
+            pop_seqs = ctx_cseqs or ev_seqs
             if pop_seqs:
                 self._pop_waiting_seqs(chat, set(pop_seqs))
             self.tree.counted(taken["node"], True)
+            self.contagion.record_zero_llm(1)
             return True
         else:
             if answer.get("nothing"):
                 ctx_cseqs = tick_ctx.get("consume_seqs") if isinstance(tick_ctx, dict) else None
-                pop_seqs = ctx_cseqs or ([event["seq"]] if isinstance(event, dict) and event.get("seq") is not None else [])
+                ev_seqs = self._valid_seqs(event.get("coalesced_seqs")) if isinstance(event, dict) else []
+                if isinstance(event, dict) and event.get("seq") is not None and event["seq"] not in ev_seqs:
+                    ev_seqs.append(event["seq"])
+                pop_seqs = ctx_cseqs or ev_seqs
                 if pop_seqs:
                     self._pop_waiting_seqs(chat, set(pop_seqs))
             self.tree.counted(taken["node"], True)
+            self.contagion.record_zero_llm(1)
             return True
 
     def remind(self, text, *, chat=None, node=None, kind="reminder") -> None:
@@ -2808,6 +2860,7 @@ class Life(
             route_lock = self._route_waiting_locks.setdefault(chat, threading.RLock())
         with route_lock:
             try:
+                self._coalesce_waiting_for(chat)
                 events = list(self.waiting.get(chat) or ())
                 if (
                     chat == MAIN
@@ -4824,6 +4877,7 @@ class Life(
                     and not job.data.get("intention")
                 ):
                     return {"answer": None, "chat": chat, "skipped": "already_seen"}
+            self._advance_observed_seq_from_events(chat, events)
             recent, summary = self._split(events)
             wake_meta = {}
             if job.data.get("reflex_miss"):
@@ -4889,6 +4943,13 @@ class Life(
                 self._mark_handoff_task_running(str(job.data["intention"]))
             due_entries = job.data.get("calendar_occurrences") or ()
             job.calendar_due = {entry["id"]: entry.get("due_at") for entry in due_entries}
+            wake_target = f"room:{commons_room}" if commons_room else chat
+            self.contagion.record_llm_wake(
+                target=wake_target,
+                now=float(self.clock()),
+                autonomous=(session.whose != "owner"),
+                resident_id=self.identity.id,
+            )
             answer = session.wake(job.data.get("why") or [], recent, summary=summary, extra_context=wake_meta or None)
             if answer and not getattr(session, "_wake_delivered_texts", None):
                 self._deliver(chat, answer, events=events)

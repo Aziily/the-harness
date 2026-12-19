@@ -25,6 +25,11 @@ from harness_agent.places.commons import (
     parse_bool_flag,
     slugify_room,
 )
+from harness_agent.safety.novelty import (
+    coalesce_waiting_batch,
+    event_coalesce_key,
+    event_delivery_seq,
+)
 
 # Minimum seconds between self-initiated gentle wakes from a local-Commons room seat to MAIN.
 ROOM_TO_PERSONAL_WAKE_COOLDOWN_SECONDS = 90.0
@@ -418,6 +423,8 @@ class _LifeCommonsMixin:
         )
         new_seen = max(prev, seq_val)
         self._commons_seen_seq[chat] = new_seen
+        if hasattr(self, "_observed_seq"):
+            self._observed_seq[chat] = max(int(self._observed_seq.get(chat, 0) or 0), new_seen)
         if session is not None:
             session._last_seen_commons_seq = new_seen
             if getattr(session, "_turn_commons_seq", None) is not None:
@@ -435,6 +442,8 @@ class _LifeCommonsMixin:
                 )
             ]
             if len(kept) != len(rows):
+                if hasattr(self, "contagion"):
+                    self.contagion.record_coalesced(len(rows) - len(kept))
                 if kept:
                     self.waiting[chat] = kept
                 else:
@@ -473,6 +482,137 @@ class _LifeCommonsMixin:
         if pruned or cancelled_job or new_seen != prev:
             self._persist()
         return new_seen
+
+    def _observed_seq_for(self, chat: str) -> int:
+        obs_map = getattr(self, "_observed_seq", None)
+        obs = int(obs_map.get(chat, 0) or 0) if isinstance(obs_map, dict) else 0
+        seen = int(self._commons_seen_seq.get(chat, 0) or 0)
+        return max(obs, seen)
+
+    def _mark_observed_seq(self, chat: str, up_to_seq: int) -> int:
+        """Advance observed delivery watermark for `chat` and prune older coalescible waiting events."""
+        seq_val = int(up_to_seq or 0)
+        if seq_val <= 0:
+            return self._observed_seq_for(chat)
+        with self._lock:
+            prev = self._observed_seq_for(chat)
+            new_obs = max(prev, seq_val)
+            self._observed_seq[chat] = new_obs
+            if self._commons_room_of(chat) is not None:
+                self._commons_seen_seq[chat] = max(int(self._commons_seen_seq.get(chat, 0) or 0), new_obs)
+        self._coalesce_waiting_for(chat)
+        return new_obs
+
+    def _advance_observed_seq_from_events(self, chat: str, events: list) -> int:
+        max_seq = 0
+        for ev in events or ():
+            dseq = event_delivery_seq(ev)
+            if dseq > max_seq:
+                max_seq = dseq
+        if max_seq > 0:
+            return self._mark_observed_seq(chat, max_seq)
+        return self._observed_seq_for(chat)
+
+    def _coalesce_waiting_for(self, chat: str) -> int:
+        """Apply observed-seq watermark skipping and same-room/kind batch coalescing to `self.waiting[chat]`."""
+        dropped = 0
+        changed = False
+        with self._lock:
+            rows = self.waiting.get(chat)
+            if not rows:
+                return 0
+            merged, dropped = coalesce_waiting_batch(list(rows), observed_seq=self._observed_seq_for(chat))
+            if dropped > 0 or len(merged) != len(rows):
+                changed = True
+                if merged:
+                    self.waiting[chat] = merged
+                else:
+                    self.waiting.pop(chat, None)
+                    self._cooldown_recheck_at.pop(chat, None)
+                    self._bt_cooldown_at.pop(chat, None)
+        if dropped > 0 and hasattr(self, "contagion"):
+            self.contagion.record_coalesced(dropped)
+        if changed:
+            self._persist()
+        return dropped
+
+    def _check_room_outreach_cooldown(
+        self,
+        chat: str,
+        slug: str,
+        req: dict,
+        session=None,
+        *,
+        explicit_hid=None,
+    ) -> tuple[dict | None, bool, bool]:
+        """Enforce strictly convex cooldown on autonomous unreciprocated room outreach.
+
+        Returns `(error_dict_or_none, is_autonomous, is_reciprocating)`.
+        Owner-initiated turns, explicit handoffs/task receipts, and replies reciprocating
+        another participant's message pass cleanly without throttling.
+        """
+        is_owner = (
+            self.levels.get(chat) == "owner"
+            or (session is not None and getattr(session, "whose", None) == "owner")
+            or bool(req.get("from_owner"))
+        )
+        has_exempt = bool(
+            explicit_hid
+            or req.get("handoff_id")
+            or req.get("action_id")
+            or req.get("task_id")
+            or req.get("force")
+            or (session is not None and getattr(session, "_pending_handoff_action_ids", None))
+        )
+        if is_owner or has_exempt:
+            return None, False, False
+
+        target = f"room:{slug}"
+        is_reciprocating = False
+        if self.commons_space is not None:
+            try:
+                latest_msgs = (self.commons_space.read_room(slug, limit=1) or {}).get("messages") or []
+            except Exception:
+                latest_msgs = []
+            if latest_msgs:
+                last_sender = str(latest_msgs[-1].get("sender") or "").strip()
+                if last_sender and last_sender != self.identity.id:
+                    is_reciprocating = True
+                    if hasattr(self, "novelty"):
+                        self.novelty.record_reciprocation(target)
+
+        if not is_reciprocating and hasattr(self, "novelty"):
+            dec = self.novelty.check_outreach(target, now=float(self.clock()))
+            if not dec.allowed:
+                if hasattr(self, "contagion"):
+                    self.contagion.record_outreach_throttled(1)
+                return (
+                    {
+                        "ok": False,
+                        "error": dec.reason,
+                        "reason_code": dec.reason_code,
+                        "wait_seconds": dec.wait_seconds,
+                    },
+                    True,
+                    False,
+                )
+        return None, True, is_reciprocating
+
+    def _record_room_send_telemetry(
+        self,
+        slug: str,
+        *,
+        is_autonomous: bool,
+        is_reciprocating: bool,
+    ) -> None:
+        if not is_autonomous:
+            return
+        now = float(self.clock())
+        target = f"room:{slug}"
+        if not is_reciprocating and hasattr(self, "novelty"):
+            self.novelty.record_outreach(target, now=now)
+        if hasattr(self, "contagion"):
+            self.contagion.record_outbound(target, now=now, autonomous=True)
 
     def _commons_room_position(self, room: str, seen_seq: int, latest_seq: int, events) -> dict:
         """Where a Commons room session stood when a wake began: the seq it had read (0 when
@@ -1215,10 +1355,17 @@ class _LifeCommonsMixin:
                     already_committed = self.commons_space.find_by_idempotency_key(commons_room, idem_key)
                 except ValueError as err:
                     return {"error": str(err)}
+            outreach_auto = False
+            outreach_recip = False
             if already_committed is None:
                 stale = self._check_commons_freshness(chat, commons_room, force=force)
                 if stale is not None:
                     return stale
+                outreach_err, outreach_auto, outreach_recip = self._check_room_outreach_cooldown(
+                    chat, commons_room, req, session, explicit_hid=explicit_hid
+                )
+                if outreach_err is not None:
+                    return outreach_err
             place_obj = self.places.get("commons")
             presence = getattr(place_obj, "presence", None)
             src = f"presence/{presence}" if presence else None
@@ -1253,6 +1400,9 @@ class _LifeCommonsMixin:
                     "time": _format_clock(msg.get("time")),
                     **({"completed_handoffs": completed_handoffs} if completed_handoffs else {}),
                 }
+            self._record_room_send_telemetry(
+                commons_room, is_autonomous=outreach_auto, is_reciprocating=outreach_recip
+            )
             row = self.chats.record(chat, "reply", text=text, sender=self.identity.name, explicit=True, commons_id=msg["id"])
             try:
                 self.experience.append(
@@ -2016,10 +2166,17 @@ class _LifeCommonsMixin:
                         already_committed = self.commons_space.find_by_idempotency_key(slug, idem_key)
                     except ValueError as err:
                         return {"error": str(err)}
+                outreach_auto = False
+                outreach_recip = False
                 if already_committed is None:
                     stale = self._check_commons_freshness(chat, slug, force=force)
                     if stale is not None:
                         return stale
+                    outreach_err, outreach_auto, outreach_recip = self._check_room_outreach_cooldown(
+                        chat, slug, req, session, explicit_hid=explicit_hid
+                    )
+                    if outreach_err is not None:
+                        return outreach_err
                 try:
                     msg = self.commons_space.post_message(
                         slug,
@@ -2049,6 +2206,9 @@ class _LifeCommonsMixin:
                         "message": msg,
                         **({"completed_handoffs": completed_handoffs} if completed_handoffs else {}),
                     }
+                self._record_room_send_telemetry(
+                    slug, is_autonomous=outreach_auto, is_reciprocating=outreach_recip
+                )
                 try:
                     self.experience.append(
                         chat=chat,

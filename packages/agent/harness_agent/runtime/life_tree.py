@@ -214,7 +214,92 @@ class _LifeTreeMixin:
                 if not s.get("archived")
             ],
             "budget": budget,
+            **(
+                {"health": self.contagion.snapshot(now=float(self.clock()))}
+                if hasattr(self, "contagion")
+                else {}
+            ),
         }
+
+    def _is_self_origin_event(self, event: dict) -> bool:
+        if not isinstance(event, dict):
+            return False
+        if bool(event.get("own")):
+            return True
+        prov = str(event.get("provenance") or "").strip().lower()
+        if prov in ("self", "own"):
+            return True
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        if str(data.get("provenance") or "").strip().lower() in ("self", "own"):
+            return True
+        origin_actor = str(data.get("origin_actor") or "").strip()
+        if origin_actor and origin_actor in (self.identity.id, f"resident:{self.identity.id}"):
+            return True
+        return False
+
+    def _event_is_mediated(self, event_or_data: dict) -> bool:
+        if not isinstance(event_or_data, dict):
+            return False
+        data = event_or_data.get("data") if isinstance(event_or_data.get("data"), dict) else event_or_data
+        try:
+            depth = int(data.get("mediation_depth") or event_or_data.get("mediation_depth") or 0)
+        except (TypeError, ValueError):
+            depth = 0
+        if depth >= 1:
+            return True
+        return bool(
+            data.get("rule_cascade")
+            or data.get("mediated")
+            or event_or_data.get("rule_cascade")
+            or event_or_data.get("mediated")
+        )
+
+    def _check_and_record_self_wake_novelty(
+        self,
+        chat: str,
+        event: dict,
+        *,
+        record_on_allow: bool = True,
+    ) -> tuple[bool, bool]:
+        """Enforce mediated canonical-motif novelty for self-triggered events.
+
+        Returns `(allowed, is_mediated_self)`. Suppressed self-echoes are absorbed
+        at 0-LLM and recorded in `self.contagion`.
+        """
+        if not isinstance(event, dict) or not hasattr(self, "novelty"):
+            return True, False
+        if event.get("_novelty_checked"):
+            return True, bool(event.get("_novelty_mediated"))
+        if not self._is_self_origin_event(event):
+            return True, False
+        kind = str(event.get("kind") or "")
+        is_mediated = self._event_is_mediated(event)
+        # Preserve legacy unmediated `folder.changed` own-echo handling for explicit `own: true` skills.
+        if kind == "folder.changed" and not is_mediated:
+            return True, False
+        decision = self.novelty.check_self_wake_novelty(event)
+        if not decision.allowed:
+            if hasattr(self, "contagion"):
+                self.contagion.record_self_wake_suppressed(1)
+            return False, False
+        mediated_novel = decision.reason_code == "novel_mediated"
+        if record_on_allow:
+            event["_novelty_checked"] = True
+            event["_novelty_mediated"] = mediated_novel
+            if mediated_novel:
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                state_hash = str(
+                    data.get("world_state_hash")
+                    or data.get("state_hash")
+                    or event.get("world_state_hash")
+                    or ""
+                ).strip()
+                self.novelty.record_self_state(
+                    str(event.get("place") or ""),
+                    state_hash,
+                    structural_motif=decision.motif,
+                )
+        return True, mediated_novel
 
     def _local_commons_reflex_introspection(
         self,

@@ -58,11 +58,11 @@ EXPECTED_SUBPACKAGES: dict[str, frozenset[str]] = {
     ),
     "memory": frozenset({"state", "experience", "learning", "sources", "task_board"}),
     "places": frozenset({"places", "chats", "commons", "channels", "feeds", "calendar", "showcase"}),
-    "safety": frozenset({"approvals", "keys", "contribute"}),
+    "safety": frozenset({"approvals", "keys", "contribute", "novelty"}),
     "identity": frozenset({"presets", "cards", "take", "commands", "titles", "optimize"}),
 }
 
-SUBPKG_ONLY_MODULES: frozenset[str] = frozenset({"dynamics", "optimize", "share"}) | set(LIFE_MIXIN_MODULES)
+SUBPKG_ONLY_MODULES: frozenset[str] = frozenset({"dynamics", "novelty", "optimize", "share"}) | set(LIFE_MIXIN_MODULES)
 
 MOVED_TO_SUBPKG: dict[str, str] = {
     mod: subpkg
