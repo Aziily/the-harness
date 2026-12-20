@@ -95,6 +95,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_initial_orientation_isolation",
     "test_commons_ergonomics_and_safety",
     "test_commons_reaction_state",
+    "test_commons_member_cleanup",
     "test_memory_usage_stats",
     "test_memory_full_consolidation_deadlock",
     "test_memory_blackboard_phase1a",

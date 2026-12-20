@@ -1373,6 +1373,26 @@ class CommonsSpace:
                 if isinstance(m, dict) and isinstance(m.get("body"), dict)
             }
 
+    def unregister_member(self, member_id: str) -> bool:
+        """Remove a member and its room-presence overrides and ASP presence bindings."""
+        sid = str(member_id or "").strip()
+        if not sid:
+            return False
+        with self._lock:
+            removed = self._members.pop(sid, None) is not None
+            for slug in list(self._room_presence):
+                bucket = self._room_presence.get(slug)
+                if bucket is not None and sid in bucket:
+                    bucket.pop(sid, None)
+                    removed = True
+                    if not bucket:
+                        self._room_presence.pop(slug, None)
+            for pid, mapped in list(self._presence_map.items()):
+                if mapped and str(mapped[0]) == sid:
+                    self._presence_map.pop(pid, None)
+                    removed = True
+        return removed
+
     def _resolve_room_slug(self, room: str) -> str:
         norm = str(room or "").strip()
         if not norm:

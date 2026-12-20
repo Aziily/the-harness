@@ -121,6 +121,19 @@ def _close_life(server, ident_id: str) -> None:
         live.close()
 
 
+def _detach_commons(server, ident_id: str) -> None:
+    service = (getattr(server, "background", None) or {}).get("agent")
+    if service is None:
+        return
+    space = getattr(service, "_commons", None)
+    if space is None:
+        return
+    if hasattr(space, "unregister_feed_listener"):
+        space.unregister_feed_listener(ident_id)
+    if hasattr(space, "unregister_member"):
+        space.unregister_member(ident_id)
+
+
 def _is_untouched_default(ident_id: str) -> bool:
     from harness_agent.places.chats import Chats
 
@@ -429,6 +442,7 @@ def identity_change(server, body):
     elif action == "delete":
         _close_life(server, name)
         state.delete(name)
+        _detach_commons(server, name)
     elif action == "setup":
         cur_id = str(name or state.resolve()).strip()
         display = str(body.get("name") or "").strip()
@@ -452,6 +466,7 @@ def identity_change(server, body):
             if _is_untouched_default(cur_id):
                 _close_life(server, cur_id)
                 state.delete(cur_id)
+                _detach_commons(server, cur_id)
         else:
             target = Identity(cur_id, create=False)
             if display:
@@ -1689,6 +1704,7 @@ def take(server, body):
         identity = _identity(body, allow_retired=True)
         result = taking.retire(identity, notify_host=False)
         _close_life(server, identity.id)
+        _detach_commons(server, identity.id)
         return {**result, "paused_in_host": True}
     if action == "unretire":
         identity = _identity(body, allow_retired=True)

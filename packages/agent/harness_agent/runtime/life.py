@@ -1048,6 +1048,11 @@ class Life(
                     self.commons_space.unregister_feed_listener(self.identity.id)
                 except Exception:
                     pass
+                if hasattr(self.commons_space, "unregister_member"):
+                    try:
+                        self.commons_space.unregister_member(self.identity.id)
+                    except Exception:
+                        pass
             if getattr(self, "world", None) is not None:
                 try:
                     self._sync_world_agent(busy=False, emit_rules=False)
