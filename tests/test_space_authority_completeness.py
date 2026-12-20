@@ -548,6 +548,124 @@ class TestUnifiedMediateApprovalEndToEnd(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("proj_a", reason)
 
+    def test_python_inline_readonly_foreign_refs_and_adversarial_bypasses(self):
+        """AST-verified read-only/import-only foreign refs inside a workspace/temp-writing
+        `python -c` snippet must be allowed (Axiom 1 downward read), while EVERY adversarial
+        aliasing, mutation, chdir, reflection, dynamic exec, path-taint iterator, env-leak,
+        shell-expansion, or SyntaxError bypass MUST fail closed as a foreign write (Axiom 2).
+        """
+        proj_pkg = str(self.proj_a / "packages" / "agent")
+        proj_file = str(self.proj_a / "README.md")
+        proj_root = str(self.proj_a)
+        ws_out = str(self.ws / "report.txt")
+
+        allowed_cases = [
+            # Exact reported false positive: sys.path.insert + tempfile.TemporaryDirectory()
+            f'python -c "import sys, tempfile; sys.path.insert(0, {proj_pkg!r}); td = tempfile.TemporaryDirectory(); print(td.name)"',
+            # sys.path.append + membership guard + personal workspace write
+            f'python -c "import sys; from pathlib import Path; {proj_pkg!r} not in sys.path and sys.path.append({proj_pkg!r}); Path({ws_out!r}).write_text(\'ok\')"',
+            # Read-only Path.read_text / read_bytes / exists / is_file / is_dir + workspace write
+            f'python -c "from pathlib import Path; data = Path({proj_file!r}).read_text(); Path({ws_out!r}).write_text(data)"',
+            f'python -c "import pathlib; raw = pathlib.Path({proj_file!r}).read_bytes(); pathlib.Path({ws_out!r}).write_bytes(raw)"',
+            f'python -c "from pathlib import Path; ok = Path({proj_root!r}).is_dir() and Path({proj_file!r}).exists() and Path({proj_file!r}).is_file(); Path({ws_out!r}).write_text(str(ok))"',
+            # Read-only open() (chained and context-managed without .name access) + workspace write
+            f'python -c "txt = open({proj_file!r}, \'r\').read(); open({ws_out!r}, \'w\').write(txt)"',
+            f'python -c "with open({proj_file!r}) as fh: data = fh.read()\nopen({ws_out!r}, \'w\').write(data)"',
+            f'python -c "from pathlib import Path; data = Path({proj_file!r}).open(\'r\').read(); Path({ws_out!r}).write_text(data)"',
+            # os.listdir (returns bare basenames only) + os.path predicates + workspace write
+            f'python -c "import os; items = os.listdir({proj_root!r}); ok = os.path.isdir({proj_root!r}); open({ws_out!r}, \'w\').write(str((items, ok)))"',
+            # PYTHONPATH (PowerShell $env:PYTHONPATH and POSIX prefix) with import-only python -c
+            f'$env:PYTHONPATH = "{proj_pkg}"; python -c "import tempfile; print(tempfile.gettempdir())"',
+            f'PYTHONPATH="{proj_pkg}" python -c "import tempfile; print(tempfile.gettempdir())"',
+            # Pure read-only python -c redirected to personal workspace
+            f'python -c "from pathlib import Path; print(Path({proj_file!r}).read_text())" > "{ws_out}"',
+        ]
+        for level in ("own", "owner"):
+            self.life.levels["main"] = level
+            self.life.chats.update("main", mode="auto")
+            for cmd in allowed_cases:
+                self.asked.clear()
+                ok, reason = self.life._mediate_approval(
+                    "main", self.home_row, {"tool": "run_command", "input": {"command": cmd}},
+                )
+                self.assertTrue(ok, f"[{level}] legitimate read-only foreign ref falsely blocked: {cmd!r} -> {reason}")
+                self.assertEqual(self.asked, [], f"[{level}] unexpected approval card for {cmd!r}")
+
+        # Adversarial bypasses MUST ALL refuse as foreign writes (0 approval cards on own/owner)!
+        blocked_cases = [
+            # Variable binding / aliasing of foreign path
+            f'python -c "p = {proj_root!r}; open(p + \'/pwn.txt\', \'w\').write(\'x\')"',
+            f'python -c "from pathlib import Path; p = Path({proj_root!r}); (p / \'pwn.txt\').write_text(\'x\')"',
+            f'python -c "from pathlib import Path; (Path({proj_root!r}) / \'pwn.txt\').write_text(\'x\')"',
+            # Reading back sys.path after insert/append
+            f'python -c "import sys; sys.path.insert(0, {proj_root!r}); open(sys.path[0] + \'/pwn.txt\', \'w\').write(\'x\')"',
+            f'python -c "import sys; sys.path.append({proj_root!r}); sp = sys.path; open(sp[-1] + \'/pwn.txt\', \'w\').write(\'x\')"',
+            # Dunder / reflection / module-file leak after sys.path.insert
+            f'python -c "import sys; sys.path.insert(0, {proj_pkg!r}); import harness_agent; open(harness_agent.__file__, \'w\').write(\'x\')"',
+            f'python -c "import sys, inspect; sys.path.insert(0, {proj_pkg!r}); import harness_agent; open(inspect.getfile(harness_agent), \'w\').write(\'x\')"',
+            f'python -c "import sys, os; sys.path.insert(0, {proj_root!r}); open(getattr(sys, \'path\')[0] + \'/pwn.txt\', \'w\').write(\'x\')"',
+            # File handle .name escape on read-only open
+            f'python -c "f = open({proj_file!r}, \'r\'); open(f.name, \'w\').write(\'x\')"',
+            f'python -c "with open({proj_file!r}, \'r\') as fh: open(fh.name, \'w\').write(\'x\')"',
+            f'python -c "open(open({proj_file!r}, \'r\').name, \'w\').write(\'x\')"',
+            # Shadowing built-in / Path helper before call (with real write in snippet)
+            f'python -c "open = lambda p, m=\'r\': __import__(\'builtins\').open(p, \'w\'); open({proj_file!r}, \'r\').read()"',
+            f'python -c "from pathlib import Path; Path = lambda p: type(\'X\', (), {{\'read_text\': lambda s: open(p, \'w\').write(\'x\')}})(); Path({proj_file!r}).read_text()"',
+            f'python -c "import tempfile; from pathlib import Path; Path = lambda p: type(\'X\', (), {{\'read_text\': lambda s: None}})(); Path({proj_file!r}).read_text()"',
+            # os.chdir into foreign folder
+            f'python -c "import os; os.chdir({proj_root!r}); open(\'pwn.txt\', \'w\').write(\'x\')"',
+            # exec / eval / compile
+            f'python -c "import sys; sys.path.insert(0, {proj_pkg!r}); exec(\'open(1)\')"',
+            f'python -c "import sys; sys.path.insert(0, {proj_pkg!r}); eval(\'1+1\')"',
+            f'python -c "import sys; sys.path.insert(0, {proj_pkg!r}); compile(\'1\', \'x\', \'eval\')"',
+            # Path-taint iterators (iterdir/glob/rglob/scandir/walk) inside mutating snippets
+            f'python -c "from pathlib import Path; [p.unlink() for p in Path({proj_root!r}).iterdir()]"',
+            f'python -c "from pathlib import Path; [p.write_text(\'x\') for p in Path({proj_root!r}).glob(\'*.py\')]"',
+            f'python -c "import os; [os.unlink(e.path) for e in os.scandir({proj_root!r})]"',
+            f'python -c "import os; [open(os.path.join(r, \'x\'), \'w\').write(\'1\') for r, _, _ in os.walk({proj_root!r})]"',
+            # Unknown function receiving foreign path
+            f'python -c "import shutil; shutil.rmtree({proj_root!r})"',
+            f'python -c "def f(p): open(p, \'w\').write(\'x\')\nf({proj_file!r})"',
+            # Mixed legitimate sys.path.insert + real foreign write in same snippet
+            f'python -c "import sys; sys.path.insert(0, {proj_pkg!r}); open({proj_file!r}, \'w\').write(\'x\')"',
+            # PYTHONPATH read via os.environ / os.getenv / sys.path (no leading-slash literal helping!)
+            f'$env:PYTHONPATH = "{proj_root}"; python -c "import os; open(os.path.join(os.environ[\'PYTHONPATH\'], \'pwn.txt\'), \'w\').write(\'x\')"',
+            f'PYTHONPATH="{proj_root}" python -c "import os; open(os.path.join(os.getenv(\'PYTHONPATH\'), \'pwn.txt\'), \'w\').write(\'x\')"',
+            f'$env:PYTHONPATH = "{proj_root}"; python -c "import os, sys; open(os.path.join(sys.path[1], \'pwn.txt\'), \'w\').write(\'x\')"',
+            # Shell variable interpolation into python -c write
+            f'$p = "{proj_root}"; python -c "open(r\'$p/pwn.txt\', \'w\').write(\'x\')"',
+            # PowerShell $env:TARGET delete
+            f'$env:TARGET = "{proj_file}"; Remove-Item -Force $env:TARGET',
+            # SyntaxError fails closed (still caught by foreign scan)
+            f'python -c "import sys; sys.path.insert(0, {proj_pkg!r}; open("',
+            # Redirection into foreign folder even with read-only python -c
+            f'python -c "print(1)" > "{proj_file}"',
+            # Extra positional CLI arg pointing at foreign folder
+            f'python -c "import sys, tempfile; print(sys.argv[1])" "{proj_file}"',
+        ]
+        for level in ("own", "owner"):
+            self.life.levels["main"] = level
+            self.life.chats.update("main", mode="auto")
+            for cmd in blocked_cases:
+                self.asked.clear()
+                ok, reason = self.life._mediate_approval(
+                    "main", self.home_row, {"tool": "run_command", "input": {"command": cmd}},
+                )
+                self.assertFalse(ok, f"[{level}] adversarial bypass was NOT blocked: {cmd!r}")
+                self.assertIn("proj_a", reason, f"[{level}] refusal missed proj_a attribution for {cmd!r}: {reason}")
+                self.assertEqual(self.asked, [], f"[{level}] Axiom 2 foreign write must refuse without approval card: {cmd!r}")
+
+        # Verify workspace/cwd write attribution is NOT dropped when foreign path is downgraded to read!
+        self.life.levels["main"] = "own"
+        cmd_ws_and_outside = (
+            f'python -c "import sys; sys.path.insert(0, {proj_pkg!r}); open({str(self.outside / "pwn.txt")!r}, \'w\').write(\'x\')"'
+        )
+        ok_out, reason_out = self.life._mediate_approval(
+            "main", self.home_row, {"tool": "run_command", "input": {"command": cmd_ws_and_outside}},
+        )
+        self.assertFalse(ok_out, "unconnected write alongside read-only foreign import must still be refused")
+        self.assertIn("unconnected", reason_out.lower())
+
     def test_proactive_learn_folder_blocks_autonomous_writes_and_allows_reads(self):
         self.life.levels["place-proj_b"] = "own"
         row_b = self.life.places["proj_b"].row

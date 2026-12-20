@@ -100,6 +100,17 @@ _PY_WRITE_BUILTINS = frozenset({
     "globals", "locals", "vars", "breakpoint",
 })
 _PY_READONLY_OPEN_MODES = frozenset({"r", "rt", "rb", "tr", "br"})
+_PY_PATH_READONLY_METHODS = frozenset({
+    "read_text", "read_bytes", "exists", "is_file", "is_dir", "is_symlink", "stat", "lstat",
+})
+_PY_OS_PATH_READONLY_FUNCS = frozenset({
+    "exists", "isfile", "isdir", "islink", "getsize", "getmtime",
+})
+_PY_DISALLOWED_DOWNGRADE_MODULES = frozenset({
+    "inspect", "importlib", "pkgutil", "runpy", "ctypes", "gc", "linecache",
+})
+_PY_SAFE_FILE_HANDLE_METHODS = frozenset({"read", "readline", "readlines", "close"})
+_PY_ENV_READ_NAMES = frozenset({"environ", "environb", "getenv", "getenvb"})
 
 
 @dataclass(frozen=True)
@@ -659,8 +670,8 @@ def find_command_foreign_place(
     text = str(command or "").strip()
     if not text or is_readonly_shell_command(text):
         return None
-    norm_cmd = text.replace("\\", "/").lower()
-    actor_norm = _norm_dir(actor_folder).replace("\\", "/").lower() if actor_folder else ""
+    norm_cmd = re.sub(r"/+", "/", text.replace("\\", "/")).lower()
+    actor_norm = re.sub(r"/+", "/", _norm_dir(actor_folder).replace("\\", "/")).lower() if actor_folder else ""
     ranked = sorted(
         ((pid, _norm_dir(folder)) for pid, folder in registered_places.items() if folder),
         key=lambda item: len(item[1]),
@@ -669,7 +680,7 @@ def find_command_foreign_place(
     for pid, norm_root in ranked:
         if actor.place == pid:
             continue
-        needle = norm_root.replace("\\", "/").lower()
+        needle = re.sub(r"/+", "/", norm_root.replace("\\", "/")).lower()
         if not needle or (actor_norm and needle == actor_norm):
             continue
         if needle in norm_cmd:
@@ -884,6 +895,7 @@ _PATH_VALUE_FLAGS = frozenset({
     "--cwd", "--prefix", "--data-dir", "--cache-dir", "--file", "--path",
     "-path", "-literalpath", "-destination", "-filepath",
 })
+_PS_ENV_ASSIGN_RE = re.compile(r"^\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", re.I | re.S)
 _PS_ASSIGN_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", re.S)
 _POSIX_ASSIGN_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^\s;|&]+)$")
 _JOIN_PATH_RE = re.compile(r"^join-path\s+(.+)$", re.I)
@@ -918,24 +930,49 @@ def _looks_like_abs_path(raw: str) -> bool:
     return s.startswith("~") or os.path.isabs(s) or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"))
 
 
-def _expand_env_and_vars(expr: str, vars_map: dict[str, str]) -> str:
-    s = str(expr or "").strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
-        s = s[1:-1]
+def _expand_vars_inline(expr: str, vars_map: dict[str, str]) -> str:
+    """Substitute tracked `$var` / `$env:var` / `${var}` entries without stripping outer quotes."""
+    s = str(expr or "")
     if not s:
         return ""
     temp_dir = tempfile.gettempdir()
     home_dir = os.path.expanduser("~")
+    env_keys = sorted((k[4:] for k in vars_map if k.startswith("env:")), key=len, reverse=True)
+    for ek in env_keys:
+        val = vars_map[f"env:{ek}"]
+        s = re.sub(rf"\$env:{re.escape(ek)}(?![A-Za-z0-9_])", lambda _, v=val: v, s, flags=re.I)
     s = re.sub(r"\$env:(?:TEMP|TMP)\b", lambda _: temp_dir, s, flags=re.I)
     s = re.sub(r"%(?:TEMP|TMP)%", lambda _: temp_dir, s, flags=re.I)
     s = re.sub(r"\$\{?TMPDIR\}?\b", lambda _: temp_dir, s)
     s = re.sub(r"\$env:USERPROFILE\b", lambda _: home_dir, s, flags=re.I)
     s = re.sub(r"%USERPROFILE%", lambda _: home_dir, s, flags=re.I)
     s = re.sub(r"\$\{?HOME\}?\b", lambda _: home_dir, s)
-    for k in sorted(vars_map.keys(), key=len, reverse=True):
+    plain_keys = sorted((k for k in vars_map if not k.startswith("env:")), key=len, reverse=True)
+    for k in plain_keys:
         val = vars_map[k]
         s = re.sub(rf"\$\{{?{re.escape(k)}\}}?(?![A-Za-z0-9_])", lambda _, v=val: v, s, flags=re.I)
-    return s.strip().strip("\"'")
+    return s
+
+
+def _expand_env_and_vars(expr: str, vars_map: dict[str, str]) -> str:
+    s = str(expr or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        s = s[1:-1]
+    if not s:
+        return ""
+    return _expand_vars_inline(s, vars_map).strip().strip("\"'")
+
+
+def _split_pythonpath_entries(raw: str) -> list[str]:
+    """Split a `PYTHONPATH` string into entries while preserving Windows drive letters (`C:\\...`)."""
+    val = str(raw or "").strip().strip("\"'")
+    if not val:
+        return []
+    if ";" in val:
+        return [p.strip().strip("\"'") for p in val.split(";") if p.strip()]
+    if ":" in val and not re.match(r"^[A-Za-z]:[/\\][^:]*$", val):
+        return [p.strip().strip("\"'") for p in val.split(":") if p.strip()]
+    return [val]
 
 
 def _eval_shell_value(expr: str, vars_map: dict[str, str]) -> str:
@@ -1108,24 +1145,399 @@ def _extract_redirections(seg: str, vars_map: dict[str, str]) -> tuple[list[str]
     return targets, "".join(pieces).strip()
 
 
-def _python_snippet_literal_paths(code: str) -> tuple[bool, list[str], bool]:
-    """Inspect a `python -c` snippet via AST: returns `(is_readonly, abs_paths, has_delete)`."""
+@dataclass(frozen=True)
+class _PythonSnippetAnalysis:
+    is_readonly: bool
+    ast_verified: bool
+    mutating_paths: list[str]
+    readonly_paths: list[str]
+    has_delete: bool
+    reads_env: bool
+    sys_path_is_import_only: bool
+
+
+def _is_int_constant(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _is_int_constant(node.operand)
+    return False
+
+
+def _is_safe_ro_handle_usage(
+    open_call: ast.Call,
+    parent_of: dict[ast.AST, ast.AST],
+    tree: ast.AST,
+    shadowed: set[str],
+) -> bool:
+    """True iff the file handle returned by a read-only `open(...)` call is consumed strictly
+    through read-only operations and can never leak its `.name` path into a subsequent write."""
+    parent = parent_of.get(open_call)
+    # Pattern A: direct chained `open(lit, 'r').read()` / `.readline()` / `.readlines()`
+    if (
+        isinstance(parent, ast.Attribute)
+        and parent.value is open_call
+        and parent.attr in _PY_SAFE_FILE_HANDLE_METHODS
+    ):
+        grand = parent_of.get(parent)
+        return isinstance(grand, ast.Call) and grand.func is parent
+
+    # Pattern B: `with open(lit, 'r') as fh:` where `fh` is uniquely bound and read-only used.
+    if isinstance(parent, ast.withitem) and parent.context_expr is open_call:
+        opt = parent.optional_vars
+        if opt is None:
+            return True
+        if not isinstance(opt, ast.Name):
+            return False
+        fh_name = opt.id
+        # Require `fh_name` to be bound ONLY at this single `with ... as fh:` site.
+        store_sites = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Name) and n.id == fh_name and isinstance(n.ctx, (ast.Store, ast.Del))
+        ]
+        if len(store_sites) != 1 or store_sites[0] is not opt:
+            return False
+        for n in ast.walk(tree):
+            if not (isinstance(n, ast.Name) and n.id == fh_name and isinstance(n.ctx, ast.Load)):
+                continue
+            p = parent_of.get(n)
+            # `fh.read(...)` / `fh.readline(...)` / `fh.readlines(...)` / `fh.close()`
+            if isinstance(p, ast.Attribute) and p.value is n and p.attr in _PY_SAFE_FILE_HANDLE_METHODS:
+                gp = parent_of.get(p)
+                if isinstance(gp, ast.Call) and gp.func is p:
+                    continue
+                return False
+            # `for line in fh:` or `[line for line in fh]`
+            if isinstance(p, (ast.For, ast.comprehension)) and p.iter is n:
+                continue
+            # `list(fh)`
+            if (
+                isinstance(p, ast.Call)
+                and isinstance(p.func, ast.Name)
+                and p.func.id == "list"
+                and "list" not in shadowed
+                and len(p.args) == 1
+                and p.args[0] is n
+                and not p.keywords
+            ):
+                continue
+            return False
+        return True
+
+    return False
+
+
+def _inspect_python_snippet_paths(code: str) -> _PythonSnippetAnalysis:
+    """AST-classify string literal paths in a `python -c` snippet into read-only/import-only
+    vs mutating paths under strict Axiom 2 fail-closed rules."""
     if _python_snippet_is_readonly(code):
-        return True, [], False
-    paths: list[str] = []
-    has_delete = False
+        return _PythonSnippetAnalysis(
+            is_readonly=True,
+            ast_verified=True,
+            mutating_paths=[],
+            readonly_paths=[],
+            has_delete=False,
+            reads_env=False,
+            sys_path_is_import_only=True,
+        )
     try:
         tree = ast.parse(code)
     except SyntaxError:
-        return False, [], False
+        return _PythonSnippetAnalysis(
+            is_readonly=False,
+            ast_verified=False,
+            mutating_paths=[],
+            readonly_paths=[],
+            has_delete=False,
+            reads_env=True,
+            sys_path_is_import_only=False,
+        )
+
+    parent_of: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_of[child] = parent
+
+    # Collect every name bound/rebound by assignment, def, class, loop, except, or walrus so
+    # shadowing built-ins or imported helpers (`open = ...`, `Path = ...`, `sys = ...`) always
+    # disqualifies them from read-only allowlisting.
+    shadowed: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in ("unlink", "rmdir", "remove", "rmtree"):
-            has_delete = True
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            shadowed.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            shadowed.add(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ):
+                    shadowed.add(arg.arg)
+                if node.args.vararg:
+                    shadowed.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    shadowed.add(node.args.kwarg.arg)
+        elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+            shadowed.add(node.name)
+
+    sys_aliases: set[str] = set()
+    os_aliases: set[str] = set()
+    os_path_aliases: set[str] = set()
+    io_aliases: set[str] = set()
+    pathlib_aliases: set[str] = set()
+    path_cls_aliases: set[str] = set()
+    listdir_aliases: set[str] = set()
+    os_path_ro_aliases: set[str] = set()
+    imported_bindings: dict[str, int] = {}
+
+    def _record_import(bound: str) -> None:
+        imported_bindings[bound] = imported_bindings.get(bound, 0) + 1
+
+    has_delete = False
+    allow_downgrade = True
+    reads_env = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod in _PY_DISALLOWED_DOWNGRADE_MODULES:
+                    allow_downgrade = False
+                bound = alias.asname or root_mod
+                _record_import(bound)
+                if alias.name == "sys":
+                    sys_aliases.add(alias.asname or "sys")
+                elif alias.name == "os":
+                    os_aliases.add(alias.asname or "os")
+                elif alias.name == "os.path":
+                    if alias.asname:
+                        os_path_aliases.add(alias.asname)
+                    else:
+                        os_aliases.add("os")
+                elif alias.name == "io":
+                    io_aliases.add(alias.asname or "io")
+                elif alias.name == "pathlib":
+                    pathlib_aliases.add(alias.asname or "pathlib")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            root_mod = mod.split(".", 1)[0]
+            if root_mod in _PY_DISALLOWED_DOWNGRADE_MODULES:
+                allow_downgrade = False
+            for alias in node.names:
+                if alias.name == "*":
+                    allow_downgrade = False
+                    continue
+                bound = alias.asname or alias.name
+                _record_import(bound)
+                if mod == "pathlib" and alias.name == "Path":
+                    path_cls_aliases.add(bound)
+                elif mod == "os" and alias.name == "listdir":
+                    listdir_aliases.add(bound)
+                elif mod == "os" and alias.name == "path":
+                    os_path_aliases.add(bound)
+                elif mod == "os.path" and alias.name in _PY_OS_PATH_READONLY_FUNCS:
+                    os_path_ro_aliases.add(bound)
+                elif mod == "os" and alias.name in ("chdir", "fchdir"):
+                    allow_downgrade = False
+                elif mod == "os" and alias.name in _PY_ENV_READ_NAMES:
+                    reads_env = True
+        elif isinstance(node, ast.Attribute):
+            if node.attr in ("unlink", "rmdir", "remove", "rmtree"):
+                has_delete = True
+            if node.attr.startswith("__") or node.attr in ("chdir", "fchdir"):
+                allow_downgrade = False
+            if node.attr in _PY_ENV_READ_NAMES:
+                reads_env = True
+        elif isinstance(node, ast.Name):
+            if node.id in _PY_WRITE_BUILTINS or node.id in ("chdir", "fchdir"):
+                allow_downgrade = False
+            if node.id in _PY_ENV_READ_NAMES:
+                reads_env = True
+
+    # Remove any alias that was shadowed/rebound or imported twice under the same name.
+    ambiguous = shadowed | {k for k, cnt in imported_bindings.items() if cnt > 1}
+    sys_aliases -= ambiguous
+    os_aliases -= ambiguous
+    os_path_aliases -= ambiguous
+    io_aliases -= ambiguous
+    pathlib_aliases -= ambiguous
+    path_cls_aliases -= ambiguous
+    listdir_aliases -= ambiguous
+    os_path_ro_aliases -= ambiguous
+    open_unshadowed = "open" not in ambiguous
+
+    def _is_sys_path_expr(expr: ast.AST) -> bool:
+        return (
+            isinstance(expr, ast.Attribute)
+            and expr.attr == "path"
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in sys_aliases
+        )
+
+    def _is_path_ctor_func(fn: ast.AST) -> bool:
+        if isinstance(fn, ast.Name) and fn.id in path_cls_aliases:
+            return True
+        if isinstance(fn, ast.Attribute) and fn.attr == "Path" and isinstance(fn.value, ast.Name) and fn.value.id in pathlib_aliases:
+            return True
+        return False
+
+    def _is_os_listdir_func(fn: ast.AST) -> bool:
+        if isinstance(fn, ast.Name) and fn.id in listdir_aliases:
+            return True
+        if isinstance(fn, ast.Attribute) and fn.attr == "listdir" and isinstance(fn.value, ast.Name) and fn.value.id in os_aliases:
+            return True
+        return False
+
+    def _is_os_path_ro_func(fn: ast.AST) -> bool:
+        if isinstance(fn, ast.Name) and fn.id in os_path_ro_aliases:
+            return True
+        if isinstance(fn, ast.Attribute) and fn.attr in _PY_OS_PATH_READONLY_FUNCS:
+            val = fn.value
+            if isinstance(val, ast.Name) and val.id in os_path_aliases:
+                return True
+            if (
+                isinstance(val, ast.Attribute)
+                and val.attr == "path"
+                and isinstance(val.value, ast.Name)
+                and val.value.id in os_aliases
+            ):
+                return True
+        return False
+
+    # Verify every occurrence of `sys.path` in the AST is strictly import-only (`.insert`/`.append`
+    # or right-hand membership check `x [not] in sys.path`), NEVER subscripted/iterated/aliased.
+    sys_path_is_import_only = allow_downgrade
+    if sys_path_is_import_only:
+        for node in ast.walk(tree):
+            if not _is_sys_path_expr(node):
+                continue
+            p = parent_of.get(node)
+            if isinstance(p, ast.Attribute) and p.value is node and p.attr in ("insert", "append"):
+                gp = parent_of.get(p)
+                if isinstance(gp, ast.Call) and gp.func is p and not gp.keywords:
+                    if p.attr == "append" and len(gp.args) == 1:
+                        continue
+                    if p.attr == "insert" and len(gp.args) == 2 and _is_int_constant(gp.args[0]):
+                        continue
+            if (
+                isinstance(p, ast.Compare)
+                and len(p.ops) == 1
+                and isinstance(p.ops[0], (ast.In, ast.NotIn))
+                and len(p.comparators) == 1
+                and p.comparators[0] is node
+            ):
+                continue
+            sys_path_is_import_only = False
+            break
+
+    def _literal_is_readonly_position(lit: ast.Constant) -> bool:
+        if not allow_downgrade:
+            return False
+        parent = parent_of.get(lit)
+        if parent is None:
+            return False
+
+        # Position 1: `sys.path.insert(<int>, lit)` / `sys.path.append(lit)` / `lit [not] in sys.path`
+        if sys_path_is_import_only:
+            if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Attribute) and _is_sys_path_expr(parent.func.value):
+                if parent.func.attr == "insert" and len(parent.args) == 2 and parent.args[1] is lit and _is_int_constant(parent.args[0]) and not parent.keywords:
+                    return True
+                if parent.func.attr == "append" and len(parent.args) == 1 and parent.args[0] is lit and not parent.keywords:
+                    return True
+            if (
+                isinstance(parent, ast.Compare)
+                and parent.left is lit
+                and len(parent.ops) == 1
+                and isinstance(parent.ops[0], (ast.In, ast.NotIn))
+                and len(parent.comparators) == 1
+                and _is_sys_path_expr(parent.comparators[0])
+            ):
+                return True
+
+        # Position 2: `Path(lit).<ro_method>(...)` or `Path(lit).open('r'...)`
+        if (
+            isinstance(parent, ast.Call)
+            and _is_path_ctor_func(parent.func)
+            and len(parent.args) == 1
+            and parent.args[0] is lit
+            and not parent.keywords
+        ):
+            gp = parent_of.get(parent)
+            if isinstance(gp, ast.Attribute) and gp.value is parent:
+                ggp = parent_of.get(gp)
+                if isinstance(ggp, ast.Call) and ggp.func is gp:
+                    if gp.attr in _PY_PATH_READONLY_METHODS:
+                        return True
+                    if gp.attr == "open" and _open_call_is_readonly(ggp, mode_pos=0):
+                        return _is_safe_ro_handle_usage(ggp, parent_of, tree, ambiguous)
+
+        # Position 3: Read-only `open(lit, ...)` or `io.open(lit, ...)`
+        if isinstance(parent, ast.Call):
+            is_builtin_open = isinstance(parent.func, ast.Name) and parent.func.id == "open" and open_unshadowed
+            is_io_open = (
+                isinstance(parent.func, ast.Attribute)
+                and parent.func.attr == "open"
+                and isinstance(parent.func.value, ast.Name)
+                and parent.func.value.id in io_aliases
+            )
+            if (is_builtin_open or is_io_open) and len(parent.args) >= 1 and parent.args[0] is lit:
+                if _open_call_is_readonly(parent, mode_pos=1):
+                    return _is_safe_ro_handle_usage(parent, parent_of, tree, ambiguous)
+        elif isinstance(parent, ast.keyword) and parent.arg == "file" and parent.value is lit:
+            call = parent_of.get(parent)
+            if isinstance(call, ast.Call):
+                is_builtin_open = isinstance(call.func, ast.Name) and call.func.id == "open" and open_unshadowed
+                is_io_open = (
+                    isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "open"
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id in io_aliases
+                )
+                if (is_builtin_open or is_io_open) and _open_call_is_readonly(call, mode_pos=1):
+                    return _is_safe_ro_handle_usage(call, parent_of, tree, ambiguous)
+
+        # Position 4: `os.listdir(lit)` or `os.path.(exists|isfile|isdir|islink|getsize|getmtime)(lit)`
+        if (
+            isinstance(parent, ast.Call)
+            and (_is_os_listdir_func(parent.func) or _is_os_path_ro_func(parent.func))
+            and len(parent.args) == 1
+            and parent.args[0] is lit
+            and not parent.keywords
+        ):
+            return True
+
+        return False
+
+    mutating_paths: list[str] = []
+    readonly_paths: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
             val = node.value.strip()
-            if _looks_like_abs_path(val) and val not in paths:
-                paths.append(val)
-    return False, paths, has_delete
+            if not _looks_like_abs_path(val):
+                continue
+            if _literal_is_readonly_position(node):
+                if val not in readonly_paths:
+                    readonly_paths.append(val)
+            else:
+                if val not in mutating_paths:
+                    mutating_paths.append(val)
+
+    return _PythonSnippetAnalysis(
+        is_readonly=False,
+        ast_verified=True,
+        mutating_paths=mutating_paths,
+        readonly_paths=readonly_paths,
+        has_delete=has_delete,
+        reads_env=reads_env or (not allow_downgrade),
+        sys_path_is_import_only=sys_path_is_import_only,
+    )
+
+
+def _python_snippet_literal_paths(code: str) -> tuple[bool, list[str], bool]:
+    """Inspect a `python -c` snippet via AST: returns `(is_readonly, mutating_abs_paths, has_delete)`."""
+    res = _inspect_python_snippet_paths(code)
+    return res.is_readonly, res.mutating_paths, res.has_delete
 
 
 def _classify_segment_effect(seg: str) -> str:
@@ -1156,7 +1568,17 @@ def _analyze_shell_segments(
             continue
         cur_cwd = cwd_state[0]
 
-        # 1. Handle variable assignments (`$x = ...` or `VAR=...`).
+        # 1. Handle variable assignments (`$env:VAR = ...`, `$x = ...`, or `VAR=...`).
+        m_ps_env = _PS_ENV_ASSIGN_RE.match(seg)
+        if m_ps_env:
+            var_name, rhs = m_ps_env.group(1).lower(), m_ps_env.group(2).strip()
+            subcmds = _extract_paren_subcommands(rhs)
+            if subcmds:
+                for sub in subcmds:
+                    _analyze_shell_segments(table, _split_shell_segments(sub), vars_map, cwd_state, cwd_stack, targets)
+            else:
+                vars_map[f"env:{var_name}"] = _eval_shell_value(rhs, vars_map)
+            continue
         m_ps = _PS_ASSIGN_RE.match(seg)
         if m_ps:
             var_name, rhs = m_ps.group(1).lower(), m_ps.group(2).strip()
@@ -1192,6 +1614,7 @@ def _analyze_shell_segments(
 
         # Strip invocation wrappers (`&`, `call`, `env K=V`, `nohup`, ...). Position 0 is the
         # command executable and is NEVER itself a write/delete target.
+        seg_env: dict[str, str] = {}
         idx = 0
         while idx < len(parts):
             tok_low = parts[idx].strip("\"'").lower()
@@ -1199,6 +1622,8 @@ def _analyze_shell_segments(
                 idx += 1
                 continue
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", parts[idx]):
+                env_k, env_v = parts[idx].split("=", 1)
+                seg_env[env_k.lower()] = _eval_shell_value(env_v, vars_map)
                 idx += 1
                 continue
             break
@@ -1381,21 +1806,65 @@ def _analyze_shell_segments(
         explicit_targets: list[ActionTarget] = []
 
         # 8a. Python inline `-c` AST inspection (detects read-only vs external path writes/deletes).
+        py_code_idx: int | None = None
+        py_analysis: _PythonSnippetAnalysis | None = None
         if head_low in ("python", "python3", "python.exe", "py", "py.exe"):
             for j, a in enumerate(args):
                 if a == "-c" and j + 1 < len(args):
-                    py_ro, py_paths, py_del = _python_snippet_literal_paths(args[j + 1])
-                    if py_ro and not redir_targets:
+                    py_code_idx = j + 1
+                    raw_code = args[py_code_idx]
+                    if _has_active_shell_expansion(clean_seg):
+                        py_analysis = _PythonSnippetAnalysis(
+                            is_readonly=False,
+                            ast_verified=False,
+                            mutating_paths=[],
+                            readonly_paths=[],
+                            has_delete=False,
+                            reads_env=True,
+                            sys_path_is_import_only=False,
+                        )
+                    else:
+                        py_analysis = _inspect_python_snippet_paths(_expand_vars_inline(raw_code, vars_map))
+                    if py_analysis.is_readonly:
                         seg_effect = "read"
                     else:
-                        eff = "delete" if py_del else seg_effect
-                        for pp in py_paths:
-                            explicit_targets.append(
-                                ActionTarget(space=table.resolve_path(pp, base_dir=cur_cwd), effect=eff, path=pp, is_cleanup=py_del)
+                        eff = "delete" if py_analysis.has_delete else seg_effect
+                        for rp in py_analysis.readonly_paths:
+                            targets.append(
+                                ActionTarget(space=table.resolve_path(rp, base_dir=cur_cwd), effect="read", path=rp)
                             )
-                        if py_del:
+                        for mp in py_analysis.mutating_paths:
+                            explicit_targets.append(
+                                ActionTarget(
+                                    space=table.resolve_path(mp, base_dir=cur_cwd),
+                                    effect=eff,
+                                    path=mp,
+                                    is_cleanup=py_analysis.has_delete,
+                                )
+                            )
+                        if py_analysis.has_delete:
                             seg_effect = "delete"
                     break
+
+            pypath_raw = seg_env.get("pythonpath") or vars_map.get("env:pythonpath") or vars_map.get("pythonpath") or ""
+            if pypath_raw and seg_effect != "read":
+                import_only_pypath = bool(
+                    py_analysis is not None
+                    and py_analysis.ast_verified
+                    and not py_analysis.reads_env
+                    and py_analysis.sys_path_is_import_only
+                )
+                for pp in _split_pythonpath_entries(pypath_raw):
+                    if not _looks_like_abs_path(pp):
+                        continue
+                    if import_only_pypath:
+                        targets.append(
+                            ActionTarget(space=table.resolve_path(pp, base_dir=cur_cwd), effect="read", path=pp)
+                        )
+                    else:
+                        explicit_targets.append(
+                            ActionTarget(space=table.resolve_path(pp, base_dir=cur_cwd), effect=seg_effect, path=pp)
+                        )
 
         # 8b. Explicit write/output/profile flags in arguments (e.g. `--user-data-dir="$ud"`, `-o out.bin`).
         j = 0
@@ -1422,18 +1891,23 @@ def _analyze_shell_segments(
             j += 1
 
         # 8c. Axiom 2 foreign-folder scan across non-URL argument text (catches mutating scripts
-        #     referencing another registered FolderPlace root directly).
+        #     referencing another registered FolderPlace root directly). When `python -c <code>`
+        #     was AST-verified above, `<code>` itself has already been exhaustively classified by
+        #     AST into read-only vs mutating paths, so only non-`-c` arguments need raw text scanning.
         if seg_effect != "read" and args:
+            skip_py_code = bool(py_code_idx is not None and py_analysis is not None and py_analysis.ast_verified)
             args_text_parts = []
-            for a in args:
+            for idx_a, a in enumerate(args):
+                if skip_py_code and idx_a == py_code_idx:
+                    continue
                 val = _eval_shell_value(a, vars_map)
                 if not _looks_like_url(val):
                     args_text_parts.append(val)
-            args_norm = " ".join(args_text_parts).replace("\\", "/").lower()
+            args_norm = re.sub(r"/+", "/", " ".join(args_text_parts).replace("\\", "/")).lower()
             for sp in table.roots:
                 if sp.kind != "folder" or sp.own_place or not sp.root:
                     continue
-                needle = sp.root.replace("\\", "/").lower()
+                needle = re.sub(r"/+", "/", sp.root.replace("\\", "/")).lower()
                 if needle and needle in args_norm:
                     explicit_targets.append(ActionTarget(space=sp, effect=seg_effect, path=sp.root))
 
