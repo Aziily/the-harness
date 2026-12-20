@@ -18,6 +18,7 @@ version. Its names, by what they are for:
     Workers        WORKER_METHODS, create_server, BenchWorker (what a benchmark's worker
                    shares), Action, Observation, Transition, EpisodeCursor, OutcomeToken,
                    pid_alive, responsible_process_path, file_lock, hidden_window_kwargs, start_detached,
+                   ProcessTree,
                    data_url, image_data_url, decode_data_url, encode_png, fit_into,
                    finite_bounds, validate_vector, validate_position,
                    ShieldResult, PASS, REJECTED, finite, in_screen, bounded, reject,
@@ -157,6 +158,7 @@ _NAMES = {
     "SHARED_LOCK_DIR": "harness.core.procs:SHARED_LOCK_DIR",
     "hidden_window_kwargs": "harness.core.procs:hidden_window_kwargs",
     "start_detached": "harness.core.procs:start_detached",
+    "ProcessTree": "harness.core.procs:ProcessTree",
     "service_environment": "harness.core.procs:service_environment",
     "NONINTERACTIVE_SUBPROCESS_ENV": "harness.core.procs:NONINTERACTIVE_SUBPROCESS_ENV",
     "noninteractive_environment": "harness.core.procs:noninteractive_environment",

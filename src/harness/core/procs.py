@@ -421,6 +421,14 @@ class ProcessTree:
     - Windows: assigns the child to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
       so `terminate()` kills the child and every surviving descendant (including orphans after
       a clean or crashed exit), falling back to `taskkill /F /T` if job assignment failed.
+
+    Lifecycle invariants:
+    - Callers must retain the `ProcessTree` instance for the full lifetime of the child process.
+      Closing or garbage-collecting it closes the Win32 Job handle, which terminates all
+      processes in the job via `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    - On Windows, graceful shutdown is initiated at the application layer first (for example,
+      closing a `stdin` sentinel pipe or sending an HTTP stop request and waiting with a bounded
+      timeout) before calling `terminate()`.
     """
 
     def __init__(self, process: subprocess.Popen, *, own_process_group: bool = True):
@@ -436,7 +444,8 @@ class ProcessTree:
         When `force=True` (kill), terminates immediately (`SIGKILL` on POSIX, `TerminateJobObject`
         or `taskkill /F /T` on Windows). When `force=False` (post-close orphan sweep), sends
         `SIGTERM` then escalates to `SIGKILL` after `grace` on POSIX (instant no-op when no
-        survivors exist), and terminates/closes the Win32 Job Object on Windows.
+        survivors exist), and terminates/closes the Win32 Job Object on Windows without an
+        implicit sleep (callers should perform any application-level graceful wait beforehand).
         """
         if os.name == "nt":
             with self._lock:

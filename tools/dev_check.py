@@ -176,6 +176,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_per_bot_access_policy",
     "test_persist_tool_commentary",
     "test_channel_owner_commands",
+    "test_space_processtree_lifecycle",
 )
 
 WINDOWS_CORE_TESTS: tuple[str, ...] = (
@@ -218,6 +219,7 @@ WINDOWS_CORE_TESTS: tuple[str, ...] = (
     "test_error_traceback_and_none_content",
     "test_antigravity_acp_host_bridge",
     "test_avatar_package",
+    "test_space_processtree_lifecycle",
 )
 
 AGENT_PYTHONPATH_PARTS: tuple[str, ...] = (
