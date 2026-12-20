@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-17T07:46:05Z",
+ "updated": "2026-12-20T05:57:37Z",
  "packages": {
   "acp": {
    "summary": "The Harness as an Agent Client Protocol agent for editors such as Zed",
@@ -151,6 +151,28 @@
     }
    },
    "latest": "0.1.2"
+  },
+  "avatar": {
+   "summary": "Character & embodiment protocol, .charpack asset bundle schema, and cross-target body-language runtime",
+   "versions": {
+    "0.1.0": {
+     "file": "avatar/0.1.0/avatar-0.1.0.tar.gz",
+     "sha256": "64911f88a4d38fd95a1a227cd167db63822aa00b1a72c77443a4d274cbc66b88",
+     "size": 37136,
+     "harness": ">=0.92.0,<2",
+     "depends": {},
+     "platforms": [
+      "windows",
+      "macos",
+      "linux"
+     ],
+     "provides": {},
+     "published": "2026-12-20T05:57:37Z",
+     "yanked": false,
+     "readme": "avatar/0.1.0/README.md"
+    }
+   },
+   "latest": "0.1.0"
   },
   "browser": {
    "summary": "Search and browse the web in a background browser",
