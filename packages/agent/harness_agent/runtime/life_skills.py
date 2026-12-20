@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import fnmatch
 import json
 import math
 from pathlib import Path
+import re
 import secrets
 import time
 
@@ -25,6 +27,126 @@ def _is_read_only_skill(path: Path) -> tuple[bool, str]:
     except OSError as error:
         return False, f"cannot parse skill: {error}"
     return check_read_only_python_source(source, filename=str(path))
+
+
+_DELETE_CALLS = frozenset({"unlink", "rmdir", "removedirs", "rmtree"})
+_SEND_MODULES = frozenset({
+    "urllib", "http", "socket", "smtplib", "ftplib", "requests", "httpx", "aiohttp",
+    "websocket", "websockets", "paramiko", "telnetlib", "imaplib", "poplib",
+})
+_OPAQUE_CALLS = frozenset({"system", "popen", "run", "call", "check_call", "check_output", "Popen", "spawnv", "spawnl"})
+_DELETE_COMMANDS = frozenset({"rm", "del", "erase", "rmdir", "rd", "shred", "remove-item", "clear-content"})
+_SEND_COMMANDS = frozenset({
+    "curl", "wget", "scp", "rsync", "ssh", "invoke-webrequest", "invoke-restmethod", "send-mailmessage",
+})
+# A destructive / outbound command followed by an argument, anywhere in a shell string.
+_SHELL_DELETE = re.compile(
+    r"(?:^|[\s;&|(\"'`])(?:rm|del|erase|rmdir|rd|shred|Remove-Item|Clear-Content)\s+[-/\w.\\$~\"'*]",
+    re.IGNORECASE,
+)
+_SHELL_SEND = re.compile(
+    r"(?:^|[\s;&|(\"'`])(?:curl|wget|scp|rsync|ssh|Invoke-WebRequest|Invoke-RestMethod|Send-MailMessage)\s+\S"
+    r"|\bgit\s+push\b",
+    re.IGNORECASE,
+)
+
+
+def _command_effect(text: str) -> str:
+    if _SHELL_DELETE.search(text):
+        return "delete"
+    if _SHELL_SEND.search(text):
+        return "send"
+    return ""
+
+
+def _skill_program_effect(path: Path) -> tuple[str, str]:
+    """Static effect class of a learned `program.py` in the safety layer's vocabulary:
+    `read` (no writes), `change` (reversible writes), or the irreversible `delete` / `send`.
+
+    Conservative only where it is cheap to be: direct deletion calls, network modules, and
+    destructive or outbound commands spelled as literals for a shell/subprocess call. Anything
+    else that writes is `change`; this classifier never invents a refusal by itself."""
+    try:
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        return "change", f"cannot read program: {error}"
+    ro_ok, _ = check_read_only_python_source(source, filename=str(path))
+    if ro_ok:
+        return "read", ""
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        return "change", "unparsable program"
+    found: dict[str, str] = {}
+    opaque = False
+    # Names bound to the program's own scratch space (tempfile.*): cleaning those is not deletion.
+    scratch: set[str] = set()
+    for node in ast.walk(tree):
+        value = None
+        targets: list = []
+        if isinstance(node, ast.Assign):
+            value, targets = node.value, list(node.targets)
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            value, targets = node.context_expr, [node.optional_vars]
+        if isinstance(value, ast.Call):
+            vf = value.func
+            if isinstance(vf, ast.Attribute) and isinstance(vf.value, ast.Name) and vf.value.id == "tempfile":
+                for t in targets:
+                    for leaf in ast.walk(t):
+                        if isinstance(leaf, ast.Name):
+                            scratch.add(leaf.id)
+
+    def _on_scratch(call: ast.Call) -> bool:
+        subjects = list(call.args[:1])
+        if isinstance(call.func, ast.Attribute):
+            subjects.append(call.func.value)
+        for subj in subjects:
+            for leaf in ast.walk(subj):
+                if isinstance(leaf, ast.Name) and leaf.id in scratch:
+                    return True
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            roots = (
+                [a.name.split(".", 1)[0] for a in node.names]
+                if isinstance(node, ast.Import)
+                else [(node.module or "").split(".", 1)[0]]
+            )
+            for root in roots:
+                if root in _SEND_MODULES:
+                    found.setdefault("send", f"imports {root!r}")
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            fname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            receiver = fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) else ""
+            deleting = fname in _DELETE_CALLS or (fname == "remove" and receiver == "os")
+            if deleting and not _on_scratch(node):
+                found.setdefault("delete", f"calls {receiver + '.' if receiver else ''}{fname}()")
+            elif fname in _OPAQUE_CALLS:
+                opaque = True
+    if opaque:
+        for node in ast.walk(tree):
+            # list-form argv: subprocess.run(["rm", "-rf", p]) / ["powershell", "-c", "Remove-Item x"]
+            if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+                parts = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+                if parts:
+                    head = Path(parts[0]).name.lower().removesuffix(".exe")
+                    joined = " ".join(parts)
+                    if head in _DELETE_COMMANDS:
+                        found.setdefault("delete", f"command {joined[:60]!r}")
+                    elif head in _SEND_COMMANDS:
+                        found.setdefault("send", f"command {joined[:60]!r}")
+                    elif _command_effect(joined):
+                        found.setdefault(_command_effect(joined), f"command {joined[:60]!r}")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                eff = _command_effect(node.value)
+                if eff:
+                    found.setdefault(eff, f"shell command {node.value[:60]!r}")
+    for effect in ("delete", "send"):
+        if effect in found:
+            return effect, found[effect]
+    return "change", ""
 
 
 class _LifeSkillsMixin:
@@ -1712,6 +1834,28 @@ class _LifeSkillsMixin:
             assembled={},
         )
 
+    def _direct_dispatch_gate(self, chat, name, program_path: Path, place) -> dict | None:
+        """Safety verdict for a tree-dispatched (0-model) program run; None means it may run."""
+        effect, why = _skill_program_effect(program_path)
+        if effect in ("read", "change"):
+            return None
+        try:
+            verdict, reason = self.check(chat, f"skill.{name}", place=place, effect=effect, level="own")
+        except Exception as error:  # fail closed: an irreversible effect never runs unjudged
+            verdict, reason = "refuse", f"safety check failed: {error}"
+        if verdict == "allow":
+            return None
+        return {
+            "end": "refused",
+            "reason": (
+                f"skill {name!r} would {effect} ({why}); tree dispatch is {verdict}: "
+                f"{reason or 'not allowed on its own'}"
+            ),
+            "effect": effect,
+            "verdict": verdict,
+            "l4_rejected": True,
+        }
+
     def run_skill(self, chat, name, args, event, taken) -> dict:
         """Execute a builtin lifecycle skill, a verified learned program skill, or activate a
         learned non-code behavior (`SKILL.md`). Always runs 0-LLM Behavior Tree reflection on
@@ -1946,6 +2090,17 @@ class _LifeSkillsMixin:
                                                    f"({name} is {row['evidence']}); the model may call it by hand"}
         else:
             outcome = None
+
+        # A program the tree dispatches with zero model calls acts on the agent's own initiative.
+        # Reversible work runs; an irreversible effect (delete, send/publish/pay, a write beyond
+        # this place) goes through the same safety layer as any other action, at level `own`.
+        # Anything short of `allow` does not run here: the model is woken with the reason and
+        # can carry it out through the normal, approval-aware path.
+        if outcome is None and not is_manual:
+            gate = self._direct_dispatch_gate(chat, name, program_path, place)
+            if gate is not None:
+                outcome = gate
+                escalate_reason = gate["reason"][:300]
 
         # Run CDL read-only `assert_pre` assertions before executing the skill body.
         if outcome is None and cdl_assert_pre:

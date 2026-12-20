@@ -9,7 +9,26 @@ import json
 from harness_agent.memory.state import read, save
 from harness_agent.places import places as places_module
 from harness_agent.places.chats import MAIN, MAINTENANCE
-from harness_agent.tree.reactions import FACTS, SEED_NODE_NAMES, is_executable_skill_row
+from harness_agent.tree.reactions import (
+    FACTS,
+    SEED_NODE_NAMES,
+    ModulatedTreeDispatcher,
+    TickResult,
+    is_executable_skill_row,
+)
+
+
+def _dispatcher_of(obj_or_tree) -> ModulatedTreeDispatcher | None:
+    """Resolve or bind the `ModulatedTreeDispatcher` for a `Life`, `_LifeTreeMixin`, or `Tree`."""
+    tree = getattr(obj_or_tree, "tree", obj_or_tree)
+    if tree is None:
+        return None
+    disp = getattr(tree, "dispatcher", None)
+    if isinstance(disp, ModulatedTreeDispatcher):
+        return disp
+    if hasattr(tree, "next_flip_time") and hasattr(tree, "dynamics"):
+        return ModulatedTreeDispatcher(tree)
+    return None
 
 
 def _node_source(node: dict) -> str:
@@ -42,6 +61,11 @@ class _LifeTreeMixin:
         """Record a recent non-wake precursor node firing for causal credit propagation."""
         clean_node = str(node_name or "").strip()
         if not clean_node:
+            return
+        # Posture/silence leaves (`body` / `nothing`) change nothing outside: they cannot cause a
+        # later wake, so they never enter the causal chain (no credit, no blame by association).
+        dyn = getattr(getattr(self, "tree", None), "dynamics", None)
+        if clean_node in (getattr(dyn, "passive_nodes", None) or ()):
             return
         buf = getattr(self, "_recent_precursors", None)
         if not isinstance(buf, list):
@@ -135,59 +159,53 @@ class _LifeTreeMixin:
             })
         return unread_world_changes, loops
 
-    def _tick_drive_flip(self, sit_view: dict, *, now: float) -> None:
-        """Analytic flip-clock evaluation for continuous-drive branches (`body_idle_settle` /
-        `cognitive_world_probe`): zero polling timers — dispatches `world.idle` ONLY when an
-        enabled `drive_gte` node actually crosses its threshold at `now` or `next_flip_time`."""
-        if self.busy or self.asleep_since or self.paused:
-            return
-        if not hasattr(self.tree, "next_flip_time") or not hasattr(self.tree, "dynamics"):
-            return
-        loops = tuple(sit_view.get("loops") or ())
-        dyn = self.tree.dynamics
-        should_probe = bool(self._next_world_flip_at is not None and now >= self._next_world_flip_at)
-        if not should_probe:
-            for node in self.tree.data.get("nodes") or ():
-                if not isinstance(node, dict) or not node.get("enabled", True):
-                    continue
-                if node.get("parent") != "cognitive_branches":
-                    continue
-                when = node.get("when")
-                if not isinstance(when, dict):
-                    continue
-                thresh = None
-                if "drive_gte" in when:
-                    thresh = float(when["drive_gte"])
-                elif isinstance(when.get("all"), list):
-                    for clause in when["all"]:
-                        if isinstance(clause, dict) and "drive_gte" in clause:
-                            thresh = float(clause["drive_gte"])
-                            break
-                if thresh is not None and dyn.effective_drive(node, now=now, loops=loops) >= thresh:
-                    should_probe = True
-                    break
-        if should_probe:
-            idle_ev = {
-                "kind": "world.idle",
-                "scope": "internal",
-                "place": "main",
-                "time": now,
-                "data": {
-                    "idle_seconds": sit_view.get("facts", {}).get("idle_seconds", 0.0),
-                    "unread_world_changes": sit_view.get("facts", {}).get("unread_world_changes", 0),
-                },
-            }
-            idle_view = {**sit_view, "event": idle_ev}
-            res = self.tree.judge_tick(idle_view)
+    @property
+    def modulated_dispatcher(self) -> ModulatedTreeDispatcher | None:
+        """Return the `ModulatedTreeDispatcher` bound to `self.tree`."""
+        return _dispatcher_of(getattr(self, "tree", None))
+
+    def dispatch_modulated(
+        self,
+        chat: str = MAIN,
+        event: dict | None = None,
+        *,
+        view: dict | None = None,
+        now: float | None = None,
+    ) -> TickResult:
+        """Dispatch an event or situational Blackboard view through `ModulatedTreeDispatcher`
+        and forward matched control leaves to `self._answer` once (zero double `record_wake`)."""
+        disp = _dispatcher_of(getattr(self, "tree", None))
+        if disp is None:
+            return TickResult()
+        if view is not None:
+            eff_view = {**view, **({"event": event} if event is not None else {}), **({"now": float(now)} if now is not None else {})}
+        elif callable(getattr(self, "_view", None)):
+            eff_view = self._view(event, chat=chat, **({"now": float(now)} if now is not None else {}))
+        else:
+            ts = float(now) if now is not None else (float(self.clock()) if callable(getattr(self, "clock", None)) else 0.0)
+            eff_view = {"event": event, "facts": {}, "now": ts}
+        res = disp.dispatch(eff_view, judge_event=(eff_view.get("event") is not None), record_use=True)
+        answer_fn = getattr(self, "_answer", None)
+        if callable(answer_fn):
             for taken in res.taken:
                 path = taken.get("path") or ()
-                if "cognitive_branches" in path or str(taken.get("node") or "") in ("body_idle_settle", "cognitive_world_probe"):
-                    self._answer(MAIN, taken, idle_ev, view=idle_view)
-                    break
-        try:
-            self._next_world_flip_at = self.tree.next_flip_time(now=now, loops=loops)
-        except Exception:
-            self._next_world_flip_at = None
+                if len(path) >= 2 and path[1] == "self_maintenance":
+                    continue
+                answer_fn(chat, taken, eff_view.get("event"), view=eff_view)
+                break
+        return res
+
+    def _tick_drive_flip(self, sit_view: dict, *, now: float) -> None:
+        """Analytic flip-clock evaluation for every modulated competition selector (`paced_own`,
+        `cognitive_branches`, or any grown one): zero polling timers — dispatches `world.idle` ONLY
+        when an enabled competition child crosses all `(refractory, gamma(t), drive_gte)` gates
+        or at `next_flip_time`."""
+        if getattr(self, "busy", None) or getattr(self, "asleep_since", None) or getattr(self, "paused", False):
+            return
+        disp = _dispatcher_of(getattr(self, "tree", None))
+        if disp is None:
+            return
+        disp.tick_drive_flip(self, sit_view, now=now, default_chat=MAIN)
 
     def _record_settled_turn_episode(
         self,

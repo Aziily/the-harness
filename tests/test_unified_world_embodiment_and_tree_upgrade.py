@@ -3,8 +3,8 @@
    to `CommonsSpace` member body state and `Life.state_snapshot()["body"]` without any
    LLM call or self-wake storm.
 2. Unified raw-byte SHA-256 across Windows CRLF/LF shared files in `CommonsSpace`.
-3. Atomic shared board CAS (`expected_version`, `claim_if_unclaimed`) and conservation
-   caps (`max_board_entries`, `max_cascade_events`) in `CommonsSpace` and `Place`.
+3. Atomic shared board CAS (`expected_version`, `claim_if_unclaimed`), unbounded board
+   entries, and the per-update cascade bound (`max_cascade_events`) in `CommonsSpace` and `Place`.
 4. Lossless `4plane-v1` -> `4plane-v2` Behavior Tree upgrade (`cognitive_branches`
    modulated selector, `body_idle_settle`, `evolution_blank_maintenance`) preserving
    100% of custom nodes, verified backups, Git cleanliness, and byte-exact rollback.
@@ -278,7 +278,6 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
         commons = CommonsSpace(
             self.root / "commons-board",
             clock=clock,
-            max_board_entries=4,
             max_cascade_events=3,
         )
         self._closables.append(commons)
@@ -349,7 +348,7 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
         self.assertEqual(bc2["reason"], "already_claimed")
         self.assertEqual(bc2["claimed_by"], "neon")
 
-        # Conservation cap: max_board_entries=4 rejects 5th entry cleanly
+        # Unbounded world: a board takes any number of entries, never refused for size
         fill = commons.update_board(
             "sprint",
             actor_id="neon",
@@ -359,22 +358,22 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
         self.assertTrue(fill["ok"])
         self.assertEqual(fill["entry_count"], 4)
 
-        overflow = commons.update_board(
+        more = commons.update_board(
             "sprint",
             actor_id="neon",
-            updates={"task-5": {"s": 5}},
+            updates={f"task-{i}": {"s": i} for i in range(5, 300)},
             expected_version=fill["version"],
         )
-        self.assertFalse(overflow["ok"])
-        self.assertEqual(overflow["error"], "capacity_exceeded")
-        self.assertEqual(overflow["reason"], "max_board_entries_exceeded")
-        self.assertEqual(overflow["limit"], 4)
-        self.assertEqual(commons.capacity_rejections, 1)
-        self.assertEqual(commons.read_board("sprint")["entry_count"], 4)
+        self.assertTrue(more["ok"])
+        self.assertEqual(more["entry_count"], 299)
+        self.assertNotIn("max_board_entries", more)
+        self.assertFalse(hasattr(commons, "capacity_rejections"))
+        self.assertEqual(commons.read_board("sprint")["entry_count"], 299)
 
         # Conservation cap: max_cascade_events=3 bounds single-wave broadcast
         emitted_log: list[tuple[str, dict]] = []
         commons._emit_asp = lambda ev_type, data, source=None: emitted_log.append((ev_type, dict(data)))
+        truncations_before = commons.cascade_truncations  # the 295-entry update above is itself a capped wave
         casc = commons.update_board(
             "sprint",
             actor_id="neon",
@@ -386,21 +385,18 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
         self.assertTrue(casc["cascade_truncated"])
         self.assertEqual(casc["truncated_events"], 4)
         self.assertEqual(len(emitted_log), 3)
-        self.assertEqual(commons.cascade_truncations, 1)
+        self.assertEqual(commons.cascade_truncations, truncations_before + 1)
 
         # Place thin conservation boundary caps
         place = Place(
-            {"id": "arena", "kind": "space", "max_cascade_events": 3, "max_entities": 5},
+            {"id": "arena", "kind": "space", "max_cascade_events": 3},
             tell=lambda *_a, **_k: None,
         )
         bounded, trunc = place.bound_cascade_events(list(range(10)))
         self.assertEqual(bounded, [0, 1, 2])
         self.assertEqual(trunc, 7)
         self.assertEqual(place.cascade_truncations, 1)
-        ok_cap, err_cap = place.check_entity_capacity(5, adding=1)
-        self.assertFalse(ok_cap)
-        self.assertEqual(err_cap["reason"], "max_entities_exceeded")
-        self.assertEqual(place.capacity_rejections, 1)
+        self.assertFalse(hasattr(place, "check_entity_capacity"))
 
     # ── 4. Lossless 4plane-v1 -> 4plane-v2 Tree Upgrade Preserving All Custom Nodes ──
 

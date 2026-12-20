@@ -5533,9 +5533,10 @@ class Life(
             return ""
         return (effect or "").lower()
 
-    def check(self, chat, verb, *, place=None, obj=None, effect=None, place_kind=None) -> tuple:
+    def check(self, chat, verb, *, place=None, obj=None, effect=None, place_kind=None, level=None) -> tuple:
         """The safety layer's verdict on one action of the turn running in `chat`, honoring
-        both the fixed safety rules and the chat's execution mode (plan | ask | auto | full)."""
+        both the fixed safety rules and the chat's execution mode (plan | ask | auto | full).
+        `level` overrides the chat's turn level (e.g. `own` for a tree-dispatched program)."""
         meta = self.chats.meta(chat)
         place = place or self.places.get(meta.get("place"))
         if effect is None:
@@ -5580,7 +5581,7 @@ class Life(
             else None
         )
         return safety.evaluate_policy(
-            level=self.levels.get(chat, "own"),
+            level=level or self.levels.get(chat, "own"),
             effect=(effect or "change").lower(),
             place_kind=resolved_kind,
             proactive=proactive,

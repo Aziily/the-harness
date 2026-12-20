@@ -57,6 +57,8 @@ from harness_agent.tree.tree_git import (
     _node_filename,
     _run_git,
     load_nodes_from_dir,
+    modulated_dispatch_layout,
+    needs_modulated_dispatch_layout,
     tree_migration_lock,
     write_node_file,
 )
@@ -904,12 +906,25 @@ def _check_selector_equivalence(
     before_tree: Tree | None = None,
     after_tree: Tree | None = None,
     upgraded_builtin_nodes: set[str] | frozenset[str] | None = None,
+    modulated_selectors: set[str] | frozenset[str] | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify every pre-existing `Selector` preserves exact child membership & priority order
     AND run a real zero-side-effect dry-run dispatch recorder over `before_tree` vs `after_tree`
     to confirm identical first-action name, args, order, and count on colliding probes (G7 / Astra #3)."""
     issues: list[str] = []
     upgraded_set = set(upgraded_builtin_nodes or ())
+    # Children of a selector switched to modulated competition intentionally stop following a
+    # fixed first-match order; membership, declared order, `when` and `do` of every custom child
+    # are still checked strictly below, only the dry-run winner comparison skips them.
+    competing: set[str] = set()
+    for sel in modulated_selectors or ():
+        stack = [sel]
+        while stack:
+            cur = stack.pop()
+            for n in after_nodes.values():
+                if n.get("parent") == cur and n["name"] not in competing:
+                    competing.add(n["name"])
+                    stack.append(n["name"])
     for sname, snode in before_nodes.items():
         if snode.get("kind") != "selector":
             continue
@@ -967,9 +982,10 @@ def _check_selector_equivalence(
             }
             rec_before = _record_dry_run_dispatch(before_tree, view)
             rec_after = _record_dry_run_dispatch(after_tree, view)
-            if upgraded_set:
-                rec_before = [item for item in rec_before if item[0] not in upgraded_set]
-                rec_after = [item for item in rec_after if item[0] not in upgraded_set]
+            skip = upgraded_set | competing
+            if skip:
+                rec_before = [item for item in rec_before if item[0] not in skip]
+                rec_after = [item for item in rec_after if item[0] not in skip]
             if rec_before != rec_after:
                 issues.append(
                     f"dry-run dispatch mismatch on event={ev_kind!r}: before={rec_before} after={rec_after}"
@@ -1120,6 +1136,7 @@ def doctor(identity) -> dict[str, Any]:
         name for name in _BUILTIN_CONTEXT_LEAVES
         if name in nodes and nodes[name].get("parent") == "root"
     )
+    modulated_pending = bool(nodes) and needs_modulated_dispatch_layout(nodes)
     plane_conflicts = _detect_plane_conflicts(nodes)
     custom_names, ambiguous_selectors = _analyze_selector_customs(nodes, identity.directory)
     legacy_learning = sorted(n for n in ("learning_evolution", "dreaming", "quiet_review") if n in nodes)
@@ -1150,6 +1167,8 @@ def doctor(identity) -> dict[str, Any]:
         issues.append("Outdated placeholder node(s): " + ", ".join(outdated_nodes))
     if misplaced_context:
         issues.append("Builtin context leaf(ves) still directly under root: " + ", ".join(misplaced_context))
+    if modulated_pending:
+        issues.append("Autonomous wakes still on fixed order/cooldowns outside the modulated competition")
     for conf in plane_conflicts:
         issues.append(f"Plane conflict on {conf['node']!r}: {conf['reason']}")
     if git_status.get("timed_out") or git_timeout_cache:
@@ -1163,7 +1182,7 @@ def doctor(identity) -> dict[str, Any]:
         status = "upgrade_interrupted"
     elif git_timed_out or not nodes or not git_status.get("clean", True) or has_name_collision or load_err:
         status = "needs_attention"
-    elif missing_planes or missing_nodes or outdated_nodes or misplaced_context:
+    elif missing_planes or missing_nodes or outdated_nodes or misplaced_context or modulated_pending:
         status = "upgrade_available"
     else:
         status = "current"
@@ -1190,6 +1209,7 @@ def doctor(identity) -> dict[str, Any]:
         "missing_nodes": missing_nodes,
         "outdated_nodes": outdated_nodes,
         "misplaced_context_nodes": misplaced_context,
+        "modulated_dispatch_pending": modulated_pending,
         "plane_conflicts": plane_conflicts,
         "legacy_learning_nodes": legacy_learning,
         "custom_node_count": len(custom_names),
@@ -1213,7 +1233,8 @@ def _plan_upgrade_nodes(
     before_nodes: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[str], list[str], list[str]]:
     """Compute upgraded node map purely in memory, preserving 100% of custom nodes and
-    existing Selector sibling priority."""
+    existing Selector sibling membership and declared order (`paced_own` switches once to
+    modulated competition via `modulated_dispatch_layout`)."""
     after = {k: deepcopy(v) for k, v in before_nodes.items()}
     added: list[str] = []
     moved: list[str] = []
@@ -1234,6 +1255,10 @@ def _plan_upgrade_nodes(
             if ctx_name in after and after[ctx_name].get("parent") == "root":
                 after[ctx_name]["parent"] = "context_assembly"
                 moved.append(ctx_name)
+
+    for name in modulated_dispatch_layout(after):
+        if name not in added and name not in moved and name not in updated:
+            updated.append(name)
 
     return after, added, moved, updated
 
@@ -1734,6 +1759,11 @@ def upgrade(
             before_tree=before_tree,
             after_tree=after_tree,
             upgraded_builtin_nodes=set(updated),
+            modulated_selectors={
+                n for n in after_nodes
+                if str(after_nodes[n].get("selection") or "ordered") == "modulated"
+                and str((before_nodes.get(n) or {}).get("selection") or "ordered") != "modulated"
+            },
         )
         if not selector_ok:
             raise ValueError("upgrade aborted — Selector equivalence violated: " + "; ".join(selector_issues))

@@ -241,7 +241,8 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
     def test_02_causal_chain_credit_propagation_and_novelty_net_value(self) -> None:
         """Valuable novel wake strengthens both target and causal precursor nodes/edges;
         repeated solved deterministic triggers decay novelty; wasted wakes weaken precursors;
-        context_gap never penalizes wake or precursors."""
+        context_gap never penalizes wake or precursors; posture/silence nodes (`body_idle_settle`)
+        are never on the causal path, so they get neither credit nor blame."""
         ident = state.create("causal-credit-bot")
         clock = _ManualClock()
         stub = _StubModel()
@@ -252,8 +253,8 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
 
         dyn = life.tree.dynamics
         w_target_0 = dyn.ensure_node("cognitive_world_probe", now=clock()).slow_weight
-        w_pre_0 = dyn.ensure_node("body_idle_settle", now=clock()).slow_weight
-        self.assertEqual(dyn.get_edge("body_idle_settle", "cognitive_world_probe"), 0.0)
+        w_pre_0 = dyn.ensure_node("world_digest_skill", now=clock()).slow_weight
+        self.assertEqual(dyn.get_edge("world_digest_skill", "cognitive_world_probe"), 0.0)
 
         # 1) First valuable novel solve with precursor chain and zero crowding
         fb1 = life.maintenance._apply_wake_verdict_feedback(
@@ -261,7 +262,7 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
             target_branch="cognitive_world_probe",
             context_nodes=["ctx_a"],
             now=clock(),
-            precursor_nodes=["body_idle_settle"],
+            precursor_nodes=["world_digest_skill"],
             trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
             trigger_kind="world.rule.quality_stale",
             crowding_cost=0.0,
@@ -269,8 +270,8 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         self.assertTrue(fb1["is_novel"])
         self.assertEqual(fb1["net_value"], 1.0)
         self.assertGreater(dyn.state_of("cognitive_world_probe").slow_weight, w_target_0)
-        self.assertGreater(dyn.state_of("body_idle_settle").slow_weight, w_pre_0)
-        self.assertGreater(dyn.get_edge("body_idle_settle", "cognitive_world_probe"), 0.0)
+        self.assertGreater(dyn.state_of("world_digest_skill").slow_weight, w_pre_0)
+        self.assertGreater(dyn.get_edge("world_digest_skill", "cognitive_world_probe"), 0.0)
 
         # 2) Repeat solve of identical deterministic signature decays novelty (2nd=0.25, 3rd=0.0)
         fb2 = life.maintenance._apply_wake_verdict_feedback(
@@ -278,7 +279,7 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
             target_branch="cognitive_world_probe",
             context_nodes=[],
             now=clock.advance(10.0),
-            precursor_nodes=["body_idle_settle"],
+            precursor_nodes=["world_digest_skill"],
             trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
             trigger_kind="world.rule.quality_stale",
             crowding_cost=0.0,
@@ -291,7 +292,7 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
             target_branch="cognitive_world_probe",
             context_nodes=[],
             now=clock.advance(10.0),
-            precursor_nodes=["body_idle_settle"],
+            precursor_nodes=["world_digest_skill"],
             trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
             trigger_kind="world.rule.quality_stale",
             crowding_cost=0.1,
@@ -305,7 +306,7 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
             target_branch="cognitive_world_probe",
             context_nodes=[],
             now=clock.advance(10.0),
-            precursor_nodes=["body_idle_settle"],
+            precursor_nodes=["world_digest_skill"],
             trigger_signature="commons.message|commons|lounge|cognitive_world_probe",
             trigger_kind="commons.message",
             crowding_cost=0.0,
@@ -315,17 +316,17 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
 
         # 4) Context gap must NOT penalize target or precursor weights
         w_target_before_cg = dyn.state_of("cognitive_world_probe").slow_weight
-        w_pre_before_cg = dyn.state_of("body_idle_settle").slow_weight
+        w_pre_before_cg = dyn.state_of("world_digest_skill").slow_weight
         fb_cg = life.maintenance._apply_wake_verdict_feedback(
             verdict="context_gap",
             target_branch="cognitive_world_probe",
             context_nodes=["ctx_missing_rule"],
             now=clock.advance(10.0),
-            precursor_nodes=["body_idle_settle"],
+            precursor_nodes=["world_digest_skill"],
         )
         self.assertFalse(fb_cg["dynamics_updated"])
         self.assertEqual(dyn.state_of("cognitive_world_probe").slow_weight, w_target_before_cg)
-        self.assertEqual(dyn.state_of("body_idle_settle").slow_weight, w_pre_before_cg)
+        self.assertEqual(dyn.state_of("world_digest_skill").slow_weight, w_pre_before_cg)
 
         # 5) Wasted wake weakens both target and precursor nodes + adds disturbance cost on world.idle
         fb_waste = life.maintenance._apply_wake_verdict_feedback(
@@ -333,13 +334,27 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
             target_branch="cognitive_world_probe",
             context_nodes=[],
             now=clock.advance(10.0),
-            precursor_nodes=["body_idle_settle"],
+            precursor_nodes=["world_digest_skill"],
             trigger_kind="world.idle",
             crowding_cost=0.1,
         )
         self.assertLessEqual(fb_waste["net_value"], -1.3)
         self.assertLess(dyn.state_of("cognitive_world_probe").slow_weight, w_target_before_cg)
-        self.assertLess(dyn.state_of("body_idle_settle").slow_weight, w_pre_before_cg)
+        self.assertLess(dyn.state_of("world_digest_skill").slow_weight, w_pre_before_cg)
+
+        # 6) A zero-cost posture precursor is not blamed by association (no "连坐").
+        w_body = dyn.ensure_node("body_idle_settle", now=clock()).slow_weight
+        fb_body = life.maintenance._apply_wake_verdict_feedback(
+            verdict="wasted",
+            target_branch="cognitive_world_probe",
+            context_nodes=[],
+            now=clock.advance(10.0),
+            precursor_nodes=["body_idle_settle"],
+            trigger_kind="world.idle",
+            crowding_cost=0.0,
+        )
+        self.assertNotIn("body_idle_settle", fb_body.get("precursor_weights") or {})
+        self.assertEqual(dyn.state_of("body_idle_settle").slow_weight, w_body)
 
     def test_03_analytic_flip_clock_and_reachable_drive_triggers_body_and_world_probe(self) -> None:
         """Quiet time naturally pushes `body_idle_settle` over `drive_gte=1.12` at 0 LLM cost via
@@ -533,16 +548,19 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         )
         self.assertTrue(any(ev["kind"] == "world.rule.world_signal" for ev in feed_res["events"]))
 
-        # (2) Bob sits quiet until analytic flip-clock crosses body_idle_settle (0 LLM) -> recorded as precursor
+        # (2) Bob sits quiet until analytic flip-clock crosses body_idle_settle (0 LLM). A posture
+        # change acts on nothing outside, so it is not recorded as a causal precursor.
         life_b._last_activity_at = clock()
         life_b._tick()
         self.assertIsNotNone(life_b._next_world_flip_at)
         clock.advance(350.0)
         life_b._tick()
         self.assertEqual(life_b.tree.dynamics.state_of("body_idle_settle").fire_count, 1)
-        self.assertIn("body_idle_settle", life_b._recent_precursors_for(MAIN, now=clock()))
+        self.assertNotIn("body_idle_settle", life_b._recent_precursors_for(MAIN, now=clock()))
+        life_b._record_precursor("world_digest_skill", "world.rule.world_signal", MAIN, clock())
 
-        # (3) Bob has a valuable wake after the precursor -> blank ACP maintenance reinforces BOTH wake & precursor
+        # (3) Bob has a valuable wake after an acting precursor -> blank ACP maintenance reinforces
+        # the wake and that precursor, while the posture node keeps its weight.
         sig_ev = next(ev for ev in feed_res["events"] if ev["kind"] == "world.rule.world_signal")
         w_pre_before = life_b.tree.dynamics.state_of("body_idle_settle").slow_weight
         life_b._record_settled_turn_episode(
@@ -578,16 +596,21 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
             life_b._tick()
 
         self.assertEqual(len(blank_calls), 1)
-        self.assertIn("body_idle_settle", blank_calls[0]["prompt"], "Blank verdict prompt must see precursor chain")
+        self.assertIn("world_digest_skill", blank_calls[0]["prompt"], "Blank verdict prompt must see precursor chain")
         self.assertGreater(
-            life_b.tree.dynamics.state_of("body_idle_settle").slow_weight,
-            w_pre_before,
+            life_b.tree.dynamics.state_of("world_digest_skill").slow_weight,
+            1.0,
             "Valuable wake must propagate credit back to its causal precursor node",
         )
         self.assertGreater(
-            life_b.tree.dynamics.get_edge("body_idle_settle", "cognitive_world_probe"),
+            life_b.tree.dynamics.get_edge("world_digest_skill", "cognitive_world_probe"),
             0.0,
             "Causal edge precursor -> wake must strengthen",
+        )
+        self.assertEqual(
+            life_b.tree.dynamics.state_of("body_idle_settle").slow_weight,
+            w_pre_before,
+            "A posture node is not on the causal path: no credit by association",
         )
         self.assertIsNotNone(life_b.tree.node("absorb_world_loop_signal"))
 
@@ -603,6 +626,150 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         self.assertIsNotNone(taken)
         self.assertEqual(taken["node"], "absorb_world_loop_signal")
         self.assertTrue(taken["answer"].get("nothing"))
+
+    # ── Milestone 1 object four: agent-side consequence reads over a real CommonsSpace ──
+
+    @staticmethod
+    def _who(ev: dict) -> set[str]:
+        names = {str(ev.get(k) or "") for k in ("actor", "sender", "agent", "from")}
+        for k in ("authors", "agents", "observers"):
+            if isinstance(ev.get(k), (list, tuple)):
+                names.update(str(x) for x in ev[k])
+        names.discard("")
+        return names
+
+    def test_07_world_consequences_resume_without_gap_or_repeat_over_real_commons(self) -> None:
+        """Alice posts and writes a shared plan; Bob replies to her post before the deadline while
+        Dave says something unrelated in the same room; Carol collides on the plan after it. Alice's
+        first read (until the deadline) sees Bob's reply and her state at the deadline, not Dave and
+        not Carol; the second read resumes at `to_version` and sees Carol only; a restarted Alice
+        resumes without a gap. Unbounded engine: 300 extra entities never refuse a write.
+        One manual clock drives Life, CommonsSpace and the world engine."""
+        if not hasattr(WorldEngine, "trajectory_since"):
+            self.skipTest("needs WorldEngine.trajectory_since (milestone 1 object one)")
+        clock = _ManualClock()
+        commons = CommonsSpace(self.root / "commons-consequences", clock=clock)
+        self._closables.append(commons)
+        engine: WorldEngine = commons.world_engine
+        for peer in ("bob", "carol", "dave"):
+            engine.sync_agent(peer, name=peer.title(), place="room:lounge", presence="active")
+        for i in range(300):
+            engine.upsert_entity(f"bulk:{i}", "note", source="bulk", content_hash=f"{i:064x}")
+        self.assertIsNotNone(engine.get_entity("bulk:299"), "an unbounded world never refuses a write")
+        self.assertNotIn("capacity_rejections", engine.snapshot())
+
+        ident_a = state.create("conseq-alice")
+        life_a = Life(ident_a, model=lambda *_a, **_k: _StubModel(), clock=clock, orient_on_start=False)
+        life_a.start()
+        life_a.paused = False
+        life_a.attach_commons(commons, connect_place=False)
+        self._closables.append(life_a)
+
+        start = engine.version  # Alice reads consequences from the moment she joined the world
+        clock.advance(5.0)
+        m1 = commons.post_message("lounge", "plan draft is up", sender_id=ident_a.id, sender_name=ident_a.name)
+        v1 = commons.write_file("notes/plan.md", "# plan v1\n", sender_id=ident_a.id, sender_name=ident_a.name)
+        clock.advance(5.0)
+        commons.post_message("lounge", "looks good, one question", sender_id="bob", sender_name="Bob",
+                             reply_to=m1["id"])
+        clock.advance(5.0)
+        commons.post_message("lounge", "anyone seen the build logs?", sender_id="dave", sender_name="Dave")
+        clock.advance(5.0)
+        deadline = clock()
+        clock.advance(5.0)
+        commons.write_file(
+            "notes/plan.md", "# plan v2 by carol\n", sender_id="carol", sender_name="Carol",
+            expected_sha=str(v1["sha256"]),
+        )
+
+        first = life_a.world_consequences(until_ts=deadline)
+        self.assertTrue(first["available"])
+        self.assertEqual(first["from_version"], start)
+        replies = [ev for ev in first["events"] if ev.get("reply_to") == m1["id"]]
+        self.assertTrue(replies and "bob" in self._who(replies[0]), first["events"])
+        self.assertEqual(replies[0].get("reply_to_actor"), ident_a.id)
+        self.assertFalse(any("dave" in self._who(ev) for ev in first["events"]),
+                         "sharing a room is not a reply: Dave's unrelated message is not Alice's consequence")
+        self.assertFalse(any("carol" in self._who(ev) for ev in first["events"]), first["events"])
+        self.assertIsNotNone(first["agent_state"])
+        self.assertLess(first["to_version"], engine.version)
+
+        second = life_a.world_consequences()
+        self.assertEqual(second["from_version"], first["to_version"])
+        collided = [ev for ev in second["events"]
+                    if ev.get("kind") == "world.rule.artifact_collided" and "carol" in self._who(ev)]
+        self.assertTrue(collided, second["events"])
+        self.assertIn(ident_a.id, collided[0].get("authors") or [])
+        self.assertFalse(any(ev.get("reply_to") == m1["id"] for ev in second["events"]),
+                         "Bob's reply is not delivered twice")
+        first_ids = {ev.get("event_id") or (ev.get("kind"), ev.get("version")) for ev in first["events"]}
+        self.assertFalse(first_ids & {ev.get("event_id") or (ev.get("kind"), ev.get("version"))
+                                      for ev in second["events"]})
+
+        life_a.close()
+        life_a2 = Life(ident_a, model=lambda *_a, **_k: _StubModel(), clock=clock, orient_on_start=False)
+        self._closables.append(life_a2)
+        life_a2.attach_commons(commons, connect_place=False)
+        third = life_a2.world_consequences()
+        self.assertEqual(third["from_version"], second["to_version"], "a restart resumes without a gap")
+        self.assertTrue(all(int(ev.get("version") or 0) > second["to_version"] for ev in third["events"]))
+
+    def test_08_world_consequence_cursor_follows_the_frozen_trajectory_contract(self) -> None:
+        """Cursor semantics against a protocol-faithful engine (version > since, ts <= until_ts,
+        to_version stops at the last wave by until_ts): resume, look-up, per-place, persistence."""
+        from harness_agent.runtime.life_commons import _LifeCommonsMixin
+
+        class _ProtocolEngine:
+            def __init__(self) -> None:
+                self.log: list[dict] = []
+                self.version = 0
+
+            def emit(self, ts: float, place: str, actor: str) -> None:
+                self.version += 1
+                self.log.append({"version": self.version, "ts": ts, "place": place, "actor": actor, "kind": "x"})
+
+            def trajectory_since(self, since_version, *, agent_id=None, place=None, until_ts=None):
+                evs = [e for e in self.log if e["version"] > since_version
+                       and (until_ts is None or e["ts"] <= until_ts)
+                       and (place is None or e["place"] == place)]
+                to_v = max([since_version] + [e["version"] for e in self.log
+                                              if until_ts is None or e["ts"] <= until_ts])
+                return {"from_version": since_version, "to_version": to_v, "events": evs,
+                        "agent_state": {"id": agent_id, "at": until_ts}}
+
+        class _Reader(_LifeCommonsMixin):
+            def __init__(self, directory: Path, world) -> None:
+                self.identity = SimpleNamespace(id="alice", directory=directory)
+                self.world = world
+                self._lock = threading.RLock()
+
+        engine = _ProtocolEngine()
+        engine.emit(1.0, "room:lounge", "old")
+        d = self.root / "cursor-identity"
+        d.mkdir()
+        reader = _Reader(d, engine)
+        reader._ensure_world_consequence_cursor()
+        self.assertEqual(reader.world_consequences()["events"], [], "history before binding is not a consequence")
+        engine.emit(2.0, "room:lounge", "bob")
+        engine.emit(3.0, "room:dev", "dave")
+        engine.emit(5.0, "room:lounge", "carol")
+
+        r1 = reader.world_consequences(until_ts=4.0)
+        self.assertEqual([e["actor"] for e in r1["events"]], ["bob", "dave"])
+        self.assertEqual(r1["to_version"], 3)
+        self.assertEqual(r1["agent_state"], {"id": "alice", "at": 4.0})
+        peek = reader.world_consequences(since_version=0)
+        self.assertEqual(len(peek["events"]), 4)
+        r2 = reader.world_consequences()
+        self.assertEqual([e["actor"] for e in r2["events"]], ["carol"])
+        lounge = reader.world_consequences(place="room:lounge")
+        self.assertEqual(lounge["events"], [], "a place cursor starts where the global one was")
+        engine.emit(6.0, "room:lounge", "erin")
+        self.assertEqual([e["actor"] for e in reader.world_consequences(place="room:lounge")["events"]], ["erin"])
+        fresh = _Reader(d, engine)
+        self.assertEqual([e["actor"] for e in fresh.world_consequences()["events"]], ["erin"])
+        self.assertEqual(fresh.world_consequences()["events"], [])
+        self.assertFalse(_Reader(d, SimpleNamespace(version=0)).world_consequences()["available"])
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ Covers:
    board (`world.rule.board_collided`, objective `verification` updated, version bumped).
 3. Observation watermarks (`advance_watermark`, `pending_for`, `coalesce_superseded`)
    skipping superseded events, cascade cap (`max_cascade`) preventing infinite rule loops,
-   entity cap (`max_entities`) conservation, and fail-closed `boundary_guard` refusal
+   writes never refused for entity count, and fail-closed `boundary_guard` refusal
    (`world.boundary_refused`) for escaping paths or unauthorized external writes.
 4. SSOT parity across `Life.state_snapshot()["world"]`, `host.agent_state(...)["world"]`,
    and `host.world(...)` (`/api/agent/world`), plus atomic cross-restart persistence of
@@ -55,7 +55,6 @@ from harness_agent.places.commons import CommonsSpace
 from harness_agent.places.world_engine import (
     DEFAULT_MAX_CASCADE_EVENTS,
     LocalRule,
-    MAX_ENTITIES,
     WORLD_SCHEMA,
     WORLD_STATE_FILENAME,
     WorldEngine,
@@ -318,7 +317,6 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
         world = WorldEngine(
             state_path=self.root / WORLD_STATE_FILENAME,
             clock=clock,
-            max_entities=5,
             max_cascade_events=4,
         )
 
@@ -344,16 +342,14 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
         self.assertEqual(world.advance_watermark("bob", v_second), v_second)
         self.assertEqual(world.pending_for("bob"), [])
 
-        # Entity cap (max_entities=5): currently 3 entities (agent:alice, agent:bob, room:lounge).
+        # No entity cap: every new entity is admitted (3 exist: agent:alice, agent:bob, room:lounge).
         e4, m4 = world.upsert_entity("room:dev", "room", data={"room": "dev"})
         e5, m5 = world.upsert_entity("room:ops", "room", data={"room": "ops"})
         self.assertIsNotNone(e4)
         self.assertIsNotNone(e5)
         e6, m6 = world.upsert_entity("room:overflow", "room", data={"room": "overflow"})
-        self.assertIsNone(e6)
-        self.assertFalse(m6["ok"])
-        self.assertEqual(m6["error"], "capacity_exceeded")
-        self.assertEqual(m6["limit"], 5)
+        self.assertIsNotNone(e6)
+        self.assertTrue(m6["ok"])
 
         # Cascade cap (max_cascade_events=4): a cyclic custom rule must terminate cleanly at cap.
         counter = {"n": 0}
@@ -434,14 +430,12 @@ class TestWorldEngineAndSpaceEmergence(unittest.TestCase):
             "active_rules",
             "recent_collisions",
             "cascade_cap",
-            "entity_cap",
             "watermarks",
         ):
             self.assertIn(req_key, api_world_snap)
         self.assertEqual(api_world_snap["schema"], "world-v1")
         self.assertEqual(api_world_snap["version"], expected_ver)
         self.assertEqual(api_world_snap["cascade_cap"], DEFAULT_MAX_CASCADE_EVENTS)
-        self.assertEqual(api_world_snap["entity_cap"], MAX_ENTITIES)
         self.assertEqual(
             api_world_snap["active_rules"],
             [

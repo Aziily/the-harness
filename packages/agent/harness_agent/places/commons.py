@@ -43,7 +43,6 @@ REACTION_MAX_LEN = 16
 MESSAGE_MAX_LEN = 4000
 SHARED_FILE_MAX_BYTES = 512 * 1024
 SHARED_DIR_MAX_BYTES = 16 * 1024 * 1024
-DEFAULT_MAX_BOARD_ENTRIES = 256
 DEFAULT_MAX_CASCADE_EVENTS = 16
 BODY_FRAME_FIELDS = ("mood", "activity", "gesture", "note")
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
@@ -496,7 +495,6 @@ class CommonsSpace:
         clock=time.time,
         feed_fetcher=None,
         article_fetcher=None,
-        max_board_entries: int = DEFAULT_MAX_BOARD_ENTRIES,
         max_cascade_events: int = DEFAULT_MAX_CASCADE_EVENTS,
     ):
         self.root = Path(root)
@@ -511,10 +509,8 @@ class CommonsSpace:
         self.meta_path = self.root / "rooms.json"
         self.files_meta_path = self.root / "files.json"
         self.clock = clock
-        self.max_board_entries = max(1, int(max_board_entries))
         self.max_cascade_events = max(1, int(max_cascade_events))
         self.cascade_truncations = 0
-        self.capacity_rejections = 0
         self._lock = threading.RLock()
         self.feeds = FeedWatch(
             self.root,
@@ -799,7 +795,6 @@ class CommonsSpace:
                 "claimed_by": str(board.get("claimed_by") or ""),
                 "entries": deepcopy(board["entries"]),
                 "entry_count": len(board["entries"]),
-                "max_board_entries": self.max_board_entries,
                 "updated": float(board.get("updated") or 0.0),
             }
 
@@ -878,8 +873,9 @@ class CommonsSpace:
         _from_world_rule: bool = False,
     ) -> dict[str, Any]:
         """Atomically update a shared Commons board with optimistic CAS (`expected_version`),
-        atomic `claim_if_unclaimed` ownership locking, and strict conservation caps
-        (`max_board_entries`, `max_cascade_events`)."""
+        atomic `claim_if_unclaimed` ownership locking, and a bounded cascade per update
+        (`max_cascade_events`). Boards hold any number of entries: the world never refuses a
+        write for size."""
         actor = str(actor_id or "").strip()
         if not actor:
             raise ValueError("actor_id is required")
@@ -977,19 +973,6 @@ class CommonsSpace:
             elif claim_flag:
                 board_claimed_by = actor
 
-            if len(entries) > self.max_board_entries:
-                self.capacity_rejections += 1
-                return {
-                    "ok": False,
-                    "error": "capacity_exceeded",
-                    "reason": "max_board_entries_exceeded",
-                    "board_id": slug,
-                    "limit": self.max_board_entries,
-                    "current_entries": len(board["entries"]),
-                    "requested_entries": len(entries),
-                    "current_version": cur_ver,
-                }
-
             new_ver = cur_ver + 1
             new_board = {
                 "board_id": slug,
@@ -1069,7 +1052,6 @@ class CommonsSpace:
             "claimed_by": effective_claimed,
             "entries": deepcopy(entries),
             "entry_count": len(entries),
-            "max_board_entries": self.max_board_entries,
             "updated": now,
             "emitted_events": cascade_report["emitted"],
             "cascade_truncated": cascade_report["capped"],

@@ -30,19 +30,22 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 import fnmatch
+import inspect
 import json
 import os
 from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 from harness.sdk import Reflexes, atomic_write
 from harness_agent.memory.state import read
 from harness_agent.tree.dynamics import (
+    DEFAULT_FLIP_HORIZON,
     DYNAMICS_FILENAME,
-    HYSTERESIS_MARGIN,
+    REFRACTORY_THRESHOLD,
+    SLOW_WEIGHT_BASELINE,
     CognitiveDynamics,
 )
 from harness_agent.tree.tree_git import (
@@ -258,8 +261,8 @@ def check_decorator(decorator: Any) -> dict | None:
     if decorator is None:
         return None
     if not isinstance(decorator, dict) or not decorator:
-        raise ValueError("decorator must be a nonempty object: inverter, cooldown, retry, force_success, or subtree")
-    allowed = {"inverter", "cooldown", "retry", "force_success", "subtree"}
+        raise ValueError("decorator must be a nonempty object: inverter, cooldown, refractory, retry, force_success, or subtree")
+    allowed = {"inverter", "cooldown", "refractory", "retry", "force_success", "subtree"}
     unknown = set(decorator) - allowed
     if unknown:
         raise ValueError(f"unknown decorator key(s): {', '.join(sorted(unknown))}")
@@ -273,6 +276,12 @@ def check_decorator(decorator: Any) -> dict | None:
         if cd < 0:
             raise ValueError("cooldown must be >= 0 seconds")
         out["cooldown"] = cd
+    if "refractory" in decorator:
+        # Soft pacing: the node's fatigue recovers on this timescale and real drives shift it.
+        rf = float(decorator["refractory"])
+        if rf <= 0 or rf > 7 * 86400:
+            raise ValueError("refractory must be > 0 and <= 604800 seconds")
+        out["refractory"] = rf
     if "retry" in decorator:
         attempts = int(decorator["retry"])
         if attempts < 1 or attempts > 10:
@@ -540,6 +549,119 @@ def _match_value(have: Any, wanted: Any) -> bool:
     return have == wanted
 
 
+_DRIVE_EPS = 1e-9
+
+
+def _node_key_for_drive(node: Any) -> str:
+    if isinstance(node, str):
+        return node
+    if isinstance(node, dict):
+        return str(node.get("name") or "")
+    return str(getattr(node, "name", "") or "")
+
+
+def _exact_effective_drive(
+    dyn: Any,
+    node: Any,
+    *,
+    now: float,
+    loops: Iterable[Any] | None = None,
+) -> float:
+    """Evaluate continuous drive `D_b(t)` at full float64 precision without 5-decimal rounding
+    staircase artifacts, staying 100% faithful to `dyn.effective_drive` overrides."""
+    loop_tuple = tuple(loops) if loops else ()
+    eff = float(dyn.effective_drive(node, now=now, loops=loop_tuple))
+    if (
+        hasattr(dyn, "_lock")
+        and hasattr(dyn, "_states")
+        and callable(getattr(dyn, "_recovered_weight", None))
+        and callable(getattr(dyn, "_decayed_values", None))
+        and callable(getattr(dyn, "node_loop_drive", None))
+        and hasattr(dyn, "beta_activation")
+        and hasattr(dyn, "gamma_fatigue")
+    ):
+        name = _node_key_for_drive(node)
+        with dyn._lock:
+            st = dyn._states.get(name)
+            if st is None:
+                w, a, f = 1.0, 0.0, 0.0
+            else:
+                w = float(dyn._recovered_weight(st, now))
+                a, f = dyn._decayed_values(st, now)
+        tension = float(dyn.node_loop_drive(node, now, loop_tuple))
+        raw = w + float(dyn.beta_activation) * float(a) - float(dyn.gamma_fatigue) * float(f) + tension
+        if abs(raw - eff) <= 5.01e-6:
+            return raw
+    return eff
+
+
+def _exact_recovery_drive(
+    dyn: Any,
+    node: Any,
+    *,
+    now: float,
+    loops: Iterable[Any] | None = None,
+) -> float:
+    """Evaluate refractory recovery signal `R_b(t)` at full float64 precision, staying 100%
+    faithful to `dyn.recovery_drive` overrides."""
+    loop_tuple = tuple(loops) if loops else ()
+    rec = float(dyn.recovery_drive(node, now=now, loops=loop_tuple))
+    if (
+        hasattr(dyn, "_lock")
+        and hasattr(dyn, "_states")
+        and callable(getattr(dyn, "_decayed_values", None))
+        and callable(getattr(dyn, "node_loop_drive", None))
+        and hasattr(dyn, "gamma_fatigue")
+    ):
+        name = _node_key_for_drive(node)
+        with dyn._lock:
+            st = dyn._states.get(name)
+            f = 0.0 if st is None else float(dyn._decayed_values(st, now)[1])
+        tension = float(dyn.node_loop_drive(node, now, loop_tuple))
+        raw = SLOW_WEIGHT_BASELINE - float(dyn.gamma_fatigue) * f + tension
+        if abs(raw - rec) <= 5.01e-6:
+            return raw
+    return rec
+
+
+def _exact_gate_drive(
+    dyn: Any,
+    node: Any,
+    *,
+    now: float,
+    loops: Iterable[Any] | None = None,
+) -> float:
+    """Evaluate competition gate drive `D_b(t) = w_b(t) - gamma_f * f_b(t) + tension_b(t)`
+    (excluding fast afterglow, matching `EquilibriumDynamics.gate_drive(..., precise=True)`)."""
+    loop_tuple = tuple(loops) if loops else ()
+    gd_fn = getattr(dyn, "gate_drive", None)
+    if callable(gd_fn):
+        sig = inspect.signature(gd_fn)
+        params = sig.parameters
+        if "precise" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return float(gd_fn(node, now=now, loops=loop_tuple, precise=True))
+        return float(gd_fn(node, now=now, loops=loop_tuple))
+    if (
+        hasattr(dyn, "_lock")
+        and hasattr(dyn, "_states")
+        and callable(getattr(dyn, "_recovered_weight", None))
+        and callable(getattr(dyn, "_decayed_values", None))
+        and callable(getattr(dyn, "node_loop_drive", None))
+        and hasattr(dyn, "gamma_fatigue")
+    ):
+        name = _node_key_for_drive(node)
+        with dyn._lock:
+            st = dyn._states.get(name)
+            if st is None:
+                w, f = SLOW_WEIGHT_BASELINE, 0.0
+            else:
+                w = float(dyn._recovered_weight(st, now))
+                f = float(dyn._decayed_values(st, now)[1])
+        tension = float(dyn.node_loop_drive(node, now, loop_tuple))
+        return w - float(dyn.gamma_fatigue) * f + tension
+    return _exact_effective_drive(dyn, node, now=now, loops=loop_tuple)
+
+
 def holds(condition: dict, view: dict) -> bool:
     """Evaluate a pure read-only Condition against Blackboard `view` ({event?, action?, facts, now})."""
     if "always" in condition:
@@ -629,11 +751,11 @@ def holds(condition: dict, view: dict) -> bool:
         if dyn is not None and node_ref is not None:
             now_val = float(view.get("now") if view.get("now") is not None else time.time())
             loops = view.get("loops") or ()
-            return dyn.effective_drive(node_ref, now=now_val, loops=loops) >= threshold
+            return _exact_effective_drive(dyn, node_ref, now=now_val, loops=loops) >= threshold - _DRIVE_EPS
         facts = view.get("facts") or {}
         if "drive" in facts and isinstance(facts["drive"], (int, float)):
-            return float(facts["drive"]) >= threshold
-        return 1.0 >= threshold
+            return float(facts["drive"]) >= threshold - _DRIVE_EPS
+        return 1.0 >= threshold - _DRIVE_EPS
     if "fact" in condition:
         facts = view.get("facts") or {}
         path = condition["fact"]
@@ -1809,7 +1931,7 @@ def audit_nodes_topology(
             if not isinstance(e_do, dict) or "inject" in e_do:
                 continue
             e_dec = earlier.get("decorator") if isinstance(earlier.get("decorator"), dict) else {}
-            if e_dec.get("cooldown") or e_dec.get("inverter"):
+            if e_dec.get("cooldown") or e_dec.get("refractory") or e_dec.get("inverter"):
                 continue
             for later in active_kids[idx + 1:]:
                 l_name = later["name"]
@@ -2325,6 +2447,48 @@ def _extract_required_events(cond: Any) -> frozenset[str] | None:
     return None
 
 
+def _names_event(cond: Any, kind: str) -> bool:
+    """True when `cond` explicitly names event `kind` (exactly or by a non-`*` pattern) outside a `not`.
+
+    Used for specificity in modulated competition: a branch written for this very event outranks
+    a generic branch that merely tolerates any event, before drive orders branches within a tier."""
+    if not kind or not isinstance(cond, dict) or not cond:
+        return False
+    if "event" in cond:
+        raw = cond["event"]
+        kinds = [raw] if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+        for k in kinds:
+            k = str(k)
+            if k == "*" or not k:
+                continue
+            if k == kind or (any(ch in k for ch in "*?[") and fnmatch.fnmatchcase(kind, k)):
+                return True
+        return False
+    if "outcome" in cond:
+        return kind == "asp.outcome"
+    for key in ("all", "any"):
+        if isinstance(cond.get(key), list):
+            return any(_names_event(sub, kind) for sub in cond[key])
+    return False
+
+
+def _refractory_of(node: dict[str, Any]) -> float | None:
+    dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+    rf = dec.get("refractory")
+    return float(rf) if isinstance(rf, (int, float)) and not isinstance(rf, bool) and rf > 0 else None
+
+
+def _is_silence_absorber(answer: Any) -> bool:
+    return isinstance(answer, dict) and set(answer) == {"nothing"} and bool(answer.get("nothing"))
+
+
+def _is_passive_answer(answer: Any) -> bool:
+    """Zero-cost posture or silence leaves (`body` / `nothing`): they act on nothing outside."""
+    if not isinstance(answer, dict) or not answer:
+        return False
+    return set(answer) <= {"body", "nothing"}
+
+
 def _extract_required_places(cond: Any) -> frozenset[str] | None:
     """Return exact set of `event.place` values required by `cond`, or None if unconstrained."""
     if not isinstance(cond, dict) or not cond:
@@ -2405,7 +2569,13 @@ class _SignalIndex:
         self.req_actions: dict[str, frozenset[str]] = {}
         self.has_drive_gte: dict[str, bool] = {}
         self.threshold_nodes: list[tuple[dict[str, Any], tuple[float, ...]]] = []
+        self.refractory_nodes: list[dict[str, Any]] = []
+        self.passive_nodes: frozenset[str] = frozenset()
         self.modulated_selectors: list[dict[str, Any]] = []
+        self.modulated_leaf_nodes: list[dict[str, Any]] = []
+        self.modulated_wake_nodes: list[dict[str, Any]] = []
+        self.modulated_wake_names: frozenset[str] = frozenset()
+        passive: set[str] = set()
 
         for name, node in by_name.items():
             when = node.get("when")
@@ -2416,11 +2586,16 @@ class _SignalIndex:
                 node.get("invariant") == "hard"
                 or str(node.get("stage") or "active").strip().lower() not in ("proposed", "shadow")
             )
+            if _is_passive_answer(node.get("do")):
+                passive.add(name)
             if enabled and stage_active:
                 if has_dg:
                     ths = _extract_drive_thresholds(when)
                     if ths:
                         self.threshold_nodes.append((node, ths))
+                ndec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+                if ndec.get("refractory") and node.get("invariant") != "hard":
+                    self.refractory_nodes.append(node)
                 kind = _infer_kind(node, bool(children_map.get(name)))
                 if (
                     kind == "selector"
@@ -2428,6 +2603,60 @@ class _SignalIndex:
                     and str(node.get("selection") or "ordered").strip().lower() == "modulated"
                 ):
                     self.modulated_selectors.append(node)
+        self.passive_nodes = frozenset(passive)
+
+        def _ancestors_active(node_name: str) -> bool:
+            cur = by_name.get(node_name)
+            visited: set[str] = set()
+            while cur is not None:
+                cname = str(cur.get("name") or "")
+                if cname in visited:
+                    return False
+                visited.add(cname)
+                if not cur.get("enabled", True):
+                    return False
+                if (
+                    cur.get("invariant") != "hard"
+                    and str(cur.get("stage") or "active").strip().lower() in ("proposed", "shadow")
+                ):
+                    return False
+                pname = cur.get("parent")
+                cur = by_name.get(str(pname)) if pname is not None else None
+            return True
+
+        seen_mod_leaves: set[str] = set()
+        mod_wakes: list[dict[str, Any]] = []
+        for sel in self.modulated_selectors:
+            sname = str(sel.get("name") or "")
+            if not sname or not _ancestors_active(sname):
+                continue
+            stack = list(children_map.get(sname, ()))
+            visited_sub: set[str] = {sname}
+            while stack:
+                ch = stack.pop(0)
+                cname = str(ch.get("name") or "")
+                if not cname or cname in visited_sub:
+                    continue
+                visited_sub.add(cname)
+                if not ch.get("enabled", True):
+                    continue
+                if (
+                    ch.get("invariant") != "hard"
+                    and str(ch.get("stage") or "active").strip().lower() in ("proposed", "shadow")
+                ):
+                    continue
+                sub_kids = children_map.get(cname, ())
+                ckind = _infer_kind(ch, bool(sub_kids))
+                if sub_kids:
+                    stack.extend(sub_kids)
+                cdo = ch.get("do")
+                if ckind == "leaf" and isinstance(cdo, dict) and cname not in seen_mod_leaves:
+                    seen_mod_leaves.add(cname)
+                    self.modulated_leaf_nodes.append(ch)
+                    if "wake" in cdo:
+                        mod_wakes.append(ch)
+        self.modulated_wake_nodes = mod_wakes
+        self.modulated_wake_names = frozenset(str(n["name"]) for n in mod_wakes)
 
         for parent, kids in children_map.items():
             if parent is None:
@@ -2526,6 +2755,813 @@ class _SignalIndex:
                     continue
             out.append(child)
         return out
+
+
+_IDLE_PROBE_EVENT: dict[str, Any] = {
+    "kind": "world.idle",
+    "scope": "internal",
+    "place": "main",
+    "data": {},
+}
+
+
+def _effective_explicit_drive_threshold(cond: Any) -> float | None:
+    """Extract the effective upward `drive_gte` threshold required by `cond`, if any."""
+    if not isinstance(cond, dict) or not cond:
+        return None
+    if "drive_gte" in cond:
+        val = cond["drive_gte"]
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+    if "all" in cond and isinstance(cond["all"], list):
+        vals = [
+            t for t in (_effective_explicit_drive_threshold(p) for p in cond["all"])
+            if t is not None
+        ]
+        return max(vals) if vals else None
+    if "any" in cond and isinstance(cond["any"], list) and cond["any"]:
+        vals = [_effective_explicit_drive_threshold(p) for p in cond["any"]]
+        if all(v is not None for v in vals):
+            return min(v for v in vals if v is not None)
+    return None
+
+
+def _condition_allows_event(
+    cond: Any,
+    event: dict[str, Any],
+    *,
+    view_facts: dict[str, Any] | None = None,
+) -> bool:
+    """True when `cond` can hold for `event` once `drive_gte` crosses upward."""
+    if not isinstance(cond, dict) or not cond:
+        return True
+    if "always" in cond:
+        return bool(cond["always"])
+    if "drive_gte" in cond:
+        return True
+    if "action" in cond or "outcome" in cond:
+        return False
+    if "event" in cond:
+        return holds(cond, {"event": event})
+    if "fact" in cond:
+        return holds(cond, {"facts": view_facts}) if view_facts is not None else True
+    if "all" in cond and isinstance(cond["all"], list):
+        return all(_condition_allows_event(p, event, view_facts=view_facts) for p in cond["all"])
+    if "any" in cond and isinstance(cond["any"], list):
+        return any(_condition_allows_event(p, event, view_facts=view_facts) for p in cond["any"])
+    if "not" in cond and isinstance(cond["not"], dict):
+        sub = cond["not"]
+        if "drive_gte" in sub:
+            return True
+        if is_situation(sub):
+            return holds(cond, {"facts": view_facts}) if view_facts is not None else True
+        return not _condition_allows_event(sub, event, view_facts=view_facts)
+    return True
+
+
+def _condition_allows_situation(
+    cond: Any,
+    *,
+    view_facts: dict[str, Any] | None = None,
+) -> bool:
+    """True when `cond` can hold on a pure state/situation tick (`event=None`) once `drive_gte` holds."""
+    if not isinstance(cond, dict) or not cond:
+        return True
+    if "always" in cond:
+        return bool(cond["always"])
+    if "drive_gte" in cond:
+        return True
+    if "event" in cond or "outcome" in cond or "action" in cond:
+        return False
+    if "fact" in cond:
+        return holds(cond, {"facts": view_facts}) if view_facts is not None else True
+    if "all" in cond and isinstance(cond["all"], list):
+        return all(_condition_allows_situation(p, view_facts=view_facts) for p in cond["all"])
+    if "any" in cond and isinstance(cond["any"], list):
+        return any(_condition_allows_situation(p, view_facts=view_facts) for p in cond["any"])
+    if "not" in cond and isinstance(cond["not"], dict):
+        sub = cond["not"]
+        if "drive_gte" in sub:
+            return True
+        if is_situation(sub):
+            return holds(cond, {"facts": view_facts}) if view_facts is not None else True
+        return True
+    return True
+
+
+def _polish_upward_root(
+    gap_fn: Callable[[float], float],
+    t_cand: float,
+    *,
+    deadline: float,
+) -> float:
+    """Ensure a root `t_cand` from `next_threshold_crossing` lands on the non-negative side
+    `0 <= gap_fn(t*) <= ~1e-12` even if the solver terminated at midpoint within `1e-7`."""
+    v0 = gap_fn(t_cand)
+    if v0 >= 0.0 or v0 < -1e-5 or t_cand >= deadline:
+        return t_cand
+    for step in (1e-7, 1e-5, 1e-3, 5e-2):
+        hi = min(deadline, t_cand + step)
+        if hi <= t_cand:
+            break
+        if gap_fn(hi) >= 0.0:
+            lo = t_cand
+            for _ in range(36):
+                mid = 0.5 * (lo + hi)
+                if gap_fn(mid) >= 0.0:
+                    hi = mid
+                else:
+                    lo = mid
+            return hi
+    return t_cand
+
+
+def _is_due_commitment_wake(node: dict[str, Any]) -> bool:
+    """Scheduled due commitments (`intention.due` / `calendar.due` without `refractory` or
+    explicit `drive_gte`) execute when due instead of being silently starved by high `gamma(t)`."""
+    if _refractory_of(node) is not None:
+        return False
+    when = node.get("when")
+    if _condition_has_drive_gte(when):
+        return False
+    req_ev = _extract_required_events(when)
+    return bool(req_ev and req_ev <= frozenset({"intention.due", "calendar.due"}))
+
+
+def _is_own_budget_wake(wake_cfg: Any, event: dict[str, Any] | None = None) -> bool:
+    """True when a `wake` answer spends autonomous `own` budget rather than `owner` reserve."""
+    data = (event.get("data") or {}) if isinstance(event, dict) else {}
+    if isinstance(wake_cfg, dict):
+        spec = wake_cfg.get("whose", "from_event")
+        if spec == "owner":
+            return False
+        if spec == "own":
+            return True
+        if spec == "from_outcome":
+            return not bool(isinstance(event, dict) and event.get("origin_whose") == "owner")
+        return not bool(data.get("owner"))
+    return not bool(data.get("owner"))
+
+
+class ModulatedTreeDispatcher:
+    """Dynamic equilibrium threshold gate, wake-jump accounting, and zero-polling flip-clock
+    dispatcher coupling a Standard Behavior Tree (`Tree`) to `CognitiveDynamics` /
+    `EquilibriumDynamics` (Theorem 2).
+
+    Backward-compatible by capability inspection (`equilibrium_state`, `record_wake`, and
+    `inspect.signature(next_threshold_crossing)`): when bound to a baseline `CognitiveDynamics`
+    without `equilibrium_state`, all modulated selectors degrade cleanly to baseline drive +
+    refractory competition.
+    """
+
+    def __init__(
+        self,
+        tree: "Tree",
+        dynamics: Any | None = None,
+        *,
+        eps: float = _DRIVE_EPS,
+    ) -> None:
+        self.tree = tree
+        self.eps = max(0.0, float(eps))
+        if dynamics is not None and tree.dynamics is not dynamics:
+            tree.dynamics = dynamics
+            if hasattr(tree, "_signal_index") and hasattr(dynamics, "passive_nodes"):
+                dynamics.passive_nodes = tree._signal_index.passive_nodes
+        tree._dispatcher = self
+
+    @property
+    def dynamics(self) -> Any:
+        return self.tree.dynamics
+
+    def has_equilibrium(self) -> bool:
+        return callable(getattr(self.dynamics, "equilibrium_state", None))
+
+    def has_record_wake(self) -> bool:
+        return callable(getattr(self.dynamics, "record_wake", None))
+
+    def supports_dynamic_crossing(self) -> bool:
+        if not self.has_equilibrium():
+            return False
+        fn = getattr(self.dynamics, "next_threshold_crossing", None)
+        if not callable(fn):
+            return False
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if "threshold" in params:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def current_gamma(self, now: float) -> float | None:
+        """Pure read-only lookup of pre-jump `gamma(t-)` via `equilibrium_state(now)['gamma']`."""
+        if not self.has_equilibrium():
+            return None
+        eq = self.dynamics.equilibrium_state(float(now))
+        if isinstance(eq, dict) and eq.get("gamma") is not None:
+            return float(eq["gamma"])
+        return None
+
+    def gate_drive(
+        self,
+        node: Any,
+        *,
+        now: float,
+        loops: Iterable[Any] | None = None,
+    ) -> float:
+        """Competition drive compared with `gamma(t)`: `w_b(t) - gamma_f * f_b(t) + tension_b(t)`."""
+        return _exact_gate_drive(self.dynamics, node, now=float(now), loops=loops)
+
+    def effective_drive(
+        self,
+        node: Any,
+        *,
+        now: float,
+        loops: Iterable[Any] | None = None,
+    ) -> float:
+        return _exact_effective_drive(self.dynamics, node, now=float(now), loops=loops)
+
+    def recovery_drive(
+        self,
+        node: Any,
+        *,
+        now: float,
+        loops: Iterable[Any] | None = None,
+    ) -> float:
+        return _exact_recovery_drive(self.dynamics, node, now=float(now), loops=loops)
+
+    def allows_modulated_leaf(
+        self,
+        node: dict[str, Any],
+        *,
+        now: float,
+        loops: Iterable[Any] | None = None,
+        gamma: float | None = None,
+    ) -> bool:
+        """Enforce `gate_drive(b, t) >= gamma(t)` on autonomous `wake` candidates inside
+        `modulated` selectors while leaving 0-LLM `nothing` absorbers, `body` posture rests,
+        `skill` / `stop` / `remind` leaves, and due commitments unblocked (`dLambda/dgamma < 0`)."""
+        do = node.get("do")
+        if not (isinstance(do, dict) and "wake" in do):
+            return True
+        if _is_due_commitment_wake(node):
+            return True
+        g = self.current_gamma(now) if gamma is None else gamma
+        if g is None:
+            return True
+        return self.gate_drive(node, now=now, loops=loops) >= float(g) - self.eps
+
+    def _call_record_wake(
+        self,
+        now: float,
+        *,
+        woke: bool,
+        node_name: str | None,
+        persist: bool,
+    ) -> dict[str, float] | None:
+        fn = getattr(self.dynamics, "record_wake", None)
+        if not callable(fn):
+            return None
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if has_varkw or "woke" in params:
+            kwargs["woke"] = bool(woke)
+        if has_varkw or "node_name" in params:
+            kwargs["node_name"] = node_name
+        if has_varkw or "persist" in params:
+            kwargs["persist"] = bool(persist)
+        pos_params = [
+            p for p in params.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if pos_params or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
+            return fn(float(now), **kwargs)
+        if has_varkw or "now" in params:
+            kwargs["now"] = float(now)
+        return fn(**kwargs)
+
+    def record_dispatch_outcome(
+        self,
+        taken: Sequence[dict[str, Any]],
+        *,
+        now: float,
+        event: dict[str, Any] | None = None,
+        persist_wake: bool = True,
+        persist_non_wake: bool = False,
+    ) -> dict[str, float] | None:
+        """Settle one Behavior Tree control dispatch against `dynamics.record_wake`:
+        - `woke=True` (`lambda -> lambda + 1/tau_lambda`) when a selected control leaf wakes on `own` budget;
+        - `woke=False` (continuous state advance only) for `owner`-funded turns, 0-LLM hits, or `gamma(t)` suppression."""
+        if not self.has_record_wake():
+            return None
+        wake_item = next(
+            (
+                item for item in taken
+                if isinstance(item, dict) and "wake" in (item.get("answer") or {})
+            ),
+            None,
+        )
+        if wake_item is not None:
+            node_name = str(wake_item.get("node") or "").strip() or None
+            wake_cfg = (wake_item.get("answer") or {}).get("wake")
+            spends_own = _is_own_budget_wake(wake_cfg, event)
+            return self._call_record_wake(
+                now,
+                woke=spends_own,
+                node_name=node_name,
+                persist=persist_wake if spends_own else persist_non_wake,
+            )
+        chosen: str | None = None
+        for item in taken:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path") or ()
+            if len(path) >= 2 and path[1] == "self_maintenance":
+                continue
+            chosen = str(item.get("node") or "").strip() or None
+            if chosen:
+                break
+        if chosen is None and taken:
+            first = taken[0]
+            if isinstance(first, dict):
+                chosen = str(first.get("node") or "").strip() or None
+        return self._call_record_wake(
+            now,
+            woke=False,
+            node_name=chosen,
+            persist=persist_non_wake,
+        )
+
+    def _call_next_threshold_crossing(
+        self,
+        node: Any,
+        *,
+        threshold: float | None,
+        now: float,
+        loops: tuple[Any, ...],
+        horizon_seconds: float,
+        include_activation: bool = True,
+        not_before: float | None = None,
+    ) -> float | None:
+        fn = getattr(self.dynamics, "next_threshold_crossing", None)
+        if not callable(fn):
+            return None
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        eff_now = float(now)
+        eff_horizon = float(horizon_seconds)
+        kwargs: dict[str, Any] = {}
+        if threshold is None and not_before is not None and float(not_before) > eff_now:
+            if has_varkw or "not_before" in params:
+                kwargs["not_before"] = float(not_before)
+            else:
+                shift = float(not_before) - eff_now
+                eff_now = float(not_before)
+                eff_horizon = max(0.0, eff_horizon - shift)
+        if has_varkw or "threshold" in params:
+            kwargs["threshold"] = threshold
+        if has_varkw or "now" in params:
+            kwargs["now"] = eff_now
+        if has_varkw or "loops" in params:
+            kwargs["loops"] = loops
+        if has_varkw or "horizon_seconds" in params:
+            kwargs["horizon_seconds"] = eff_horizon
+        if (has_varkw or "include_activation" in params) and (threshold is not None or not include_activation):
+            kwargs["include_activation"] = bool(include_activation)
+        elif (has_varkw or "include_activation" in params) and not include_activation:
+            kwargs["include_activation"] = False
+        return fn(node, **kwargs)
+
+    def next_node_ready_time(
+        self,
+        node: dict[str, Any],
+        *,
+        now: float,
+        loops: Iterable[Any] | None = None,
+        horizon_seconds: float = DEFAULT_FLIP_HORIZON,
+        cooldown_until: float | None = None,
+    ) -> float | None:
+        """Earliest `t* in (now, now + horizon_seconds]` where a modulated `wake` candidate
+        simultaneously satisfies:
+          (a) `decorator.refractory` recovery (`R_b(t*) >= REFRACTORY_THRESHOLD`),
+          (b) dynamic equilibrium threshold (`gate_drive(b, t*) >= gamma(t*)`), and
+          (c) explicit `drive_gte` threshold (`effective_drive(b, t*) >= theta_explicit`), if declared."""
+        now_val = float(now)
+        horizon = max(0.0, float(horizon_seconds))
+        if horizon <= 0.0:
+            return None
+        deadline = now_val + horizon
+        loop_tuple = tuple(loops) if loops else ()
+        t = max(now_val, float(cooldown_until)) if cooldown_until is not None else now_val
+        if t > deadline:
+            return None
+
+        has_refractory = bool(_refractory_of(node) is not None and node.get("invariant") != "hard")
+        theta_explicit = _effective_explicit_drive_threshold(node.get("when"))
+        dyn_eq = self.has_equilibrium() and not _is_due_commitment_wake(node)
+        dyn_cross = self.supports_dynamic_crossing()
+
+        for _ in range(12):
+            rem = deadline - t
+            if has_refractory:
+                rec_t = self.recovery_drive(node, now=t, loops=loop_tuple)
+                if rec_t < REFRACTORY_THRESHOLD - self.eps:
+                    if rem <= 0.0:
+                        return None
+                    t_ref = self._call_next_threshold_crossing(
+                        node,
+                        threshold=REFRACTORY_THRESHOLD,
+                        now=t,
+                        loops=loop_tuple,
+                        horizon_seconds=rem,
+                        include_activation=False,
+                    )
+                    if t_ref is None or float(t_ref) <= t or float(t_ref) > deadline:
+                        return None
+                    t = _polish_upward_root(
+                        lambda tau: self.recovery_drive(node, now=tau, loops=loop_tuple) - REFRACTORY_THRESHOLD,
+                        float(t_ref),
+                        deadline=deadline,
+                    )
+                    continue
+
+            if dyn_eq:
+                gamma_t = self.current_gamma(t)
+                if gamma_t is not None:
+                    gdrv_t = self.gate_drive(node, now=t, loops=loop_tuple)
+                    if gdrv_t < gamma_t - self.eps:
+                        if not dyn_cross or rem <= 0.0:
+                            return None
+                        t_g = self._call_next_threshold_crossing(
+                            node,
+                            threshold=None,
+                            now=now_val,
+                            loops=loop_tuple,
+                            horizon_seconds=horizon,
+                            include_activation=False,
+                            not_before=t if t > now_val else None,
+                        )
+                        if t_g is None or float(t_g) <= t or float(t_g) > deadline:
+                            return None
+                        t = _polish_upward_root(
+                            lambda tau: (
+                                self.gate_drive(node, now=tau, loops=loop_tuple)
+                                - float(self.current_gamma(tau) or 0.0)
+                            ),
+                            float(t_g),
+                            deadline=deadline,
+                        )
+                        continue
+
+            if theta_explicit is not None:
+                drv_t = self.effective_drive(node, now=t, loops=loop_tuple)
+                if drv_t < theta_explicit - self.eps:
+                    if rem <= 0.0:
+                        return None
+                    t_e = self._call_next_threshold_crossing(
+                        node,
+                        threshold=theta_explicit,
+                        now=t,
+                        loops=loop_tuple,
+                        horizon_seconds=rem,
+                        include_activation=True,
+                    )
+                    if t_e is None or float(t_e) <= t or float(t_e) > deadline:
+                        return None
+                    t = _polish_upward_root(
+                        lambda tau: self.effective_drive(node, now=tau, loops=loop_tuple) - theta_explicit,
+                        float(t_e),
+                        deadline=deadline,
+                    )
+                    continue
+
+            return t if (now_val < t <= deadline) else None
+        return None
+
+    def _matches_world_idle_path(
+        self,
+        node: dict[str, Any],
+        *,
+        view_facts: dict[str, Any] | None = None,
+    ) -> bool:
+        path_names = self.tree.path_of(str(node.get("name") or ""))
+        path_nodes = [self.tree._by_name[p] for p in path_names if p in self.tree._by_name]
+        if not path_nodes:
+            return False
+        has_event_guard = any(not is_situation(pn.get("when") or {}) for pn in path_nodes)
+        if not has_event_guard:
+            return False
+        return all(
+            _condition_allows_event(pn.get("when"), _IDLE_PROBE_EVENT, view_facts=view_facts)
+            for pn in path_nodes
+        )
+
+    def _is_flip_clock_wake_candidate(
+        self,
+        node: dict[str, Any],
+        *,
+        now: float,
+        loops: tuple[Any, ...],
+        view: dict[str, Any] | None = None,
+        for_world_idle: bool = False,
+    ) -> bool:
+        view_facts = (
+            view.get("facts")
+            if (isinstance(view, dict) and isinstance(view.get("facts"), dict))
+            else None
+        )
+        if self._matches_world_idle_path(node, view_facts=view_facts):
+            return True
+        if for_world_idle:
+            return False
+        nname = str(node.get("name") or "")
+        if self.tree._signal_index.has_drive_gte.get(nname):
+            return True
+        if (
+            _refractory_of(node) is not None
+            and node.get("invariant") != "hard"
+            and self.recovery_drive(node, now=now, loops=loops) < REFRACTORY_THRESHOLD - self.eps
+        ):
+            return True
+        path_names = self.tree.path_of(nname)
+        path_nodes = [self.tree._by_name[p] for p in path_names if p in self.tree._by_name]
+        if (
+            path_nodes
+            and all(is_situation(pn.get("when") or {}) for pn in path_nodes)
+            and all(_condition_allows_situation(pn.get("when"), view_facts=view_facts) for pn in path_nodes)
+        ):
+            if view_facts is not None:
+                return True
+            state_of = getattr(self.dynamics, "state_of", None)
+            if callable(state_of) and state_of(nname) is not None:
+                return True
+        return False
+
+    def next_flip_time(
+        self,
+        *,
+        now: float | None = None,
+        horizon_seconds: float = DEFAULT_FLIP_HORIZON,
+        loops: Iterable[Any] | None = None,
+        view: dict[str, Any] | None = None,
+        for_world_idle: bool = False,
+    ) -> float | None:
+        """Unified zero-polling flip clock aggregating active cooldown expiries, joint
+        `(refractory, D_b(t) >= gamma(t), drive_gte)` crossings for modulated wake candidates,
+        non-wake `drive_gte` / refractory crossings, and eligible modulated selector crossovers."""
+        with self.tree._lock:
+            now_val = float(now) if now is not None else time.time()
+            horizon = max(0.0, float(horizon_seconds))
+            if horizon <= 0.0:
+                return None
+            deadline = now_val + horizon
+            loop_tuple = tuple(loops) if loops else ()
+            index = self.tree._signal_index
+            mod_wake_names = index.modulated_wake_names
+            view_facts = (
+                view.get("facts")
+                if (isinstance(view, dict) and isinstance(view.get("facts"), dict))
+                else None
+            )
+            candidates: list[float] = []
+
+            # 1. Active cooldown expiries (tracking per-node expiry for joint wake readiness)
+            cooldown_until_by_node: dict[str, float] = {}
+            for (nname, _scope), last_at in self.tree._cooldowns.items():
+                node = self.tree._by_name.get(nname)
+                if node is None or not node.get("enabled", True):
+                    continue
+                dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+                cd = dec.get("cooldown")
+                if not cd:
+                    continue
+                exp = float(last_at) + float(cd)
+                if now_val < exp <= deadline:
+                    prev = cooldown_until_by_node.get(nname)
+                    cooldown_until_by_node[nname] = max(prev, exp) if prev is not None else exp
+                    if nname not in mod_wake_names:
+                        candidates.append(exp)
+
+            # 2. Joint (cooldown + refractory + gamma(t) + explicit drive_gte) ready times for modulated wake leaves
+            for node in index.modulated_wake_nodes:
+                nname = str(node.get("name") or "")
+                cd_anc_vals = [
+                    cooldown_until_by_node[p]
+                    for p in self.tree.path_of(nname)
+                    if p in cooldown_until_by_node
+                ]
+                cd_until = max(cd_anc_vals) if cd_anc_vals else None
+                if not self._is_flip_clock_wake_candidate(
+                    node,
+                    now=now_val,
+                    loops=loop_tuple,
+                    view=view,
+                    for_world_idle=for_world_idle,
+                ) and cd_until is None:
+                    continue
+                t_ready = self.next_node_ready_time(
+                    node,
+                    now=now_val,
+                    loops=loop_tuple,
+                    horizon_seconds=horizon,
+                    cooldown_until=cd_until,
+                )
+                if t_ready is not None and now_val < t_ready <= deadline:
+                    candidates.append(t_ready)
+
+            # 3. Non-wake `drive_gte` threshold crossings and non-wake refractory re-entries
+            for node, thresholds in index.threshold_nodes:
+                if node["name"] in mod_wake_names:
+                    continue
+                if for_world_idle and not self._matches_world_idle_path(node, view_facts=view_facts):
+                    continue
+                for th in thresholds:
+                    t_cross = self._call_next_threshold_crossing(
+                        node,
+                        threshold=th,
+                        now=now_val,
+                        loops=loop_tuple,
+                        horizon_seconds=horizon,
+                        include_activation=True,
+                    )
+                    if t_cross is not None and now_val < t_cross <= deadline:
+                        candidates.append(t_cross)
+
+            for node in index.refractory_nodes:
+                if node["name"] in mod_wake_names:
+                    continue
+                if for_world_idle and not self._matches_world_idle_path(node, view_facts=view_facts):
+                    continue
+                t_back = self._call_next_threshold_crossing(
+                    node,
+                    threshold=REFRACTORY_THRESHOLD,
+                    now=now_val,
+                    loops=loop_tuple,
+                    horizon_seconds=horizon,
+                    include_activation=False,
+                )
+                if t_back is not None and now_val < t_back <= deadline:
+                    candidates.append(t_back)
+
+            # 4. Modulated selector incumbent crossovers (filtered to challengers eligible at t_x)
+            for sel in index.modulated_selectors:
+                kids = [
+                    c for c in self.tree._children.get(sel["name"], ())
+                    if c.get("enabled", True)
+                    and (
+                        c.get("invariant") == "hard"
+                        or str(c.get("stage") or "active").strip().lower() not in ("proposed", "shadow")
+                    )
+                ]
+                if len(kids) < 2:
+                    continue
+                inc_name = self.dynamics.get_incumbent(sel["name"])
+                inc_node = next((c for c in kids if c["name"] == inc_name), None)
+                if inc_node is None:
+                    ranked, _ = self.dynamics.rank_children(sel["name"], kids, now=now_val, loops=loop_tuple)
+                    inc_node = ranked[0] if ranked else None
+                if inc_node is None:
+                    continue
+                for ch in kids:
+                    if ch["name"] == inc_node["name"]:
+                        continue
+                    if for_world_idle and not self._matches_world_idle_path(ch, view_facts=view_facts):
+                        continue
+                    t_x = self.dynamics.next_selector_crossover(
+                        inc_node,
+                        ch,
+                        now=now_val,
+                        loops=loop_tuple,
+                        horizon_seconds=horizon,
+                    )
+                    if t_x is None or not (now_val < t_x <= deadline):
+                        continue
+                    if ch["name"] in mod_wake_names:
+                        if (
+                            _refractory_of(ch) is not None
+                            and ch.get("invariant") != "hard"
+                            and self.recovery_drive(ch, now=t_x, loops=loop_tuple) < REFRACTORY_THRESHOLD - self.eps
+                        ):
+                            continue
+                        if not self.allows_modulated_leaf(ch, now=t_x, loops=loop_tuple):
+                            continue
+                        th_ch = _effective_explicit_drive_threshold(ch.get("when"))
+                        if th_ch is not None and self.effective_drive(ch, now=t_x, loops=loop_tuple) < th_ch - self.eps:
+                            continue
+                    candidates.append(t_x)
+
+            return min(candidates) if candidates else None
+
+    def should_probe_idle(
+        self,
+        sit_view: dict[str, Any],
+        *,
+        now: float,
+        next_flip_at: float | None = None,
+    ) -> bool:
+        """True when `now >= next_flip_at` or an enabled competition `world.idle` branch is
+        already above all of its `(refractory, gamma(t), explicit drive_gte)` gates right now."""
+        if next_flip_at is not None and float(now) >= float(next_flip_at):
+            return True
+        loops = tuple(sit_view.get("loops") or ())
+        view_facts = sit_view.get("facts") if isinstance(sit_view.get("facts"), dict) else None
+        index = self.tree._signal_index
+        dyn_eq = self.has_equilibrium()
+        gamma_now = self.current_gamma(now) if dyn_eq else None
+
+        for node in index.modulated_leaf_nodes:
+            if not self._matches_world_idle_path(node, view_facts=view_facts):
+                continue
+            if (
+                _refractory_of(node) is not None
+                and node.get("invariant") != "hard"
+                and self.recovery_drive(node, now=now, loops=loops) < REFRACTORY_THRESHOLD - self.eps
+            ):
+                continue
+            th_exp = _effective_explicit_drive_threshold(node.get("when"))
+            do = node.get("do")
+            is_wake = isinstance(do, dict) and "wake" in do
+            if is_wake and gamma_now is not None and not _is_due_commitment_wake(node):
+                if self.gate_drive(node, now=now, loops=loops) < gamma_now - self.eps:
+                    continue
+                if th_exp is not None and self.effective_drive(node, now=now, loops=loops) < th_exp - self.eps:
+                    continue
+                return True
+            elif th_exp is not None:
+                if self.effective_drive(node, now=now, loops=loops) >= th_exp - self.eps:
+                    return True
+        return False
+
+    def dispatch(
+        self,
+        view: dict[str, Any],
+        *,
+        judge_event: bool | None = None,
+        exclude_nodes: set[str] | frozenset[str] | None = None,
+        record_use: bool = True,
+    ) -> TickResult:
+        """Dispatch one Blackboard `view` through the modulated Behavior Tree, enforcing
+        `D_b(t) >= gamma(t)` on modulated `wake` candidates and settling `record_wake` once."""
+        use_judge = (view.get("event") is not None) if judge_event is None else bool(judge_event)
+        if use_judge:
+            return self.tree.judge_tick(
+                view,
+                exclude_nodes=exclude_nodes,
+                record_use=record_use,
+            )
+        return self.tree.tick(view, record_use=record_use)
+
+    def tick_drive_flip(
+        self,
+        life: Any,
+        sit_view: dict[str, Any],
+        *,
+        now: float,
+        default_chat: str = "main",
+    ) -> dict[str, Any] | None:
+        """Zero-polling flip-clock tick shared with `_LifeTreeMixin._tick_drive_flip`."""
+        if getattr(life, "busy", None) or getattr(life, "asleep_since", None) or getattr(life, "paused", False):
+            return None
+        loops = tuple(sit_view.get("loops") or ())
+        index = getattr(self.tree, "_signal_index", None)
+        competitions = {
+            str(sel.get("name") or "")
+            for sel in (getattr(index, "modulated_selectors", None) or ())
+        } or {"cognitive_branches"}
+        next_at = getattr(life, "_next_world_flip_at", None)
+        matched_taken: dict[str, Any] | None = None
+        if self.should_probe_idle(sit_view, now=now, next_flip_at=next_at):
+            facts = sit_view.get("facts") if isinstance(sit_view.get("facts"), dict) else {}
+            idle_ev = {
+                "kind": "world.idle",
+                "scope": "internal",
+                "place": "main",
+                "time": float(now),
+                "data": {
+                    "idle_seconds": facts.get("idle_seconds", 0.0),
+                    "unread_world_changes": facts.get("unread_world_changes", 0),
+                },
+            }
+            idle_view = {**sit_view, "event": idle_ev, "now": float(now)}
+            res = self.dispatch(idle_view, judge_event=True, record_use=True)
+            for taken in res.taken:
+                path = taken.get("path") or ()
+                if competitions.intersection(path):
+                    matched_taken = taken
+                    answer_fn = getattr(life, "_answer", None)
+                    if callable(answer_fn):
+                        answer_fn(default_chat, taken, idle_ev, view=idle_view)
+                    break
+        try:
+            life._next_world_flip_at = self.next_flip_time(
+                now=now,
+                loops=loops,
+                view=sit_view,
+                for_world_idle=True,
+            )
+        except Exception:
+            life._next_world_flip_at = None
+        return matched_taken
 
 
 class Tree:
@@ -3461,6 +4497,7 @@ class Tree:
         self._by_name = by_name
         self._children = children
         self._signal_index = _SignalIndex(children, by_name)
+        self.dynamics.passive_nodes = self._signal_index.passive_nodes
 
         ordered = self._in_order()
         self.data["nodes"] = ordered
@@ -3713,83 +4750,34 @@ class Tree:
         with self._lock:
             return self._signal_index.candidate_children(parent_name, view)
 
+    @property
+    def dispatcher(self) -> ModulatedTreeDispatcher:
+        """High-cohesion modulated dispatcher binding `(self, self.dynamics)`."""
+        disp = getattr(self, "_dispatcher", None)
+        if not isinstance(disp, ModulatedTreeDispatcher) or disp.tree is not self:
+            disp = ModulatedTreeDispatcher(self)
+            self._dispatcher = disp
+        return disp
+
     def next_flip_time(
         self,
         *,
         now: float | None = None,
-        horizon_seconds: float = 7200.0,
+        horizon_seconds: float = DEFAULT_FLIP_HORIZON,
         loops: Iterable[Any] | None = None,
+        view: dict[str, Any] | None = None,
+        for_world_idle: bool = False,
     ) -> float | None:
         """Unified zero-polling flip clock aggregating active cooldown expiries, exact
-        `drive_gte` threshold crossings, and modulated selector incumbent crossovers."""
-        with self._lock:
-            now_val = float(now) if now is not None else time.time()
-            horizon = max(0.0, float(horizon_seconds))
-            if horizon <= 0.0:
-                return None
-            deadline = now_val + horizon
-            loop_tuple = tuple(loops) if loops else ()
-            candidates: list[float] = []
-
-            # 1. Active cooldown expiries
-            for (nname, _scope), last_at in self._cooldowns.items():
-                node = self._by_name.get(nname)
-                if node is None or not node.get("enabled", True):
-                    continue
-                dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
-                cd = dec.get("cooldown")
-                if not cd:
-                    continue
-                exp = float(last_at) + float(cd)
-                if now_val < exp <= deadline:
-                    candidates.append(exp)
-
-            # 2. Exact Rolle threshold crossings for enabled `drive_gte` nodes
-            for node, thresholds in self._signal_index.threshold_nodes:
-                for th in thresholds:
-                    t_cross = self.dynamics.next_threshold_crossing(
-                        node,
-                        threshold=th,
-                        now=now_val,
-                        loops=loop_tuple,
-                        horizon_seconds=horizon,
-                    )
-                    if t_cross is not None and now_val < t_cross <= deadline:
-                        candidates.append(t_cross)
-
-            # 3. Exact Rolle crossovers for enabled modulated soft selectors
-            for sel in self._signal_index.modulated_selectors:
-                kids = [
-                    c for c in self._children.get(sel["name"], ())
-                    if c.get("enabled", True)
-                    and (
-                        c.get("invariant") == "hard"
-                        or str(c.get("stage") or "active").strip().lower() not in ("proposed", "shadow")
-                    )
-                ]
-                if len(kids) < 2:
-                    continue
-                inc_name = self.dynamics.get_incumbent(sel["name"])
-                inc_node = next((c for c in kids if c["name"] == inc_name), None)
-                if inc_node is None:
-                    ranked, _ = self.dynamics.rank_children(sel["name"], kids, now=now_val, loops=loop_tuple)
-                    inc_node = ranked[0] if ranked else None
-                if inc_node is None:
-                    continue
-                for ch in kids:
-                    if ch["name"] == inc_node["name"]:
-                        continue
-                    t_x = self.dynamics.next_selector_crossover(
-                        inc_node,
-                        ch,
-                        now=now_val,
-                        loops=loop_tuple,
-                        horizon_seconds=horizon,
-                    )
-                    if t_x is not None and now_val < t_x <= deadline:
-                        candidates.append(t_x)
-
-            return min(candidates) if candidates else None
+        joint `(refractory, D_b(t) >= gamma(t), drive_gte)` crossings for modulated wake
+        candidates, non-wake threshold/refractory crossings, and selector crossovers."""
+        return self.dispatcher.next_flip_time(
+            now=now,
+            horizon_seconds=horizon_seconds,
+            loops=loops,
+            view=view,
+            for_world_idle=for_world_idle,
+        )
 
     # ── Canonical Standard Behavior Tree Evaluator (Single-Root, Zero Dialects) ──
 
@@ -3813,6 +4801,8 @@ class Tree:
         body_frames_out: list[dict[str, Any]] | None = None,
         modulated_scores_out: dict[str, float] | None = None,
         dynamics_dirty_out: list[bool] | None = None,
+        in_modulated: bool = False,
+        modulated_gamma: float | None = None,
     ) -> str:
         name = node["name"]
         if not node.get("enabled", True):
@@ -3843,6 +4833,21 @@ class Tree:
                         cooldown_blocked_out.append(last_at + float(dec["cooldown"]))
                 return FAILURE
 
+        # Soft refractory gate: fatigue (not a wall clock) decides when the node may act again.
+        if dec.get("refractory") and node.get("invariant") != "hard":
+            loops_rf = view.get("loops") if isinstance(view.get("loops"), (list, tuple)) else ()
+            if _exact_recovery_drive(self.dynamics, node, now=now, loops=loops_rf) < REFRACTORY_THRESHOLD - _DRIVE_EPS:
+                if cooldown_blocked_out is not None:
+                    cond_ok = _check_when()
+                    if cond_ok and (accept is None or node.get("do") is None or accept(node)):
+                        t_back = self.dynamics.next_threshold_crossing(
+                            node, threshold=REFRACTORY_THRESHOLD, now=now, loops=loops_rf,
+                            include_activation=False,
+                        )
+                        if t_back is not None:
+                            cooldown_blocked_out.append(t_back)
+                return FAILURE
+
         # Guard (`when`) condition evaluation
         cond_ok = _check_when()
         if not cond_ok:
@@ -3851,6 +4856,30 @@ class Tree:
             if dec.get("inverter") or dec.get("force_success"):
                 return SUCCESS
             return status
+
+        # Dynamic equilibrium threshold gate `D_b(t) >= gamma(t)` strictly for LLM `wake` leaves
+        # inside `modulated` selectors (`nothing`, `body`, `skill`, `stop`, `remind` stay unblocked).
+        node_do = node.get("do")
+        if in_modulated and isinstance(node_do, dict) and "wake" in node_do:
+            eff_gamma = self.dispatcher.current_gamma(now) if modulated_gamma is None else modulated_gamma
+            if eff_gamma is not None:
+                loops_mod = view.get("loops") if isinstance(view.get("loops"), (list, tuple)) else ()
+                if not self.dispatcher.allows_modulated_leaf(
+                    node,
+                    now=now,
+                    loops=loops_mod,
+                    gamma=eff_gamma,
+                ):
+                    if cooldown_blocked_out is not None and (accept is None or accept(node)):
+                        t_ready = self.dispatcher.next_node_ready_time(
+                            node,
+                            now=now,
+                            loops=loops_mod,
+                        )
+                        if t_ready is not None:
+                            cooldown_blocked_out.append(t_ready)
+                    self._halt_subtree(name, halted_out, running, on_halt)
+                    return FAILURE
 
         # Subtree decorator delegation
         if dec.get("subtree"):
@@ -3867,6 +4896,7 @@ class Tree:
                     call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
                     body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
                     dynamics_dirty_out=dynamics_dirty_out,
+                    in_modulated=in_modulated, modulated_gamma=modulated_gamma,
                 )
             finally:
                 call_stack.discard(target_name)
@@ -3894,6 +4924,7 @@ class Tree:
                         call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
                         body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
                         dynamics_dirty_out=dynamics_dirty_out,
+                        in_modulated=in_modulated, modulated_gamma=modulated_gamma,
                     )
                     child_statuses.append(st)
                 if policy == "all":
@@ -3927,6 +4958,7 @@ class Tree:
                         call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
                         body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
                         dynamics_dirty_out=dynamics_dirty_out,
+                        in_modulated=in_modulated, modulated_gamma=modulated_gamma,
                     )
                     if st != SUCCESS:
                         for rest in kids[idx + 1:]:
@@ -3944,11 +4976,31 @@ class Tree:
                     node.get("invariant") != "hard"
                     and str(node.get("selection") or "ordered").strip().lower() == "modulated"
                 )
-                if is_modulated and cand_kids:
-                    loops = view.get("loops") if isinstance(view.get("loops"), (list, tuple)) else ()
-                    cand_kids, scores = self.dynamics.rank_children(name, cand_kids, now=now, loops=loops)
-                    if modulated_scores_out is not None:
-                        modulated_scores_out.update(scores)
+                child_in_mod = in_modulated or is_modulated
+                child_gamma = modulated_gamma
+                if is_modulated:
+                    if child_gamma is None:
+                        child_gamma = self.dispatcher.current_gamma(now)
+                    if cand_kids:
+                        loops = view.get("loops") if isinstance(view.get("loops"), (list, tuple)) else ()
+                        ranked, scores = self.dynamics.rank_children(name, cand_kids, now=now, loops=loops)
+                        # Conflict resolution: specificity first (a branch written for this very event
+                        # outranks one that accepts any moment), then silence absorbers (`nothing`: a
+                        # learned "this is noise" judgement filters before anything acts on it), then
+                        # drive. A `body` posture (rest) is an alternative way to spend the moment and
+                        # competes with wakes on drive, so rest and exploration still rotate.
+                        ev = view.get("event") if isinstance(view.get("event"), dict) else None
+                        ev_kind = str(ev.get("kind") or "") if ev else ""
+                        ranked = sorted(
+                            ranked,
+                            key=lambda c: (
+                                0 if (ev_kind and _names_event(c.get("when"), ev_kind)) else 1,
+                                0 if _is_silence_absorber(c.get("do")) else 1,
+                            ),
+                        )
+                        cand_kids = ranked
+                        if modulated_scores_out is not None:
+                            modulated_scores_out.update(scores)
                 for idx, ch in enumerate(cand_kids):
                     st = self._eval_node(
                         ch, view, executor=executor, on_halt=on_halt, accept=accept,
@@ -3957,6 +5009,7 @@ class Tree:
                         call_stack=call_stack, running=running, cooldown_blocked_out=cooldown_blocked_out,
                         body_frames_out=body_frames_out, modulated_scores_out=modulated_scores_out,
                         dynamics_dirty_out=dynamics_dirty_out,
+                        in_modulated=child_in_mod, modulated_gamma=child_gamma,
                     )
                     if st in (SUCCESS, RUNNING):
                         if is_modulated and record_use:
@@ -4067,7 +5120,9 @@ class Tree:
                 node["last"] = now
                 self.lit = list(path)
                 if node.get("invariant") != "hard":
-                    self.dynamics.record_activation(node["name"], now=now, persist=False)
+                    self.dynamics.record_activation(
+                        node["name"], now=now, refractory=_refractory_of(node), persist=False,
+                    )
                     if dynamics_dirty_out is not None:
                         dynamics_dirty_out.append(True)
             if "body" in answer and body_frames_out is not None:
@@ -4116,6 +5171,10 @@ class Tree:
             root = self._by_name.get(target_name)
             if root is None:
                 return res
+            now = float(view.get("now") if view.get("now") is not None else time.time())
+            # Fixed same-timestamp invariant: read pre-jump `gamma(t-)` via `equilibrium_state(now)`
+            # BEFORE evaluating BT competition, and settle `record_wake(now, ...)` LAST.
+            pre_tick_gamma = self.dispatcher.current_gamma(now) if record_use else None
             cooldown_blocked: list[float] = []
             body_frames: list[dict[str, Any]] = []
             dynamics_dirty: list[bool] = []
@@ -4137,6 +5196,7 @@ class Tree:
                 body_frames_out=body_frames,
                 modulated_scores_out=res.modulated_scores,
                 dynamics_dirty_out=dynamics_dirty,
+                modulated_gamma=pre_tick_gamma,
             )
             if cooldown_blocked:
                 res.next_cooldown_at = min(cooldown_blocked)
@@ -4144,9 +5204,18 @@ class Tree:
                 res.body_frame = body_frames[-1]
             if record_use and (res.taken or res.contexts):
                 self._save_stats()
-            if record_use and dynamics_dirty and not getattr(self, "_in_memory", False):
-                now = float(view.get("now") if view.get("now") is not None else time.time())
-                self.dynamics.persist(now=now)
+            if record_use:
+                in_mem = bool(getattr(self, "_in_memory", False))
+                ev_obj = view.get("event") if isinstance(view.get("event"), dict) else None
+                recorded = self.dispatcher.record_dispatch_outcome(
+                    res.taken,
+                    now=now,
+                    event=ev_obj,
+                    persist_wake=not in_mem,
+                    persist_non_wake=bool(dynamics_dirty) and not in_mem,
+                )
+                if recorded is None and dynamics_dirty and not in_mem:
+                    self.dynamics.persist(now=now)
             return res
 
     def assemble_context(
@@ -4635,12 +5704,37 @@ class Tree:
                     return True
             return False
 
-        return self.tick(
+        eff_record_use = record_use
+        if eff_record_use and excluded:
+            with self._lock:
+                pending = getattr(self, "_pending_skill_dispatches", None)
+                if isinstance(pending, dict):
+                    unfailed = pending.get(id(view))
+                    if unfailed and (excluded & unfailed):
+                        eff_record_use = False
+
+        res = self.tick(
             view,
             accept=accept_fn,
             eval_when=eval_when,
-            record_use=record_use,
+            record_use=eff_record_use,
         )
+        if eff_record_use and res.taken:
+            skill_nodes = {
+                str(t.get("node") or "")
+                for t in res.taken
+                if isinstance(t, dict) and "skill" in (t.get("answer") or {}) and t.get("node")
+            }
+            if skill_nodes:
+                with self._lock:
+                    pending = getattr(self, "_pending_skill_dispatches", None)
+                    if not isinstance(pending, dict):
+                        pending = {}
+                        self._pending_skill_dispatches = pending
+                    while len(pending) >= 16:
+                        pending.pop(next(iter(pending)))
+                    pending[id(view)] = skill_nodes
+        return res
 
     def judge(
         self,
@@ -4691,13 +5785,22 @@ class Tree:
                     node["uses"] = st["uses"]
                     node["last"] = now
                     if node.get("invariant") != "hard":
-                        self.dynamics.record_activation(nname, now=now, persist=False)
+                        self.dynamics.record_activation(
+                            nname, now=now, refractory=_refractory_of(node), persist=False,
+                        )
                         dynamics_dirty = True
                 self.lit = list(item["path"])
             if newly:
                 self._save_stats()
-            if dynamics_dirty and not getattr(self, "_in_memory", False):
-                self.dynamics.persist(now=now)
+                in_mem = bool(getattr(self, "_in_memory", False))
+                recorded = self.dispatcher.record_dispatch_outcome(
+                    newly,
+                    now=now,
+                    persist_wake=not in_mem,
+                    persist_non_wake=bool(dynamics_dirty) and not in_mem,
+                )
+                if recorded is None and dynamics_dirty and not in_mem:
+                    self.dynamics.persist(now=now)
             return newly
 
     def judge_situation(self, view: dict, held: set) -> dict[str, Any] | None:
@@ -4726,6 +5829,11 @@ class Tree:
         (`_keeps_failing`, or immediately when `force_demote=True`) via an explicit Git commit."""
         should_demote = False
         with self._lock:
+            if not done:
+                pending = getattr(self, "_pending_skill_dispatches", None)
+                if isinstance(pending, dict):
+                    for sset in pending.values():
+                        sset.discard(name)
             node = self.node(name)
             if node is None:
                 return False

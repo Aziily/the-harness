@@ -799,8 +799,9 @@ RULE_AUTONOMOUS_NODES: tuple[dict[str, Any], ...] = (
         "parent": "awake_own",
         "order": 500.0,
         "kind": "selector",
+        "selection": "modulated",
         "invariant": "soft",
-        "about": "autonomous acting within hourly pace (proactive == on & pace_ok)",
+        "about": "autonomous acting within hourly pace (proactive == on & pace_ok), modulated competition",
         "when": {"all": [
             {"fact": "proactive_mode", "is": "on"},
             {"fact": "pace_ok", "is": True},
@@ -823,6 +824,8 @@ RULE_AUTONOMOUS_NODES: tuple[dict[str, Any], ...] = (
         "order": 400.0,
         "kind": "leaf",
         "invariant": "soft",
+        "tags": ["idle", "explore", "world"],
+        "decorator": {"refractory": 1200.0},
         "about": "open free time within my waking pace -> endogenous wandering thought",
         "when": {"all": [
             {"fact": "busy", "is": False},
@@ -999,7 +1002,7 @@ EXT_NEXTGEN_NODES: tuple[dict[str, Any], ...] = (
         "kind": "leaf",
         "invariant": "soft",
         "tags": ["world", "explore", "probe", "novelty"],
-        "decorator": {"cooldown": 180.0},
+        "decorator": {"refractory": 180.0},
         "about": "high-drive world or idle signal -> wake for novel exploration",
         "when": {
             "all": [
@@ -1039,6 +1042,69 @@ EXT_NEXTGEN_NODES: tuple[dict[str, Any], ...] = (
         "do": {"skill": "builtin.evolve_blank"},
     },
 )
+
+# ── Modulated autonomous dispatch ──
+# `paced_own` is the single competition selector for autonomous wakes. Its guard stays the budget
+# red line (proactive on & pace_ok); owner-direct and hard safety live before it in `dispatch`.
+# Inside it, children compete by specificity (a branch written for this very event first), then
+# zero-cost absorbers ahead of wakes, then drive (slow weight + fast activation - fatigue + open-loop
+# tension) with hysteresis; declared order only breaks exact ties. Declared pacing on builtin wakes
+# is a soft `refractory` (fatigue time constant solved by the flip clock), not a wall-clock wall.
+COMPETITION_SELECTOR = "paced_own"
+COMPETITION_MEMBERS: tuple[str, ...] = ("intention_due", "thought_momentum", "unhandled_world", "active_idle")
+_REFRACTORY_SEED_CHILDREN: dict[str, frozenset[str]] = {
+    "paced_own": frozenset(COMPETITION_MEMBERS),
+    "cognitive_branches": frozenset(("body_idle_settle", "cognitive_world_probe")),
+}
+_SEED_COMPETITION_TAGS: dict[str, list[str]] = {"active_idle": ["idle", "explore", "world"]}
+MODULATED_LAYOUT_VERSION = 2
+
+
+def modulated_dispatch_layout(nodes: dict[str, dict[str, Any]]) -> list[str]:
+    """One-time switch (in place) of a live tree's `paced_own` from fixed order to modulated competition.
+
+    Single source of truth for fresh-seed parity and lossless migration:
+    - `paced_own` gets `selection = "modulated"`; membership and declared order are untouched, so
+      every custom/learned child stays exactly where it was (and still breaks ties);
+    - a wall-clock `cooldown` on a builtin competitor (here or in `cognitive_branches`) becomes the
+      same-length `refractory`, and `active_idle` gains its drive tags.
+    Runs only while `paced_own` is still ordered, so a later explicit cooldown is the agent's own
+    choice and is never rewritten again. Custom and owner-authored nodes are never touched."""
+    gate = nodes.get(COMPETITION_SELECTOR)
+    if not isinstance(gate, dict) or gate.get("kind") != "selector" or gate.get("invariant") == "hard":
+        return []
+    if (gate.get("origin") or {}).get("by") == "owner":
+        return []
+    if str(gate.get("selection") or "ordered").strip().lower() == "modulated":
+        return []
+    gate["selection"] = "modulated"
+    changed: list[str] = [COMPETITION_SELECTOR]
+    for parent, seed_children in _REFRACTORY_SEED_CHILDREN.items():
+        for name in sorted(seed_children):
+            node = nodes.get(name)
+            if not isinstance(node, dict) or node.get("parent") != parent:
+                continue
+            if node.get("invariant") == "hard" or (node.get("origin") or {}).get("by") == "owner":
+                continue
+            touched = False
+            dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else None
+            if dec and dec.get("cooldown") and not dec.get("refractory"):
+                new_dec = {k: v for k, v in dec.items() if k != "cooldown"}
+                new_dec["refractory"] = float(dec["cooldown"])
+                node["decorator"] = new_dec
+                touched = True
+            if name in _SEED_COMPETITION_TAGS and not node.get("tags"):
+                node["tags"] = list(_SEED_COMPETITION_TAGS[name])
+                touched = True
+            if touched:
+                changed.append(name)
+    return changed
+
+
+def needs_modulated_dispatch_layout(nodes: dict[str, dict[str, Any]]) -> bool:
+    probe = {k: deepcopy(v) for k, v in nodes.items() if isinstance(v, dict)}
+    return bool(modulated_dispatch_layout(probe))
+
 
 T_MIN_HARD_NODES: dict[str, dict[str, Any]] = {
     n["name"]: _canonical_node_payload(n)
@@ -1215,6 +1281,7 @@ def _seed_signature() -> str:
             "action_before_reply": ACTION_BEFORE_REPLY_NODE,
             "commons_sidebar_quiet": COMMONS_SIDEBAR_QUIET_NODE,
             "commons_etiquette": COMMONS_ETIQUETTE_NODE,
+            "modulated_layout": MODULATED_LAYOUT_VERSION,
         },
         sort_keys=True,
         separators=(",", ":"),
