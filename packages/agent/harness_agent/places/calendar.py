@@ -346,9 +346,9 @@ class Calendar:
         - `free_slot_minutes`: minutes from `now` until next block (or end of today); 0 while active.
         """
         t = self.life.clock() if now is None else float(now)
-        day_start = datetime.fromtimestamp(t).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        day_end = day_start + 86400.0
-        window_start = day_start - 86400.0
+        midnight = datetime.fromtimestamp(t).replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = (midnight + timedelta(days=1)).timestamp()
+        window_start = midnight.timestamp() - 86400.0
         window_end = day_end + 86400.0
         active_block = None
         upcoming_today = 0
@@ -595,7 +595,11 @@ class Calendar:
             start, end = now - 366 * 86400, (end if end is not None else now + 366 * 86400)
         if start is None:
             day = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
-            start = (day - timedelta(days=day.weekday())).timestamp()
+            monday = day - timedelta(days=day.weekday())
+            start = monday.timestamp()
+            if end is None:
+                # A local week can be shorter or longer than 168 hours.
+                end = (monday + timedelta(days=7)).timestamp()
         start = _time(start)
         end = _time(end) if end is not None else start + 7 * 86400
 

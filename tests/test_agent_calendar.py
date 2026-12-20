@@ -72,6 +72,36 @@ class CalendarTests(TestCase):
         finally:
             life.close()
 
+    def test_default_week_ends_at_local_midnight_across_clock_changes(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from harness_agent.places.calendar import Calendar
+
+        if not hasattr(time, "tzset"):
+            self.skipTest("requires time.tzset")
+        self.addCleanup(time.tzset)
+        with mock.patch.dict(os.environ, {"TZ": "EST5EDT,M3.2.0,M11.1.0"}):
+            time.tzset()
+            for monday in (datetime(2026, 3, 2), datetime(2026, 10, 26)):
+                with self.subTest(monday=monday), tempfile.TemporaryDirectory() as folder:
+                    life = SimpleNamespace(identity=SimpleNamespace(directory=Path(folder)), chats=mock.Mock(),
+                                           clock=monday.timestamp, paused_own=False)
+                    calendar = Calendar(life)
+                    following = monday + timedelta(days=7)
+                    calendar.add("Sunday", following - timedelta(minutes=30))
+                    calendar.add("Monday", following)
+                    week = calendar.week()
+                    self.assertEqual(week["start"], monday.timestamp())
+                    self.assertEqual(week["end"], following.timestamp())
+                    self.assertEqual([row["title"] for row in week["entries"]], ["Sunday"])
+                    before = calendar.slot_snapshot((following - timedelta(minutes=45)).timestamp())
+                    self.assertEqual(before["upcoming_blocks_today"], 1)
+                    self.assertEqual(before["free_slot_minutes"], 15)
+                    after = calendar.slot_snapshot((following - timedelta(minutes=15)).timestamp())
+                    self.assertEqual(after["upcoming_blocks_today"], 0)
+                    self.assertEqual(after["free_slot_minutes"], 15)
+
     def test_the_week_shows_who_did_what_and_its_outcome(self):
         chat = Recorder(["hello"])
         life = self.life(chat)
