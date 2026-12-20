@@ -381,6 +381,39 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
         self.assertEqual(EvolutionSettler.is_coverable(old_shape, urgent), (False, ""))
         self.assertEqual(EvolutionSettler.is_coverable(old_shape, routine), (True, "ack_ops_ticket"))
 
+    def test_10_absorbed_leaf_seats_ahead_of_triggering_wake_branch(self) -> None:
+        life = self._life(state.create("closure-ten"))
+        life.tree.add(
+            "watch_digest_wake",
+            {"event": "world.changed", "match": {"topic": "digest"}},
+            {"wake": {"mode": "wake", "whose": "own"}},
+            parent="awake_own",
+            before="paced_own",
+            about="watch routine digest events before absorption",
+        )
+        ev = {"kind": "world.changed", "place": "commons", "scope": "world", "own": False, "data": {"topic": "digest"}}
+        self._wake(life, ev, branch="watch_digest_wake", post="checked digest")
+        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        plan = {
+            "node_name": "absorb_digest_change",
+            "parent": "awake_own",
+            "when": {"event": "world.changed", "match": {"topic": "digest"}},
+            "do": {"nothing": True},
+            "about": "routine digest needs no model",
+        }
+        (out,) = life.maintenance.settle_due_wakes(blank_runner=lambda req: json.dumps({"settlements": [
+            {"episode_id": json.loads(req["prompt"].split("Settled wakes: ", 1)[1].split("\n", 1)[0])[0]["episode_id"],
+             "gain": 0, "absorb": plan}]}))
+        self.assertEqual(out["absorbed"], "solidified")
+        res = life.tree.judge_tick(life._view(ev, chat=MAIN, now=self.clock()))
+        self.assertEqual(res.primary["node"], "absorb_digest_change", "absorbed leaf must not be shadowed by watch_digest_wake")
+        self.assertNotIn("wake", res.primary.get("answer") or {})
+        from harness_agent.tree.settlement import EvolutionSettler
+        self.assertEqual(
+            EvolutionSettler.is_coverable(list(life.tree.data["nodes"]), ev),
+            (True, "absorb_digest_change"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

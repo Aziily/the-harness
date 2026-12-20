@@ -4992,12 +4992,30 @@ class MaintenanceEngine:
         if covered:
             return f"duplicate: {leaf}"
         kind = str((pending.trigger_event or {}).get("kind") or "event").replace(".", "_")
+        eff_parent = str(plan.get("parent") or "awake_own")
+        eff_before = str(plan.get("before") or "").strip() or None
+        if eff_before is None and pending.branch:
+            # Seat the absorbed zero-LLM leaf ahead of the wake branch that fired so ordered
+            # selectors dispatch the new leaf instead of shadowing it behind the wake branch.
+            cur = self.life.tree.node(pending.branch)
+            seen_walk: set[str] = set()
+            while isinstance(cur, dict):
+                cname = str(cur.get("name") or "")
+                cparent = str(cur.get("parent") or "")
+                if not cname or cname in seen_walk:
+                    break
+                seen_walk.add(cname)
+                if cparent == eff_parent:
+                    eff_before = cname
+                    break
+                cur = self.life.tree.node(cparent) if cparent else None
         res = self.solidify_one_shot(
             node_name=str(plan.get("node_name") or f"absorbed_{kind}"),
             when=plan.get("when") or {},
             do=do,
             about=str(plan.get("about") or f"absorbed from settled wake {pending.episode_id}"),
-            parent=str(plan.get("parent") or "awake_own"),
+            parent=eff_parent,
+            before=eff_before,
             positive_examples=[normalize_event_view(pending.trigger_event)],
             authority="own",
             chat=chat,
