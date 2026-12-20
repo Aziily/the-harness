@@ -1259,6 +1259,14 @@ body.sashing iframe, body.sashing webview, body.sashing-y iframe, body.sashing-y
 .dlg .preset { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border: 1px solid var(--ar-line); background: var(--ar-surface); color: var(--ar-muted); font: 400 12px var(--ar-body); white-space: nowrap; }
 .dlg .preset:hover { color: var(--ar-fg); border-color: var(--ar-accent); }
 .dlg .preset.on { color: var(--ar-accent); border-color: var(--ar-accent); background: color-mix(in srgb, var(--ar-accent) 10%, var(--ar-surface)); }
+.dlg .eff-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 12px; }
+.dlg .eff-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); background: var(--ar-surface); color: var(--ar-muted); font: 400 12px var(--ar-body); cursor: pointer; user-select: none; }
+.dlg .eff-chip input { width: 14px; height: 14px; margin: 0; accent-color: var(--ar-accent); }
+.dlg .eff-chip:hover { color: var(--ar-fg); border-color: var(--ar-accent); }
+.dlg .eff-chip:has(input:checked) { color: var(--ar-accent); border-color: var(--ar-accent); background: color-mix(in srgb, var(--ar-accent) 10%, var(--ar-surface)); }
+.dlg .eff-custom { display: flex; align-items: center; gap: 10px; margin: 4px 0 2px; font-size: 13px; color: var(--ar-muted); }
+.dlg .eff-custom > span { flex: none; min-width: 60px; }
+.dlg .eff-custom input.field { flex: 1; min-width: 0; font-family: var(--ar-mono); font-size: 13px; }
 .dlg .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
 .dlg .res { font: 400 13px var(--ar-mono); color: var(--ar-muted); min-width: 0; overflow-wrap: anywhere; }
 .dlg .btn { margin-left: auto; padding: 7px 16px; background: var(--ar-fg); color: var(--ar-bg); font: 600 13px var(--ar-body); }

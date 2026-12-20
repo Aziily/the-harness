@@ -285,11 +285,16 @@ def entry(raw):
         {str(k): str(v) for k, v in raw_labels.items() if isinstance(k, str) and isinstance(v, str) and k and v}
         if isinstance(raw_labels, dict) else {}
     )
+    efforts = list(dict.fromkeys(efforts))
     effort_default = raw.get("effort_default")
-    if effort_default is not None and (not isinstance(effort_default, str) or not valid_effort(effort_default)):
+    if effort_default is not None and (
+        not isinstance(effort_default, str)
+        or not valid_effort(effort_default)
+        or (efforts and effort_default not in efforts)
+    ):
         effort_default = None
     return {**route, "id": sha256(route), "name": str(raw.get("name") or model or provider),
-            "enabled": enabled, "efforts": list(dict.fromkeys(efforts)),
+            "enabled": enabled, "efforts": efforts,
             **({"effort_default": effort_default} if effort_default else {}),
             **({"effort_labels": effort_labels} if effort_labels else {}),
             **({"options": options} if options else {}),

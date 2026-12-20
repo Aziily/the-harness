@@ -3,7 +3,7 @@
 // Per-identity model overrides live in Identity › Profile & Persona.
 import { esc, tt } from '../i18n.js'
 import { post, failed } from '../api.js'
-import { on, confirm, said, flash, row, mark, act, empty, problem } from '../ui.js'
+import { on, confirm, dialog, closeDialog, said, flash, row, mark, act, empty, problem } from '../ui.js'
 import { icon } from '../icons.js'
 import { modelDialog } from '../onboarding.js'
 import * as models from '../models.js'
@@ -50,7 +50,8 @@ export async function draw(ctx) {
                 title: esc(models.modelLabel(m, { inGroup: true })),
                 sub: esc([m.model && m.model !== 'default' ? m.model : '', (m.efforts || []).length ? tt(`思考强度：${m.efforts.map(models.effortLabel).join('、')}`, `effort: ${m.efforts.map(models.effortLabel).join(', ')}`) : tt('思考强度不可调', 'no effort levels')].filter(Boolean).join(' · ')),
                 marks: (m.id === llm.id ? mark(tt('默认', 'default'), 'own') : '') + (m.enabled === false ? mark(tt('已停用', 'off'), 'off') : ''),
-                actions: act(m.enabled === false ? tt('启用', 'Enable') : tt('停用', 'Disable'), 'model-enable', m.id, { more: `data-on="${m.enabled === false ? 1 : 0}"` })
+                actions: (m.provider === 'custom' ? act(tt('思考强度', 'Efforts'), 'model-efforts', m.id) : '')
+                    + act(m.enabled === false ? tt('启用', 'Enable') : tt('停用', 'Disable'), 'model-enable', m.id, { more: `data-on="${m.enabled === false ? 1 : 0}"` })
                     + act(tt('移除', 'Remove'), 'model-remove', m.id, { danger: true }),
             })).join('')
             + `<div class="btns"><button type="button" class="b" data-act="model-more" data-arg="${esc(g.provider)}" data-source="${esc(g.label)}">${icon('plus', 14)}${esc(tt('浏览更多模型…', 'Browse more models…'))}</button></div>`
@@ -189,10 +190,61 @@ function add(given = {}) {
     })
 }
 
+function openEffortsDialog(m) {
+    const { presets, custom } = models.splitCustomEfforts(m.efforts || [])
+    const presetSet = new Set(presets)
+    const title = shown(m) || tt('思考强度', 'Efforts')
+    const sub = m.model && m.model !== title ? `<p class="say">${esc(m.model)}</p>` : ''
+    const chips = models.STANDARD_EFFORTS.map((id) =>
+        `<label class="eff-chip"><input type="checkbox" value="${esc(id)}"${presetSet.has(id) ? ' checked' : ''}><span>${esc(models.effortLabel(id, m))}</span></label>`
+    ).join('')
+    const d = dialog(
+        `<h5>${esc(title)}</h5>${sub}`
+        + `<div class="eff-chips" role="group" aria-label="${esc(tt('思考强度', 'Efforts'))}">${chips}</div>`
+        + `<label class="eff-custom"><span>${esc(tt('自定义', 'Custom'))}</span>`
+        + `<input class="field" type="text" data-custom value="${esc(custom.join(', '))}" placeholder="fast, deep_think" autocomplete="off" spellcheck="false"></label>`
+        + `<div class="row"><span class="res" role="alert"></span>`
+        + `<button type="button" class="btn quiet" data-cancel>${esc(tt('取消', 'Cancel'))}</button>`
+        + `<button type="button" class="btn" data-save data-default>${esc(tt('保存', 'Save'))}</button></div>`,
+        { label: tt('思考强度', 'Efforts') },
+    )
+    const customIn = d.querySelector('[data-custom]')
+    const res = d.querySelector('.res')
+    const saveBtn = d.querySelector('[data-save]')
+    d.querySelector('[data-cancel]').onclick = closeDialog
+    const submit = async () => {
+        const picked = [...d.querySelectorAll('.eff-chips input:checked')].map((el) => el.value)
+        const parsed = models.parseEffortsInput(picked, customIn.value)
+        if (!parsed.ok) {
+            res.innerHTML = `<span class="c-failed">${esc(tt(`无效档位：${parsed.invalid.join(', ')}`, `Invalid effort ID: ${parsed.invalid.join(', ')}`))}</span>`
+            customIn.focus()
+            return
+        }
+        res.textContent = ''
+        saveBtn.disabled = true
+        const r = await post('/api/app/models', models.buildEffortSavePayload(m, parsed.efforts))
+        saveBtn.disabled = false
+        if (!r.ok) {
+            const why = (r.data && (r.data.detail || r.data.error)) || r.error || tt('保存失败', 'Failed to save')
+            res.innerHTML = `<span class="c-failed">${esc(why)}</span>`
+            return
+        }
+        closeDialog()
+        await c.app.modelHint()
+        c.reload()
+    }
+    saveBtn.onclick = submit
+    customIn.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submit() } }
+}
+
 export function actions() {
     on('model-connectors', () => c.app.openCustomizations('connectors'))
     on('model-more', (n) => models.more(n.dataset.arg, n.dataset.source, { then: () => c.reload() }))
     on('model-add', (n) => add({ provider: n.dataset.provider, model: n.dataset.model }))
+    on('model-efforts', (n) => {
+        const m = list.find((x) => x.id === n.dataset.arg)
+        if (m && m.provider === 'custom') openEffortsDialog(m)
+    })
     on('model-enable', async (n) => {
         const r = await post('/api/app/models', { action: 'enable', id: n.dataset.arg, enabled: n.dataset.on === '1' })
         if (!r.ok) return said(r)

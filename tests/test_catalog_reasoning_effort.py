@@ -287,6 +287,36 @@ class RefreshPreservationAndSettingsContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 settings.check("model", "reasoning_effort", bad)
 
+    def test_save_action_updates_custom_efforts_and_prunes_stale_effort_default(self):
+        saved = self.app.models({
+            "action": "save",
+            "provider": "custom",
+            "model": "gateway-think",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "name": "Gateway Think",
+            "images": False,
+            "context_window": 131072,
+            "efforts": ["low", "high"],
+            "effort_default": "high",
+        })
+        row = next(r for r in saved if r["model"] == "gateway-think")
+        self.assertEqual(row["efforts"], ["low", "high"])
+        self.assertEqual(row.get("effort_default"), "high")
+
+        # Updating efforts without "high" preserves unrelated metadata and prunes stale effort_default.
+        updated = self.app.models({**row, "action": "save", "efforts": ["low", "deep_think"]})
+        row2 = next(r for r in updated if r["id"] == row["id"])
+        self.assertEqual(row2["efforts"], ["low", "deep_think"])
+        self.assertNotIn("effort_default", row2)
+        self.assertEqual(row2["base_url"], "http://127.0.0.1:8080/v1")
+        self.assertIs(row2["images"], False)
+        self.assertEqual(row2["context_window"], 131072)
+
+        # Clearing efforts to [] works cleanly.
+        cleared = self.app.models({**row2, "action": "save", "efforts": []})
+        row3 = next(r for r in cleared if r["id"] == row["id"])
+        self.assertEqual(row3["efforts"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

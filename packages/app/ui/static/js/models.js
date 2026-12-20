@@ -93,6 +93,59 @@ export const effortLabel = (level, modelEntry = null) => {
     return tt(EFFORT_ZH[level] || level, EFFORT_EN[level] || level)
 }
 
+export const STANDARD_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+const STANDARD_EFFORT_SET = new Set(STANDARD_EFFORTS)
+const EFFORT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+export function splitCustomEfforts(efforts = []) {
+    const presets = []
+    const custom = []
+    const seen = new Set()
+    for (const raw of Array.isArray(efforts) ? efforts : []) {
+        const id = String(raw || '').trim()
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        if (STANDARD_EFFORT_SET.has(id)) presets.push(id)
+        else custom.push(id)
+    }
+    return { presets, custom }
+}
+
+export function parseEffortsInput(selectedPresets = [], rawCustomText = '') {
+    const customTokens = String(rawCustomText || '')
+        .split(/[\s,，、;；]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    const invalid = []
+    for (const tok of customTokens) {
+        if (!EFFORT_ID_RE.test(tok) || tok.toLowerCase() === 'default') invalid.push(tok)
+    }
+    if (invalid.length) return { ok: false, invalid, efforts: [] }
+    const merged = []
+    const seen = new Set()
+    for (const raw of Array.isArray(selectedPresets) ? selectedPresets : []) {
+        const id = String(raw || '').trim()
+        if (!id || !EFFORT_ID_RE.test(id) || id.toLowerCase() === 'default' || seen.has(id)) continue
+        seen.add(id)
+        merged.push(id)
+    }
+    for (const tok of customTokens) {
+        if (seen.has(tok)) continue
+        seen.add(tok)
+        merged.push(tok)
+    }
+    return { ok: true, invalid: [], efforts: merged }
+}
+
+export function buildEffortSavePayload(entry, efforts = []) {
+    const nextEfforts = Array.isArray(efforts) ? [...efforts] : []
+    const payload = { ...(entry || {}), action: 'save', efforts: nextEfforts }
+    if (payload.effort_default && !nextEfforts.includes(payload.effort_default)) {
+        delete payload.effort_default
+    }
+    return payload
+}
+
 const OFF_VALUES = new Set(['false', 'off', '0', 'disabled', 'none'])
 export function toggleSpec(opt) {
     const list = (opt && Array.isArray(opt.options)) ? opt.options : []
