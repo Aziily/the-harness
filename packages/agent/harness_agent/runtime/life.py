@@ -3601,6 +3601,8 @@ class Life(
             session.assemble_context = lambda action, chat=chat, **kw: self.assemble_context(chat, action, **kw)
             session.action_reflex = lambda act_desc, chat=chat: self._assemble_action_reflex(chat, act_desc)
             session.action_stop = lambda act_desc, chat=chat: self._check_action_stop(chat, act_desc)
+            session.on_turn_start = lambda chat=chat: self._begin_turn_contract_tracking(chat)
+            session.before_stop = lambda stop_ctx, chat=chat: self._check_before_stop(chat, stop_ctx)
             session.experience_providers = lambda job_kind="owner", chat=chat: self._active_experience_providers(chat, job_kind=job_kind)
             session.hot_memory_enabled = lambda job_kind="owner", chat=chat: self._hot_memory_enabled_by_tree(chat, job_kind=job_kind)
             session.memory_mount_index = lambda: self.tree.memory_mount_index()

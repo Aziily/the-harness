@@ -2779,16 +2779,18 @@ class _LifeSkillsMixin:
             return {"error": "builtin lifecycle skills are invoked by the behavior tree only"}
         op = str(request.get("op") or "run").strip().lower()
         if op == "dispute_check":
-            return self.dispute_skill_check(
+            res = self.dispute_skill_check(
                 chat,
                 name,
                 evidence=request.get("evidence"),
                 reason=str(request.get("reason") or ""),
             )
+            self._record_turn_skill_outcome(chat, name, op, res)
+            return res
         if op == "resume_hole":
             req_args = request.get("args") if isinstance(request.get("args"), dict) else {}
             hole_id = str(req_args.get("hole_id") or req_args.get("_resume_hole") or request.get("hole_id") or "").strip()
-            return self.resume_achieve_hole(
+            res = self.resume_achieve_hole(
                 chat,
                 name,
                 hole_id,
@@ -2796,6 +2798,8 @@ class _LifeSkillsMixin:
                 evidence=request.get("evidence"),
                 taken={"manual": True},
             )
+            self._record_turn_skill_outcome(chat, name, op, res)
+            return res
         if op != "run":
             return {"error": f"unsupported run_skill op {op!r}"}
         meta = self.chats.meta(chat)
@@ -2809,7 +2813,9 @@ class _LifeSkillsMixin:
                     return {"end": "refused", "reason": reason or "not allowed in this place"}
         args = request.get("args") if isinstance(request.get("args"), dict) else {}
         event = request.get("event") if isinstance(request.get("event"), dict) else {}
-        return self.run_skill(chat, name, args, event, {"manual": True})
+        res = self.run_skill(chat, name, args, event, {"manual": True})
+        self._record_turn_skill_outcome(chat, name, op, res)
+        return res
 
     def _forget_skill_action(self, chat, request) -> dict:
         """Agent-facing host tool `life__forget_skill` / `life.forget_skill`: delete or retire

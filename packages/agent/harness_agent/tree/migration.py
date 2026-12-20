@@ -57,6 +57,7 @@ from harness_agent.tree.tree_git import (
     ACTION_BEFORE_REPLY_NODE,
     COMMONS_ETIQUETTE_NODE,
     CONVERSATIONAL_PRESENCE_NODE,
+    EXT_BEFORE_STOP_NODES,
     EXT_CALENDAR_NODES,
     EXT_CHANNELS_NODES,
     EXT_LEARNING_NODES,
@@ -122,6 +123,7 @@ _CANONICAL_ALL_BY_NAME: dict[str, dict[str, Any]] = {
         EXT_LEARNING_NODES,
         RULE_AUTONOMOUS_NODES,
         EXT_NEXTGEN_NODES,
+        EXT_BEFORE_STOP_NODES,
         (NATURAL_VOICE_NODE, CONVERSATIONAL_PRESENCE_NODE, ACTION_BEFORE_REPLY_NODE, COMMONS_ETIQUETTE_NODE),
     )
     for n in group
@@ -130,6 +132,7 @@ _CANONICAL_ALL_BY_NAME: dict[str, dict[str, Any]] = {
 # Every node the seed declares in this group, in seed order (a parent before its children): a
 # selector the seed adds later is created on old trees before the leaves that move under it.
 _NEXTGEN_REQUIRED_NODES: tuple[str, ...] = tuple(str(n["name"]) for n in EXT_NEXTGEN_NODES)
+_BEFORE_STOP_REQUIRED_NODES: tuple[str, ...] = tuple(str(n["name"]) for n in EXT_BEFORE_STOP_NODES)
 
 _FOUR_PLANE_REQUIRED_NODES: tuple[str, ...] = (
     "context_assembly",
@@ -144,6 +147,7 @@ _FOUR_PLANE_REQUIRED_NODES: tuple[str, ...] = (
     "memory_consolidation",
     "tree_evolution",
     *_NEXTGEN_REQUIRED_NODES,
+    *_BEFORE_STOP_REQUIRED_NODES,
 )
 
 _EXPERIENCE_PROVIDERS = frozenset({"action_ledger", "experience", "curated_experience_shared"})
@@ -1296,6 +1300,14 @@ def _detect_plane_conflicts(
                     })
                     continue
             if "inject" in ca_do and "inject" not in ex_do:
+                conflicts.append({
+                    "node": req_name,
+                    "reason": "name_collision",
+                    "existing_do": ex_do,
+                    "expected_do": ca_do,
+                })
+                continue
+            if "block_stop" in ca_do and "block_stop" not in ex_do:
                 conflicts.append({
                     "node": req_name,
                     "reason": "name_collision",

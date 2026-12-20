@@ -173,6 +173,11 @@ def _validate_mount_parent(
         raise ValueError(
             f"target_parent {mount_parent!r} is inside 'context_assembly' and only accepts context inject nodes"
         )
+    has_block_stop = any(isinstance(n.get("do"), dict) and "block_stop" in n["do"] for n in incoming_nodes)
+    if has_block_stop and "before_stop" not in anc:
+        raise ValueError(
+            f"target_parent {mount_parent!r} cannot mount 'block_stop' leaves outside the 'before_stop' plane"
+        )
 
 
 def _slim_node(node: dict[str, Any]) -> dict[str, Any]:

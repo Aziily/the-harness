@@ -74,7 +74,9 @@ STATUSES = (SUCCESS, FAILURE, RUNNING)
 NODE_KINDS = ("selector", "sequence", "parallel", "leaf")
 PARALLEL_POLICIES = ("collect", "all", "any")
 INVARIANTS = ("hard", "soft")
-ANSWERS = ("skill", "inject", "wake", "stop", "remind", "body", "nothing")
+ANSWERS = ("skill", "inject", "wake", "stop", "block_stop", "remind", "body", "nothing")
+DEFAULT_BEFORE_STOP_MAX_BLOCKS = 2
+MAX_BEFORE_STOP_BLOCKS = 5
 BODY_FRAME_FIELDS = frozenset({"mood", "activity", "gesture", "note"})
 NOTIFY_KINDS = ("approval", "limit", "failed", "login")
 EVIDENCE = ("builtin", "owner", "proposed", "own_test", "replayed", "effective")
@@ -182,6 +184,23 @@ FACTS = (
     "compact_backoff_ok",
     "uncurated_experience",
     "habit_evidence_ready",
+    "last_assistant_message",
+    "stop_block_count",
+    "stop_hook_active",
+    "turn_level",
+    "turn_whose",
+    "job_kind",
+    "tool_calls_in_turn",
+    "tool_calls_count",
+    "skills_invoked_in_turn",
+    "unclosed_contracts",
+    "unclosed_contract_count",
+    "turn_has_unclosed_contract",
+    "open_active_holes",
+    "open_active_holes_count",
+    "pending_receipts_in_turn",
+    "turn_has_pending_receipt",
+    "turn_has_scheduled_followup",
 )
 
 PROTECTED_EVENTS = frozenset({
@@ -369,15 +388,15 @@ def check_condition(condition, depth=0) -> dict:
 
 
 def check_answer(answer):
-    """Validate an action leaf answer: skill, inject, wake, stop(+remind), remind, body, or nothing."""
+    """Validate an action leaf answer: skill, inject, wake, stop(+remind), block_stop, remind, body, or nothing."""
     if answer is None:
         return None
     if not isinstance(answer, dict) or not answer:
-        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, body, or nothing")
+        raise ValueError("an answer is one of: skill, inject, wake, stop, block_stop, remind, body, or nothing")
     kinds = set(answer) - {"args", "notify"}
-    valid = ({"skill"}, {"inject"}, {"wake"}, {"stop"}, {"stop", "remind"}, {"remind"}, {"body"}, {"nothing"})
+    valid = ({"skill"}, {"inject"}, {"wake"}, {"stop"}, {"stop", "remind"}, {"block_stop"}, {"remind"}, {"body"}, {"nothing"})
     if kinds not in valid or ("args" in answer and kinds != {"skill"}):
-        raise ValueError("an answer is one of: skill, inject, wake, stop, remind, body, or nothing "
+        raise ValueError("an answer is one of: skill, inject, wake, stop, block_stop, remind, body, or nothing "
                          "(stopping may come with a reminder)")
     if "notify" in answer and answer["notify"] not in NOTIFY_KINDS:
         raise ValueError(f"notify is one of {', '.join(NOTIFY_KINDS)}")
@@ -443,6 +462,39 @@ def check_answer(answer):
             pass
         else:
             raise ValueError("stop is true, 'chat', 'all', {'place_kind': ...} or {'place': ...}")
+    if "block_stop" in answer:
+        bs = answer["block_stop"]
+        if bs is True:
+            return {**answer, "block_stop": True}
+        if isinstance(bs, str):
+            text = bs.strip()
+            if not text:
+                raise ValueError("block_stop string reason must be nonempty")
+            return {**answer, "block_stop": {"reason": text}}
+        if isinstance(bs, dict):
+            allowed_bs = {"reason", "max_blocks", "detail"}
+            unknown_bs = set(bs) - allowed_bs
+            if unknown_bs:
+                raise ValueError(f"unknown block_stop key(s): {', '.join(sorted(unknown_bs))}")
+            cleaned_bs: dict[str, Any] = {}
+            if "reason" in bs:
+                r = str(bs.get("reason") or "").strip()
+                if not r:
+                    raise ValueError("block_stop.reason must be a nonempty string")
+                cleaned_bs["reason"] = r
+            if "detail" in bs and bs["detail"] is not None:
+                d = str(bs["detail"]).strip()
+                if d:
+                    cleaned_bs["detail"] = d
+            if "max_blocks" in bs and bs["max_blocks"] is not None:
+                mb = bs["max_blocks"]
+                if isinstance(mb, bool) or not isinstance(mb, int) or mb < 1 or mb > MAX_BEFORE_STOP_BLOCKS:
+                    raise ValueError(f"block_stop.max_blocks must be an integer between 1 and {MAX_BEFORE_STOP_BLOCKS}")
+                cleaned_bs["max_blocks"] = mb
+            if not cleaned_bs:
+                raise ValueError("block_stop object must specify at least 'reason' or 'max_blocks'")
+            return {**answer, "block_stop": cleaned_bs}
+        raise ValueError("block_stop must be true, a nonempty reason string, or {reason?, max_blocks?, detail?}")
     if "body" in answer:
         body = answer["body"]
         if not isinstance(body, dict) or not body:
@@ -1234,6 +1286,8 @@ def _canonical_action_signature(do: Any) -> str | None:
         return "wake:" + json.dumps(do["wake"], sort_keys=True, ensure_ascii=False)
     if "stop" in do:
         return "stop:" + json.dumps(do["stop"], sort_keys=True, ensure_ascii=False)
+    if "block_stop" in do:
+        return "block_stop:" + json.dumps(do["block_stop"], sort_keys=True, ensure_ascii=False)
     if "remind" in do:
         return "remind:" + " ".join(str(do["remind"]).split()).strip().lower()[:120]
     return json.dumps(do, sort_keys=True, ensure_ascii=False)
@@ -2301,6 +2355,9 @@ def validate_tree_invariants(
         path = _ancestors_in_map(nodes, name)
         if path[0] != "root":
             raise ValueError(f"node {name!r} is disconnected from 'root'")
+        if isinstance(node.get("do"), dict) and "block_stop" in node["do"]:
+            if "before_stop" not in path:
+                raise ValueError(f"block_stop leaf {name!r} must be attached inside the 'before_stop' subtree")
         children_map.setdefault(parent, []).append(node)
 
     # 2. Required T_min hard kernel intact (Anti-Lobotomy)
@@ -5737,7 +5794,7 @@ class Tree:
             name = str(n.get("name") or "")
             if name in excluded:
                 return False
-            if isinstance(n.get("do"), dict) and "inject" in n["do"]:
+            if isinstance(n.get("do"), dict) and ("inject" in n["do"] or "block_stop" in n["do"]):
                 return False
             if _node_matches_event_drive(n):
                 return True
@@ -5800,7 +5857,7 @@ class Tree:
             now = float(sit_view.get("now") if sit_view.get("now") is not None else time.time())
             res = self.tick(
                 sit_view,
-                accept=lambda n: not (isinstance(n.get("do"), dict) and "inject" in n["do"]),
+                accept=lambda n: not (isinstance(n.get("do"), dict) and ("inject" in n["do"] or "block_stop" in n["do"])),
                 record_use=False,
                 _skip_reload=True,
             )

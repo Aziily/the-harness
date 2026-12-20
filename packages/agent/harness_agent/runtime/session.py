@@ -643,7 +643,7 @@ _LIFE_TOOL_METADATA: dict[str, tuple[str, dict]] = {
                 "policy": {"type": "string", "enum": ["collect", "all", "any"]},
                 "decorator": {"type": "object"},
                 "when": {"type": "object"},
-                "do": {"type": "object", "description": "{inject|skill|wake|stop|remind|nothing}"},
+                "do": {"type": "object", "description": "{inject|skill|wake|stop|block_stop|remind|nothing}"},
                 "parent": {"type": "string"},
                 "under": {"type": "string"},
                 "before": {"type": "string"},
@@ -1142,6 +1142,11 @@ class Session:
         self._turn_tools: list[str] = []
         self._last_private_outcome: str = ""
         self._pending_handoff_action_ids: list[str] = []
+        self.on_turn_start = None
+        self.before_stop = None
+        self._stop_block_count: int = 0
+        self._deferred_finish: tuple | None = None
+        self._turn_started_ts: float = 0.0
         self.verify_commons_owner_message = None
         self.self_live_status = self_live_status
         self.inflight_room_handoffs = None
@@ -3963,18 +3968,85 @@ class Session:
                         reason=str(row.get("summary") or row.get("result") or "")[:400])
             return
         if ev in ("agent_message", "finish"):
+            if self._in_turn and callable(getattr(self, "before_stop", None)):
+                self._deferred_finish = (
+                    ev,
+                    dict(row),
+                    self._thought,
+                    self._step_thought,
+                    self._thought_started,
+                    self._thought_ended,
+                    self._silent_tool_note,
+                )
+                self._thought = ""
+                self._step_thought = ""
+                self._thought_started = None
+                self._thought_ended = None
+                self._live(None, None)
+                return
+            self._commit_finish_row(ev, row)
+            return
+        if ev == "done":
+            if self._in_turn and callable(getattr(self, "before_stop", None)):
+                self._deferred_finish = (
+                    ev,
+                    dict(row),
+                    self._thought,
+                    self._step_thought,
+                    self._thought_started,
+                    self._thought_ended,
+                    self._silent_tool_note,
+                )
+                self._thought = ""
+                self._step_thought = ""
+                self._thought_started = None
+                self._thought_ended = None
+                self._live(None, None)
+                return
+            self._commit_finish_row(ev, row)
+            return
+        if ev == "session_title":
+            title = str(row.get("title") or "").strip()
+            if title and self.chats is not None and self.id in self.chats.ids():
+                meta = self.chats.meta(self.id)
+                if meta.get("title_source") in ("default", "auto"):
+                    self._apply_inline_title(title)
+            return
+        if ev == "spending_limit":
+            self._last_spending = str(row.get("reason") or "spending limit reached")
+            self._event("spending_limit", role="dialogue", reason=self._last_spending,
+                        whose=row.get("whose") or self.whose)
+            return
+
+    def _commit_finish_row(
+        self,
+        ev: str,
+        row: dict,
+        *,
+        saved_thought: str | None = None,
+        saved_step_thought: str | None = None,
+        saved_started: float | None = None,
+        saved_ended: float | None = None,
+        saved_silent_note: str | None = None,
+        from_deferred: bool = False,
+    ) -> None:
+        """Emit the final reply or silent done record for a completed turn pass."""
+        cur_thought = saved_thought if from_deferred else self._thought
+        cur_step_thought = saved_step_thought if from_deferred else self._step_thought
+        cur_started = saved_started if from_deferred else self._thought_started
+        cur_ended = saved_ended if from_deferred else self._thought_ended
+        cur_silent_note = saved_silent_note if from_deferred else getattr(self, "_silent_tool_note", None)
+        if ev in ("agent_message", "finish"):
             from harness.sdk import parse_silent_done
 
             raw_text = str(row.get("text") or "").strip()
-            silent_note = getattr(self, "_silent_tool_note", None)
+            silent_note = cur_silent_note
             if silent_note is None:
                 silent_note = parse_silent_done(raw_text)
             if silent_note is None and getattr(self, "_silent_only", False):
                 silent_note = raw_text or "quiet review done"
-            # Autonomous wakes keep internal thinking private by default: plain-text wrap-up
-            # is never broadcast as a chat reply unless the agent explicitly called `send(...)`.
             if self._is_silent_by_default_wake():
-                thought_fallback = (self._thought or self._step_thought or "").strip()
+                thought_fallback = (cur_thought or cur_step_thought or "").strip()
                 self._thought = ""
                 self._step_thought = ""
                 self._thought_started = None
@@ -3986,8 +4058,6 @@ class Session:
                     generic_silent = _GENERIC_SILENT_NOTES
                     clean_silent = _strip_thought_tags(str(silent_note)) if silent_note is not None else ""
                     clean_raw = _strip_thought_tags(raw_text)
-                    # For experience recording, prefer cleaned private wrap-up text (stripped of
-                    # <thought>/<thinking> blocks), falling back to explicit `end_turn_silent(reason)`.
                     if clean_raw and clean_raw.lower() not in generic_silent:
                         self._last_private_outcome = clean_raw
                     elif clean_silent and clean_silent.lower() not in generic_silent:
@@ -4033,12 +4103,12 @@ class Session:
                 self._sync_state_messages()
                 self._save()
                 return
-            if row.get("thoughts_recorded") or (self._acp_thought_segments and not self._thought.strip()):
+            if row.get("thoughts_recorded") or (self._acp_thought_segments and not (cur_thought or "").strip()):
                 thought = ""
             else:
-                thought = self._thought or self._step_thought
-            started = self._thought_started
-            ended = self._thought_ended if self._thought_ended is not None else time.monotonic()
+                thought = cur_thought or cur_step_thought or ""
+            started = cur_started
+            ended = cur_ended if cur_ended is not None else time.monotonic()
             thinking_seconds = (
                 round(max(0.0, ended - started), 1)
                 if thought and started is not None and (ended - started) >= 0.05
@@ -4061,7 +4131,7 @@ class Session:
             self._save()
             return
         if ev == "done":
-            thought_fallback = (self._thought or self._step_thought or "").strip()
+            thought_fallback = (cur_thought or cur_step_thought or "").strip()
             self._thought = ""
             self._step_thought = ""
             self._thought_started = None
@@ -4081,18 +4151,23 @@ class Session:
             self._sync_state_messages()
             self._save()
             return
-        if ev == "session_title":
-            title = str(row.get("title") or "").strip()
-            if title and self.chats is not None and self.id in self.chats.ids():
-                meta = self.chats.meta(self.id)
-                if meta.get("title_source") in ("default", "auto"):
-                    self._apply_inline_title(title)
+
+    def _flush_deferred_finish(self) -> None:
+        deferred = self._deferred_finish
+        self._deferred_finish = None
+        if deferred is None:
             return
-        if ev == "spending_limit":
-            self._last_spending = str(row.get("reason") or "spending limit reached")
-            self._event("spending_limit", role="dialogue", reason=self._last_spending,
-                        whose=row.get("whose") or self.whose)
-            return
+        ev, row, s_thought, s_step, s_started, s_ended, s_silent = deferred
+        self._commit_finish_row(
+            ev,
+            row,
+            saved_thought=s_thought,
+            saved_step_thought=s_step,
+            saved_started=s_started,
+            saved_ended=s_ended,
+            saved_silent_note=s_silent,
+            from_deferred=True,
+        )
 
     def _sync_state_messages(self) -> None:
         """Keep a lightweight text mirror of conversation messages in state.json for
@@ -4195,6 +4270,15 @@ class Session:
         self._pending_handoff_status_seq = None
         self._turn_tools = []
         self._last_private_outcome = ""
+        self._stop_block_count = 0
+        self._deferred_finish = None
+        self._turn_started_ts = float(self.clock()) if callable(getattr(self, "clock", None)) else time.time()
+        on_start = getattr(self, "on_turn_start", None)
+        if callable(on_start):
+            try:
+                on_start()
+            except Exception:
+                pass
         self._in_turn = True
         try:
             if self._task_thread is not None and not self._driver_alive:
@@ -4217,9 +4301,96 @@ class Session:
             if prefill and "prefill" in sig:
                 send_kw["prefill"] = prefill
             run.send_message(prompt_text, **send_kw)
-            self._turn_event.wait()
+            while True:
+                self._turn_event.wait()
+                reason, result = self._turn_outcome or ("error", None)
+                if self.stopping or reason in ("interrupted", "spending", "error"):
+                    self._deferred_finish = None
+                    break
+                before_stop_fn = getattr(self, "before_stop", None)
+                if not callable(before_stop_fn) or reason not in ("answer", "reply", "done"):
+                    self._flush_deferred_finish()
+                    break
+                draft_text = ""
+                if isinstance(result, str) and result.strip():
+                    draft_text = result.strip()
+                elif self._wake_sent_texts:
+                    draft_text = self._wake_sent_texts[-1]
+                elif self._deferred_finish is not None:
+                    draft_text = str((self._deferred_finish[1] or {}).get("text") or "").strip()
+                stop_ctx = {
+                    "last_assistant_message": draft_text,
+                    "stop_block_count": self._stop_block_count,
+                    "stop_hook_active": self._stop_block_count > 0,
+                    "tool_calls_in_turn": list(self._turn_tools),
+                    "turn_started_ts": self._turn_started_ts,
+                    "turn_level": self.authority,
+                    "turn_whose": self.whose,
+                    "job_kind": getattr(self, "_job_kind", "owner"),
+                    "reason": reason,
+                }
+                try:
+                    blocked = before_stop_fn(stop_ctx)
+                except Exception:
+                    blocked = None
+                if not (isinstance(blocked, dict) and blocked.get("blocked")):
+                    self._flush_deferred_finish()
+                    break
+                from harness_agent.tree.reactions import (
+                    DEFAULT_BEFORE_STOP_MAX_BLOCKS,
+                    MAX_BEFORE_STOP_BLOCKS,
+                )
+                try:
+                    max_blocks = min(
+                        MAX_BEFORE_STOP_BLOCKS,
+                        max(1, int(blocked.get("max_blocks") or DEFAULT_BEFORE_STOP_MAX_BLOCKS)),
+                    )
+                except (TypeError, ValueError):
+                    max_blocks = DEFAULT_BEFORE_STOP_MAX_BLOCKS
+                node_name = str(blocked.get("node") or "before_stop")
+                diag = str(blocked.get("reason") or "before_stop check blocked turn close").strip()
+                if self._stop_block_count >= max_blocks:
+                    self._event(
+                        "outcome",
+                        verb="before_stop",
+                        end="done",
+                        node=node_name,
+                        reason=f"circuit breaker reached ({self._stop_block_count}/{max_blocks}); allowing turn close",
+                    )
+                    self._flush_deferred_finish()
+                    break
+                self._stop_block_count += 1
+                self._deferred_finish = None
+                self._event(
+                    "outcome",
+                    verb="before_stop",
+                    end="refused",
+                    node=node_name,
+                    reason=diag[:600],
+                    attempt=self._stop_block_count,
+                    max_blocks=max_blocks,
+                )
+                # Re-enter the same live run (native TaskRun or external ACP) with diagnostic feedback.
+                self._turn_event.clear()
+                self._turn_outcome = None
+                self._raw = ""
+                self._thought = ""
+                self._step_thought = ""
+                self._thought_started = None
+                self._thought_ended = None
+                self._silent_tool_note = None
+                cont_prompt = (
+                    f"[Before-stop check blocked turn close ({self._stop_block_count}/{max_blocks}) | node={node_name}]\n"
+                    f"{diag}\n"
+                    "Resolve the failing condition or schedule an explicit follow-up before concluding."
+                )
+                cont_kw: dict = {"files": ()}
+                if "sender" in sig:
+                    cont_kw["sender"] = "internal"
+                run.send_message(cont_prompt, **cont_kw)
         finally:
             self._in_turn = False
+            self._deferred_finish = None
             self._thought = ""
             self._step_thought = ""
             self._thought_started = None

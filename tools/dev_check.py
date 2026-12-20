@@ -132,6 +132,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_cdl_codec",
     "test_cdl_soundness_hardening",
     "test_cdl_declarative_self_awareness",
+    "test_before_stop_bt_hook",
     "test_agent_automaton_tier1",
     "test_agent_automaton_providers_and_caps",
     "test_agent_automaton_acp_tier2",

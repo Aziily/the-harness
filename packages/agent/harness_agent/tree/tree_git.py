@@ -1052,6 +1052,39 @@ EXT_NEXTGEN_NODES: tuple[dict[str, Any], ...] = (
     },
 )
 
+EXT_BEFORE_STOP_NODES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "before_stop",
+        "parent": "root",
+        "order": 350.0,
+        "kind": "selector",
+        "invariant": "soft",
+        "about": "turn closing gate -> verify active contracts before emitting final reply",
+        "when": {"action": "before_stop"},
+        "do": None,
+    },
+    {
+        "name": "unclosed_contract_guard",
+        "parent": "before_stop",
+        "order": 100.0,
+        "kind": "leaf",
+        "invariant": "soft",
+        "about": "unclosed host-checked skill contract in this turn with no scheduled follow-up -> block stop and continue",
+        "when": {
+            "all": [
+                {"fact": "turn_has_unclosed_contract", "is": True},
+                {"fact": "turn_has_pending_receipt", "is": False},
+                {"fact": "turn_has_scheduled_followup", "is": False},
+            ],
+        },
+        "do": {
+            "block_stop": {
+                "reason": "active host-checked skill contract is still unclosed in this turn",
+            },
+        },
+    },
+)
+
 # ── Modulated autonomous dispatch ──
 # `paced_own` is the single competition selector for autonomous wakes. Its guard stays the budget
 # red line (proactive on & pace_ok); owner-direct and hard safety live before it in `dispatch`.
@@ -1130,6 +1163,7 @@ _ALL_SEED_NODES: tuple[dict[str, Any], ...] = (
     *EXT_LEARNING_NODES,
     *RULE_AUTONOMOUS_NODES,
     *EXT_NEXTGEN_NODES,
+    *EXT_BEFORE_STOP_NODES,
     THOUGHT_MOMENTUM_NODE,
     PRACTICE_DUE_NODE,
     NATURAL_VOICE_NODE,
@@ -1153,7 +1187,10 @@ BUILTIN_NODE_LABELS: dict[str, dict[str, str]] = {
     "safety": {"zh": "安全门控", "en": "Safety guardrails"},
     "context_assembly": {"zh": "上下文装配", "en": "Context assembly"},
     "dispatch": {"zh": "事件调度", "en": "Event dispatch"},
+    "before_stop": {"zh": "收尾验收门控", "en": "Before-stop verification gate"},
     "self_maintenance": {"zh": "自主维护", "en": "Self-maintenance"},
+    # Before-stop verification gate
+    "unclosed_contract_guard": {"zh": "未闭环技能契约守卫", "en": "Unclosed skill contract guard"},
     # Safety guardrails
     "desktop_yield": {"zh": "用户操作桌面时让出", "en": "Yield desktop to owner"},
     "approval_waiting": {"zh": "待审批提醒", "en": "Pending approval reminder"},
@@ -1283,6 +1320,7 @@ def _seed_signature() -> str:
             "ext_learning": EXT_LEARNING_NODES,
             "rule_autonomous": RULE_AUTONOMOUS_NODES,
             "ext_nextgen": EXT_NEXTGEN_NODES,
+            "ext_before_stop": EXT_BEFORE_STOP_NODES,
             "thought_momentum": THOUGHT_MOMENTUM_NODE,
             "practice_due": PRACTICE_DUE_NODE,
             "natural_voice": NATURAL_VOICE_NODE,
@@ -1378,6 +1416,8 @@ def _build_seed_template() -> Path:
             write_node_file(tmp, COMMONS_ETIQUETTE_NODE)
             for node in EXT_NEXTGEN_NODES:
                 write_node_file(tmp, node)
+            for node in EXT_BEFORE_STOP_NODES:
+                write_node_file(tmp, node)
             _run_git(tmp, "add", "nodes")
             _run_git(tmp, "commit", "-q", "-m", "agent/ghost-bot: include thought_momentum, practice_due, natural_voice, conversational_presence, action_before_reply, and commons ergonomics")
 
@@ -1441,6 +1481,8 @@ def init_tree_repo(repo_dir: Path, *, initial_branch: str = "main") -> None:
     all_nodes[COMMONS_SIDEBAR_QUIET_NODE["name"]] = deepcopy(COMMONS_SIDEBAR_QUIET_NODE)
     all_nodes[COMMONS_ETIQUETTE_NODE["name"]] = deepcopy(COMMONS_ETIQUETTE_NODE)
     for n in EXT_NEXTGEN_NODES:
+        all_nodes[n["name"]] = deepcopy(n)
+    for n in EXT_BEFORE_STOP_NODES:
         all_nodes[n["name"]] = deepcopy(n)
     for n in all_nodes.values():
         write_node_file(repo_dir, n)

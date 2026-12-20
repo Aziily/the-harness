@@ -856,6 +856,7 @@ class _LifeChatsMixin:
                 row["task_id"] = bound_task_id
             self.intentions = [*self.intentions, row][-INTENTIONS:]
             save(self.identity.directory / "intentions.json", self.intentions)
+            self._record_turn_followup_scheduled(chat)
             self.chats.record(chat, "intention", **{k: v for k, v in row.items() if k != "chat"})
             hook = self.hooks.get("intended")
             if hook:
@@ -1058,6 +1059,7 @@ class _LifeChatsMixin:
         }
         self.intentions = [*self.intentions, row][-INTENTIONS:]
         save(self.identity.directory / "intentions.json", self.intentions)
+        self._record_turn_followup_scheduled(chat)
         if attached_tb_row is not None:
             try:
                 self.task_board.upsert(
@@ -3472,6 +3474,7 @@ class _LifeChatsMixin:
                                     place=req_place, note=request.get("note") or "")
         except (ValueError, TypeError) as error:
             return {"error": str(error)}
+        self._record_turn_followup_scheduled(chat)
         return {"added": row}
 
     def _chat_folder(self, chat) -> Path | None:

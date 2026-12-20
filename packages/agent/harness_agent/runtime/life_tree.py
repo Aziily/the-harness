@@ -2080,6 +2080,351 @@ class _LifeTreeMixin:
             sess._turn_injected_nodes.update(assembled.get("nodes") or ())
         return None, assembled
 
+    def _begin_turn_contract_tracking(self, chat: str) -> None:
+        """Reset per-turn host-checked contract & follow-up tracking for `chat`."""
+        now_ts = float(self.clock()) if callable(getattr(self, "clock", None)) else time.time()
+        with self._lock:
+            store = getattr(self, "_turn_contract_state", None)
+            if not isinstance(store, dict):
+                store = {}
+                self._turn_contract_state = store
+            store[chat] = {
+                "started_ts": now_ts,
+                "invoked_skills": [],
+                "unachieved": {},
+                "holes_touched": set(),
+                "pending_receipts": [],
+                "followup_scheduled": False,
+            }
+
+    def _record_turn_followup_scheduled(self, chat: str) -> None:
+        """Mark that the current turn in `chat` scheduled an async follow-up (intention or calendar)."""
+        with self._lock:
+            store = getattr(self, "_turn_contract_state", None)
+            if isinstance(store, dict) and chat in store:
+                store[chat]["followup_scheduled"] = True
+
+    def _record_turn_skill_outcome(self, chat: str, skill: str, op: str, outcome: Any) -> None:
+        """Record host-verified skill/CDL contract status changes within the active turn of `chat`."""
+        if not isinstance(outcome, dict):
+            return
+        with self._lock:
+            store = getattr(self, "_turn_contract_state", None)
+            if not isinstance(store, dict) or chat not in store:
+                return
+            tstate = store[chat]
+            sname = str(skill or "").strip()
+            if sname and sname not in tstate["invoked_skills"]:
+                tstate["invoked_skills"].append(sname)
+            hole_id = str(outcome.get("hole_id") or "").strip()
+            if hole_id:
+                tstate["holes_touched"].add(hole_id)
+            end = str(outcome.get("end") or "").strip().lower()
+            chk = str(outcome.get("check_status") or outcome.get("status") or "").strip().lower()
+            if end == "done" and chk in ("achieved", "ok", "disputed", ""):
+                tstate["unachieved"].pop(sname, None)
+            elif op == "dispute_check" and outcome.get("ok"):
+                tstate["unachieved"].pop(sname, None)
+            elif chk == "pending" or end == "pending":
+                tstate["unachieved"].pop(sname, None)
+                tstate["pending_receipts"].append({
+                    "skill": sname,
+                    "check_id": outcome.get("check_id"),
+                    "hole_id": hole_id or None,
+                })
+            elif end == "unachieved" or chk in ("unachieved", "failed"):
+                # Do not treat an already-exhausted hole as an open unclosed contract (avoid retry loop).
+                if outcome.get("status") == "exhausted" or outcome.get("reason") == "achieve_hole_exhausted":
+                    tstate["unachieved"].pop(sname, None)
+                else:
+                    tstate["unachieved"][sname] = {
+                        "kind": "skill_check",
+                        "skill": sname,
+                        "achieves": outcome.get("achieves"),
+                        "check_status": chk or end,
+                        "check_output": str(outcome.get("check_output") or outcome.get("reason") or "")[:500],
+                        **({"hole_id": hole_id} if hole_id else {}),
+                    }
+
+    def _check_before_stop(self, chat: str, stop_ctx: dict[str, Any]) -> dict[str, Any] | None:
+        """Evaluate the Behavior Tree `before_stop` subtree right before a turn emits its final reply.
+
+        Zero-noise guarantee: returns `None` immediately (zero LLM calls, zero interruption) when
+        no guard leaf under `before_stop` blocks the close. Returns
+        `{"blocked": True, "node": ..., "reason": ..., "max_blocks": ...}` when a `block_stop`
+        leaf or deterministic verifier `skill` leaf blocks turn close."""
+        from harness_agent.tree.reactions import (
+            DEFAULT_BEFORE_STOP_MAX_BLOCKS,
+            FAILURE,
+            MAX_BEFORE_STOP_BLOCKS,
+            SUCCESS,
+        )
+
+        if self.tree.node("before_stop") is None:
+            return None
+
+        ctx = stop_ctx if isinstance(stop_ctx, dict) else {}
+        with self._lock:
+            store = getattr(self, "_turn_contract_state", None)
+            raw_tstate = store.get(chat) if isinstance(store, dict) else None
+            tstate = {
+                "started_ts": float((raw_tstate or {}).get("started_ts") or ctx.get("turn_started_ts") or 0.0),
+                "invoked_skills": list((raw_tstate or {}).get("invoked_skills") or ()),
+                "unachieved": dict((raw_tstate or {}).get("unachieved") or {}),
+                "holes_touched": set((raw_tstate or {}).get("holes_touched") or ()),
+                "pending_receipts": list((raw_tstate or {}).get("pending_receipts") or ()),
+                "followup_scheduled": bool((raw_tstate or {}).get("followup_scheduled")),
+            }
+            active_holes_snap = [
+                dict(h) for h in (getattr(self, "_active_holes", None) or {}).values()
+                if isinstance(h, dict) and h.get("chat") == chat
+            ]
+            pending_checks_snap = [
+                dict(p) for p in (getattr(self, "_pending_checks", None) or ())
+                if isinstance(p, dict) and p.get("chat") == chat
+            ]
+
+        started_ts = tstate["started_ts"]
+        touched_holes = tstate["holes_touched"]
+        open_holes: list[dict[str, Any]] = []
+        unclosed: list[dict[str, Any]] = []
+        pending_receipts: list[dict[str, Any]] = list(tstate["pending_receipts"])
+        seen_unclosed_keys: set[tuple[str, str]] = set()
+
+        for h in active_holes_snap:
+            hid = str(h.get("hole_id") or "")
+            created = float(h.get("created_at") or 0.0)
+            in_turn = (hid in touched_holes) or (started_ts > 0.0 and created >= started_ts - 0.5)
+            if not in_turn:
+                continue
+            status = str(h.get("status") or "open").strip().lower()
+            if status == "open":
+                rec = {
+                    "kind": "achieve_hole",
+                    "hole_id": hid,
+                    "skill": str(h.get("parent_skill") or ""),
+                    "goal": str(h.get("goal") or ""),
+                    "achieves": h.get("parent_achieves"),
+                    "attempts": int(h.get("attempts") or 0),
+                    "max_attempts": int(h.get("max_attempts") or 3),
+                    "last_check_output": str(h.get("last_check_output") or "")[:500],
+                }
+                open_holes.append(rec)
+                key = (rec["skill"], hid)
+                if key not in seen_unclosed_keys:
+                    seen_unclosed_keys.add(key)
+                    unclosed.append(rec)
+            elif status == "pending_receipt":
+                pending_receipts.append({
+                    "skill": str(h.get("parent_skill") or ""),
+                    "hole_id": hid,
+                    "check_id": h.get("pending_check_id"),
+                })
+
+        for rec in tstate["unachieved"].values():
+            key = (str(rec.get("skill") or ""), str(rec.get("hole_id") or ""))
+            if key not in seen_unclosed_keys:
+                seen_unclosed_keys.add(key)
+                unclosed.append(dict(rec))
+
+        for p in pending_checks_snap:
+            created = float(p.get("created_at") or 0.0)
+            if started_ts > 0.0 and created >= started_ts - 0.5:
+                cid = p.get("check_id")
+                if not any(pr.get("check_id") == cid for pr in pending_receipts):
+                    pending_receipts.append({
+                        "skill": str(p.get("skill") or ""),
+                        "check_id": cid,
+                        "hole_id": p.get("hole_id"),
+                    })
+
+        stop_block_count = int(ctx.get("stop_block_count") or 0)
+        tool_calls = list(ctx.get("tool_calls_in_turn") or ())
+        skills_invoked = list(dict.fromkeys([*tstate["invoked_skills"], *(ctx.get("skills_invoked_in_turn") or ())]))
+        followup_scheduled = bool(tstate["followup_scheduled"] or ctx.get("followup_scheduled_in_turn"))
+        last_msg = str(ctx.get("last_assistant_message") or "")
+        turn_level = str(ctx.get("turn_level") or self.levels.get(chat, "own"))
+        turn_whose = str(ctx.get("turn_whose") or turn_level)
+        job_kind = str(ctx.get("job_kind") or "owner")
+
+        meta = self.chats.meta(chat) if hasattr(self, "chats") else {}
+        bound_place = meta.get("place") if isinstance(meta, dict) else None
+        action_desc = {
+            "name": "before_stop",
+            "verb": "before_stop",
+            "chat": chat,
+            "place": bound_place,
+            "others": self._is_shared_chat(chat),
+            "args": {
+                "stop_block_count": stop_block_count,
+                "turn_level": turn_level,
+                "job_kind": job_kind,
+            },
+        }
+        base_view = self._view(chat=chat, action=action_desc)
+        facts = dict(base_view.get("facts") or {})
+        facts.update({
+            "last_assistant_message": last_msg,
+            "stop_block_count": stop_block_count,
+            "stop_hook_active": stop_block_count > 0,
+            "turn_level": turn_level,
+            "turn_whose": turn_whose,
+            "job_kind": job_kind,
+            "tool_calls_in_turn": tool_calls,
+            "tool_calls_count": len(tool_calls),
+            "skills_invoked_in_turn": skills_invoked,
+            "unclosed_contracts": unclosed,
+            "unclosed_contract_count": len(unclosed),
+            "turn_has_unclosed_contract": len(unclosed) > 0,
+            "open_active_holes": open_holes,
+            "open_active_holes_count": len(open_holes),
+            "pending_receipts_in_turn": pending_receipts,
+            "turn_has_pending_receipt": len(pending_receipts) > 0,
+            "turn_has_scheduled_followup": followup_scheduled,
+        })
+        view = {**base_view, "facts": facts, "action": action_desc}
+
+        block_hit: dict[str, Any] = {}
+
+        def _accept_guard(node: dict[str, Any]) -> bool:
+            do = node.get("do")
+            return isinstance(do, dict) and any(k in do for k in ("block_stop", "skill", "nothing"))
+
+        def _format_unclosed_details() -> str:
+            lines: list[str] = []
+            for item in unclosed[:5]:
+                sk = str(item.get("skill") or "skill")
+                goal = str(item.get("goal") or item.get("achieves") or "").strip()
+                hid = str(item.get("hole_id") or "").strip()
+                out = str(item.get("last_check_output") or item.get("check_output") or "").strip()
+                head = f"- {sk}" + (f" ({goal})" if goal else "") + (f" [hole_id={hid}]" if hid else "")
+                if out:
+                    head += f": {out[:240]}"
+                lines.append(head)
+            return "\n".join(lines)
+
+        def _exec_guard(node: dict[str, Any], tick_view: dict[str, Any]) -> str:
+            do = node.get("do") if isinstance(node.get("do"), dict) else {}
+            if "nothing" in do:
+                return SUCCESS
+            if "block_stop" in do:
+                bs = do["block_stop"]
+                raw_reason = ""
+                raw_detail = ""
+                max_b = DEFAULT_BEFORE_STOP_MAX_BLOCKS
+                if isinstance(bs, dict):
+                    raw_reason = str(bs.get("reason") or "").strip()
+                    raw_detail = str(bs.get("detail") or "").strip()
+                    if bs.get("max_blocks") is not None:
+                        try:
+                            max_b = min(MAX_BEFORE_STOP_BLOCKS, max(1, int(bs["max_blocks"])))
+                        except (TypeError, ValueError):
+                            max_b = DEFAULT_BEFORE_STOP_MAX_BLOCKS
+                elif isinstance(bs, str):
+                    raw_reason = bs.strip()
+                reason_text = raw_reason or str(node.get("about") or node.get("name") or "turn closing check failed")
+                if raw_detail:
+                    reason_text = f"{reason_text}\n{raw_detail}"
+                if unclosed and (node.get("name") == "unclosed_contract_guard" or "unclosed" in reason_text.lower()):
+                    details = _format_unclosed_details()
+                    if details:
+                        reason_text = f"{reason_text}\n{details}"
+                block_hit.clear()
+                block_hit.update({
+                    "blocked": True,
+                    "node": str(node.get("name") or "before_stop"),
+                    "reason": reason_text,
+                    "max_blocks": max_b,
+                })
+                return SUCCESS
+            if "skill" in do:
+                skill_name = str(do.get("skill") or "").strip()
+                if not skill_name:
+                    return FAILURE
+                leaf_args = dict(do.get("args") or {}) if isinstance(do.get("args"), dict) else {}
+                skill_args = {
+                    **leaf_args,
+                    "last_assistant_message": last_msg,
+                    "stop_block_count": stop_block_count,
+                    "turn_level": turn_level,
+                    "job_kind": job_kind,
+                    "tool_calls_in_turn": tool_calls,
+                    "unclosed_contracts": unclosed,
+                    "turn_has_scheduled_followup": followup_scheduled,
+                }
+                skill_event = {
+                    "kind": "turn.before_stop",
+                    "scope": "internal",
+                    "chat": chat,
+                    "place": bound_place,
+                    "own": True,
+                    "data": {
+                        "stop_block_count": stop_block_count,
+                        "turn_level": turn_level,
+                        "last_assistant_message": last_msg[:2000],
+                    },
+                }
+                res = self.run_skill(
+                    chat,
+                    skill_name,
+                    skill_args,
+                    skill_event,
+                    {"node": node["name"], "manual": False, "_suppress_fail_wake": True, "_before_stop": True},
+                )
+                if not isinstance(res, dict):
+                    return FAILURE
+                parsed: dict[str, Any] | None = None
+                raw_res = res.get("result")
+                if isinstance(raw_res, dict):
+                    parsed = raw_res
+                elif isinstance(raw_res, str) and raw_res.strip().startswith("{"):
+                    try:
+                        cand = json.loads(raw_res.strip())
+                        if isinstance(cand, dict):
+                            parsed = cand
+                    except Exception:
+                        parsed = None
+                should_block = bool(
+                    res.get("block_stop") is True
+                    or (parsed is not None and parsed.get("block_stop") is True)
+                    or res.get("end") in ("unachieved", "failed")
+                    or res.get("check_status") in ("unachieved", "failed")
+                )
+                if not should_block:
+                    return FAILURE
+                diag = (
+                    str((parsed or {}).get("reason") or "").strip()
+                    or str(res.get("reason") or "").strip()
+                    or str(res.get("check_output") or "").strip()
+                    or str(node.get("about") or f"before_stop skill {skill_name} blocked turn close")
+                )
+                max_b = DEFAULT_BEFORE_STOP_MAX_BLOCKS
+                raw_mb = (parsed or {}).get("max_blocks") if parsed is not None else res.get("max_blocks")
+                if raw_mb is not None:
+                    try:
+                        max_b = min(MAX_BEFORE_STOP_BLOCKS, max(1, int(raw_mb)))
+                    except (TypeError, ValueError):
+                        max_b = DEFAULT_BEFORE_STOP_MAX_BLOCKS
+                block_hit.clear()
+                block_hit.update({
+                    "blocked": True,
+                    "node": str(node.get("name") or skill_name),
+                    "skill": skill_name,
+                    "reason": diag,
+                    "max_blocks": max_b,
+                })
+                return SUCCESS
+            return FAILURE
+
+        self.tree.tick(
+            view,
+            root_name="before_stop",
+            executor=_exec_guard,
+            accept=_accept_guard,
+            record_use=True,
+        )
+        return dict(block_hit) if block_hit.get("blocked") else None
+
     def rollback_consolidation_batch(
         self,
         batch_id: str,
