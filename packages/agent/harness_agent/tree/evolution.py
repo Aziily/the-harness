@@ -27,6 +27,11 @@ from harness_agent.tree.reactions import (
     holds,
 )
 
+# Shared minimal system prompt for all stateless blank-model maintenance/settlement/split calls.
+# Keeping it purely an output-format directive avoids competing with coding-agent ACP backends'
+# own system prompts (which can misclassify roleplay "engine" prompts as prompt injection).
+BLANK_MODEL_SYSTEM_PROMPT: str = "Return ONLY one compact JSON object."
+
 # Non-generalizable one-off instance keys barred from solidified / split predicates.
 NON_GENERALIZABLE_KEYS: frozenset[str] = frozenset({
     "id",
@@ -1343,15 +1348,32 @@ def build_blank_maintenance_prompt(
     if not mod_sels:
         mod_sels = [{"name": "paced_own", "parent": "awake_own", "selection": "modulated"}]
     primary_mod = str(mod_sels[0].get("name") or "paced_own")
-    skills_view = list(available_skills or ())
+    skills_view = _clip_for_prompt(list(available_skills or ()))
     skills_line = (
         f"Available reversible executable skills: {json.dumps(skills_view, ensure_ascii=False)}\n"
         if skills_view
         else "Available reversible executable skills: [] (only use `do: {'skill': ...}` when a matching skill is listed)\n"
     )
+    compact_soft: list[dict[str, Any]] = []
+    omitted_soft = 0
+    for node in existing_soft_nodes or ():
+        if not isinstance(node, dict) or not node.get("name"):
+            continue
+        if len(compact_soft) >= _SETTLEMENT_MAX_LEAVES:
+            omitted_soft += 1
+            continue
+        compact_soft.append({
+            "name": str(node["name"]),
+            "parent": node.get("parent"),
+            "when": _clip_for_prompt(node.get("when")),
+            "do": _do_kind(node.get("do")),
+        })
+    omitted_line = f" (+{omitted_soft} more not shown)" if omitted_soft else ""
+    clipped_episodes = _clip_for_prompt(list(settled_episodes or ()))
     return (
-        "You are an objective Behavior Tree evolution engine.\n"
-        "Inspect the resident's settled episodes and current soft tree topology below.\n"
+        "Stateless JSON classification task. Use ONLY the JSON data embedded in this message\n"
+        "(do not inspect local files or run tools) and return ONLY one compact JSON object.\n"
+        "Given the settled wakeup records and current soft Behavior Tree nodes below:\n"
         "1. Classify the most recent settled wakeup with `wake_verdict`:\n"
         "  - 'valuable': real substantive progress, novel problem solved, reusable reversible skill workflow, or a concrete exploration thread worth pursuing.\n"
         "  - 'wasted': no-op/silent wake on routine noise, ignored outreach, redundant repeat, or something a 0-LLM reflex can absorb.\n"
@@ -1389,8 +1411,8 @@ def build_blank_maintenance_prompt(
         "  - Do NOT duplicate existing soft nodes.\n"
         f"Modulated competition selectors: {json.dumps(mod_sels, ensure_ascii=False)}\n"
         f"{skills_line}"
-        f"Existing soft nodes: {json.dumps(existing_soft_nodes, ensure_ascii=False)}\n"
-        f"Settled episodes (newest first): {json.dumps(settled_episodes, ensure_ascii=False)}\n"
+        f"Existing soft nodes{omitted_line}: {json.dumps(compact_soft, ensure_ascii=False)}\n"
+        f"Settled episodes (newest first): {json.dumps(clipped_episodes, ensure_ascii=False)}\n"
         "Return ONLY one compact JSON object, e.g.:\n"
         '{"wake_verdict":"wasted","target_branch":"unhandled_world","action":"solidify_reflex","node_name":"...","parent":"awake_own","when":{"event":"..."},"do":{"body":{"mood":"calm","activity":"watching","gesture":"nod","note":"..."}},"about":"..."}\n'
         'or {"wake_verdict":"context_gap","target_branch":"unhandled_world","action":"solidify_inject","node_name":"...","parent":"context_assembly","when":{"event":"..."},"do":{"inject":{"text":"..."}},"about":"..."}\n'
@@ -1414,11 +1436,12 @@ def build_split_counterexample_prompt(
         "about": original_node.get("about"),
     }
     return (
-        "You are an objective, persona-free Behavior Tree maintenance pass.\n"
-        "A solidified 0-LLM leaf succeeded on the positive event but failed on the counterexample event.\n"
-        f"Existing leaf JSON: {json.dumps(node_view, ensure_ascii=False)}\n"
-        f"Positive event: {json.dumps(positive_event, ensure_ascii=False)}\n"
-        f"Counterexample event: {json.dumps(counterexample_event, ensure_ascii=False)}\n"
+        "Stateless JSON predicate task. Use ONLY the JSON records embedded in this message\n"
+        "(do not inspect local files or run tools) and return ONLY one compact JSON object.\n"
+        "A 0-LLM rule matched the positive event and misclassified the counterexample event.\n"
+        f"Existing leaf JSON: {json.dumps(_clip_for_prompt(node_view), ensure_ascii=False)}\n"
+        f"Positive event: {json.dumps(_clip_for_prompt(positive_event), ensure_ascii=False)}\n"
+        f"Counterexample event: {json.dumps(_clip_for_prompt(counterexample_event), ensure_ascii=False)}\n"
         'Return ONLY a compact JSON object with key "discriminating_when" using a valid generalizable\n'
         "Format-8 condition (NO IDs, timestamps, UUIDs, SHAs, or absolute paths) that matches the\n"
         'counterexample event and does NOT match the positive event. Example:\n'
@@ -1511,8 +1534,9 @@ def build_blank_settlement_prompt(
         })
     omitted_line = f" (+{omitted} more not shown)" if omitted else ""
     return (
-        "You are an objective settlement pass over a Behavior Tree. You have no persona and no\n"
-        "conversation history. For each settled wake below you are given exactly three things:\n"
+        "Stateless JSON settlement task. Use ONLY the JSON records embedded in this message\n"
+        "(do not inspect local files or run tools) and return ONLY one compact JSON object.\n"
+        "For each settled wake below you are given exactly three things:\n"
         "x = the event that triggered the wake, a = the action verbs the wake performed,\n"
         "tau = the world consequences recorded after it. Judge from these alone.\n"
         "1. gain (0 or 1). Output 1 only when tau shows an objective consequence of the actions in a:\n"

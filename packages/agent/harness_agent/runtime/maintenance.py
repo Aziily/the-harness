@@ -30,6 +30,7 @@ from harness_agent.memory.experience import classify_action_signal
 from harness_agent.memory.state import read as read_json_file, save as save_json_file
 from harness_agent.tree.dynamics import DEFAULT_TARGET_WAKE_RATE
 from harness_agent.tree.evolution import (
+    BLANK_MODEL_SYSTEM_PROMPT,
     SolidifyResult,
     SplitResult,
     build_blank_maintenance_prompt,
@@ -4139,17 +4140,22 @@ class MaintenanceEngine:
                 event=evo_event,
                 job_kind="maintenance",
             )
+            bt_extra = "\n\n".join(
+                str(p) for p in (
+                    *(evo_ctx.get("provider_blocks") or ()),
+                    evo_ctx.get("bt_rendered") or "",
+                )
+                if str(p).strip()
+            )
+            rendered_prompt = f"{task_prompt}\n\n{bt_extra}" if bt_extra else task_prompt
             req = {
                 "event": evo_event,
                 "has_cognitive_context": bool(evo_ctx.get("has_cognitive_context", False)),
                 "blank_mode": bool(evo_ctx.get("blank_mode", False)),
                 "context_nodes": list(evo_ctx.get("nodes") or ()),
                 "slices": evo_ctx.get("slices") or [],
-                "system_prompt": (
-                    "You are an objective Behavior Tree evolution engine. "
-                    "Return ONLY one compact JSON object."
-                ),
-                "prompt": evo_ctx.get("full_rendered") or task_prompt,
+                "system_prompt": BLANK_MODEL_SYSTEM_PROMPT,
+                "prompt": rendered_prompt,
             }
             reply = self._invoke_blank_model(req, blank_runner=blank_runner, llm_fn=llm_fn)
             parsed = extract_json_object(reply)
@@ -5088,7 +5094,7 @@ class MaintenanceEngine:
         )
         try:
             reply = self._invoke_blank_model(
-                {"system_prompt": "Return ONLY one compact JSON object.", "prompt": prompt},
+                {"system_prompt": BLANK_MODEL_SYSTEM_PROMPT, "prompt": prompt},
                 blank_runner=blank_runner,
                 llm_fn=llm_fn,
             )
@@ -5654,17 +5660,22 @@ class MaintenanceEngine:
         assembled_ctx_nodes = list(evo_ctx.get("nodes") or ())
 
         self._bump_evolution_stat("blank_maintenance_runs", 1)
+        bt_extra = "\n\n".join(
+            str(p) for p in (
+                *(evo_ctx.get("provider_blocks") or ()),
+                evo_ctx.get("bt_rendered") or "",
+            )
+            if str(p).strip()
+        )
+        rendered_prompt = f"{prompt}\n\n{bt_extra}" if bt_extra else prompt
         evo_request = {
             "event": evo_event,
             "has_cognitive_context": has_cog,
             "blank_mode": bool(evo_ctx.get("blank_mode", False)),
             "context_nodes": assembled_ctx_nodes,
             "slices": evo_ctx.get("slices") or [],
-            "system_prompt": (
-                "You are an objective Behavior Tree evolution engine. "
-                "Return ONLY one compact JSON object."
-            ),
-            "prompt": evo_ctx.get("full_rendered") or prompt,
+            "system_prompt": BLANK_MODEL_SYSTEM_PROMPT,
+            "prompt": rendered_prompt,
         }
         reply_text = ""
         eff_llm = llm_fn if llm_fn is not None else blank_llm_fn

@@ -833,6 +833,118 @@ class TestOneShotSolidifyAndBlankMaintenance(unittest.TestCase):
         self.assertEqual(t_pos.primary["node"], "quiet_ci_notice")
         self.assertEqual(t_ce.primary["node"], r_bs.exception_node_name)
 
+    def test_08_blank_prompts_avoid_role_hijack_duplicate_outline_and_3600_char_truncation(self) -> None:
+        from harness_agent.tree.evolution import (
+            build_blank_maintenance_prompt,
+            build_blank_settlement_prompt,
+            build_split_counterexample_prompt,
+        )
+
+        # 1. All three blank-model prompt builders use neutral stateless JSON framing
+        #    (no role-hijack wording that triggers coding-agent ACP prompt-injection refusals).
+        p_maint = build_blank_maintenance_prompt(
+            [{"episode_id": 1, "branch": "unhandled_world", "trigger_kind": "world.ping", "trigger_data": {"topic": "tail_marker_991"}}],
+            [{"name": f"soft_leaf_{i}", "parent": "awake_own", "when": {"event": f"world.ev_{i}"}, "do": {"nothing": True}} for i in range(25)],
+        )
+        p_split = build_split_counterexample_prompt(
+            {"name": "quiet_ci", "parent": "awake_own", "when": {"event": "ci.notice"}, "do": {"nothing": True}},
+            {"kind": "ci.notice", "data": {"branch": "dev"}},
+            {"kind": "ci.notice", "data": {"branch": "release"}},
+        )
+        p_settle = build_blank_settlement_prompt(
+            [{"episode_id": 1, "branch": "unhandled_world", "trigger_event": {"kind": "world.ping"}, "verbs": [], "consequences": {}}],
+            [],
+        )
+        for label, text in (("maintenance", p_maint), ("split", p_split), ("settlement", p_settle)):
+            low = text.lower()
+            self.assertNotIn("you are an objective behavior tree evolution engine", low, f"{label} prompt must not use role-hijack opening")
+            self.assertNotIn("inspect the resident", low, f"{label} prompt must not reference 'resident'")
+            self.assertIn("json", low)
+
+        # 2. End-to-end maintain_from_settled_episodes with many soft nodes:
+        #    - system_prompt is minimal ("Return ONLY one compact JSON object.")
+        #    - prompt does NOT start with a raw `[tree_outline]` JSON wall
+        #    - prompt does NOT silently truncate settled episodes or trailing JSON examples at 3600 chars
+        life, _ident, clock, _stub = self._make_life("prompt_parity_agent")
+        for i in range(18):
+            life.tree.add(
+                f"custom_soft_leaf_{i:02d}",
+                {"event": f"world.custom_{i:02d}", "match": {"kind": f"k_{i:02d}"}},
+                {"nothing": True},
+                parent="awake_own",
+                about=f"Custom soft leaf number {i:02d} with extra descriptive context to test prompt length",
+                authority="own",
+            )
+        life.maintenance.record_settled_episode(
+            chat=MAIN,
+            branch="unhandled_world",
+            trigger_event={
+                "kind": "world.changed",
+                "place": "commons",
+                "scope": "world",
+                "own": False,
+                "data": {"topic": "UNIQUE_TAIL_EPISODE_MARKER_7742"},
+            },
+            verbs=[],
+            was_silent=True,
+            has_substantive_work=False,
+            now=clock(),
+        )
+        captured: list[dict] = []
+
+        def _capture_maint(req: dict) -> str:
+            captured.append(dict(req))
+            return json.dumps({
+                "wake_verdict": "wasted",
+                "target_branch": "unhandled_world",
+                "action": "none",
+                "reason": "captured",
+            })
+
+        life.maintenance.maintain_from_settled_episodes(blank_runner=_capture_maint)
+        self.assertEqual(len(captured), 1)
+        req = captured[0]
+        self.assertEqual(req["system_prompt"], "Return ONLY one compact JSON object.")
+        self.assertFalse(
+            req["prompt"].lstrip().startswith("[tree_outline]"),
+            f"maintenance prompt must lead with task instruction, not raw [tree_outline]: {req['prompt'][:160]!r}",
+        )
+        self.assertIn("UNIQUE_TAIL_EPISODE_MARKER_7742", req["prompt"], "settled episode was truncated out of prompt")
+        self.assertIn('"action":"none"', req["prompt"], "trailing JSON schema example was truncated out of prompt")
+        self.assertFalse(req["has_cognitive_context"])
+
+        # 3. End-to-end split_on_counterexample also uses minimal system_prompt and leads with task instruction.
+        self.assertTrue(
+            life.maintenance.solidify_one_shot(
+                node_name="quiet_split_check",
+                when={"event": "ci.check"},
+                do={"nothing": True},
+                about="Quiet CI check",
+            ).ok
+        )
+        split_captured: list[dict] = []
+
+        def _capture_split(req: dict) -> str:
+            split_captured.append(dict(req))
+            return json.dumps({"discriminating_when": {"event": "ci.check", "match": {"env": "prod"}}})
+
+        r_sp = life.maintenance.split_on_counterexample(
+            leaf_name="quiet_split_check",
+            positive_event={"kind": "ci.check", "place": "repo", "scope": "world", "data": {"env": "dev"}},
+            counterexample_event={"kind": "ci.check", "place": "repo", "scope": "world", "data": {"env": "prod"}},
+            use_blank_wake=True,
+            blank_runner=_capture_split,
+        )
+        self.assertTrue(r_sp.ok, f"expected split ok, got {r_sp}")
+        self.assertEqual(len(split_captured), 1)
+        self.assertEqual(split_captured[0]["system_prompt"], "Return ONLY one compact JSON object.")
+        self.assertFalse(split_captured[0]["prompt"].lstrip().startswith("[tree_outline]"))
+        self.assertIn("discriminating_when", split_captured[0]["prompt"])
+
+        # 4. Direct build_blank_maintenance_context() without task_prompt still includes tree_outline slice.
+        bare_ctx = life.build_blank_maintenance_context()
+        self.assertTrue(any(s.get("label") == "tree_outline" for s in bare_ctx.get("slices") or ()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1329,6 +1329,20 @@ class _LifeContextMixin:
         ev_data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
         slices: list[dict] = []
 
+        prompt_text = str(task_prompt or ev_data.get("task_prompt") or ev.get("text") or "").strip()
+        if prompt_text:
+            # Self-contained stateless maintenance/split prompts already embed the clipped soft
+            # nodes and episode payloads. Avoid prepending a redundant 4.8 KB raw `[tree_outline]`
+            # JSON wall ahead of task instructions (which causes coding-agent ACP backends to
+            # misclassify the message as prompt injection) and never truncate settled episodes or
+            # trailing JSON examples at 3,600 chars.
+            slices.append({
+                "source": "evolution",
+                "label": "maintenance_task",
+                "content": prompt_text[:24000],
+            })
+            return slices
+
         all_nodes = [n for n in (self.tree.data.get("nodes") or ()) if isinstance(n, dict)]
         modulated_selectors: list[dict] = []
         for n in all_nodes:
@@ -1438,13 +1452,6 @@ class _LifeContextMixin:
                 "content": json.dumps(ep_rows, ensure_ascii=False)[:2200],
             })
 
-        prompt_text = str(task_prompt or ev_data.get("task_prompt") or ev.get("text") or "").strip()
-        if prompt_text:
-            slices.append({
-                "source": "evolution",
-                "label": "maintenance_task",
-                "content": prompt_text[:3600],
-            })
         return slices
 
     def build_blank_maintenance_context(
@@ -2000,6 +2007,7 @@ class _LifeContextMixin:
         return {
             **assembled,
             "provider_blocks": provider_blocks,
+            "bt_rendered": bt_rendered,
             "slices": evo_slices,
             "rendered": rendered,
             "full_rendered": "\n\n".join(full_parts),
