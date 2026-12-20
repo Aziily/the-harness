@@ -182,9 +182,14 @@ def _expand_posix_entry(raw: str, home: Path | None = None) -> str:
     return entry
 
 
+def _clean_windows_path_entry(folder: str) -> str:
+    """Strip whitespace and surrounding/unpaired quotes so `;`-splitting never leaves an unclosed `"`."""
+    return str(folder or "").strip().strip('"').strip()
+
+
 def _win_norm(folder: str) -> str:
     """Normalize a Windows PATH entry for case- and slash-insensitive deduplication on any OS."""
-    cleaned = folder.strip().strip('"')
+    cleaned = _clean_windows_path_entry(folder)
     return ntpath.normpath(cleaned).lower() if cleaned else ""
 
 
@@ -464,13 +469,13 @@ def windows_registry_path(winreg_mod=None) -> list[str]:
         except OSError:
             continue
         for raw in str(value or "").split(";"):
-            part = raw.strip()
+            part = _clean_windows_path_entry(raw)
             if not part:
                 continue
             try:
-                expanded = str(expand(part)).strip()
+                expanded = _clean_windows_path_entry(str(expand(part)))
             except OSError:
-                expanded = ntpath.expandvars(part).strip()
+                expanded = _clean_windows_path_entry(ntpath.expandvars(part))
             if not expanded:
                 continue
             norm = _win_norm(expanded)
@@ -533,7 +538,7 @@ def merge_windows_path(
 
     def add_all(items) -> None:
         for raw in items:
-            text = str(raw or "").strip()
+            text = _clean_windows_path_entry(raw)
             if not text:
                 continue
             norm = _win_norm(text)

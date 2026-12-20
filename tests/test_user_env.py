@@ -412,6 +412,52 @@ class WindowsRegistryUnificationTests(unittest.TestCase):
                 r"C:\Users\alice\.local\bin;C:\Users\alice\AppData\Roaming\npm",
             )
 
+    def test_windows_path_strips_quotes_without_leaving_unclosed_quote(self):
+        fake_reg = self._fake_winreg(
+            r'C:\Tools;"%JAVA_HOME%\bin;%JAVA_HOME%\jre\bin;";'
+            r'"C:\Program Files\Git\cmd";C:\WINDOWS\System32\WindowsPowerShell\v1.0\\',
+            r' "C:\Users\alice\.local\bin" ;";"',
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"JAVA_HOME": r"C:\Java\jdk"},
+            clear=False,
+        ):
+            reg_entries = user_env.windows_registry_path(winreg_mod=fake_reg)
+            self.assertEqual(
+                reg_entries,
+                [
+                    r"C:\Tools",
+                    r"C:\Java\jdk\bin",
+                    r"C:\Java\jdk\jre\bin",
+                    r"C:\Program Files\Git\cmd",
+                    r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\\",
+                    r"C:\Users\alice\.local\bin",
+                ],
+            )
+            current = (
+                r'C:\Tools;"C:\Java\jdk\bin;'
+                r'C:\Java\jdk\jre\bin;";'
+                r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\\"
+            )
+            merged = user_env.merge_windows_path(
+                current,
+                winreg_mod=fake_reg,
+                isdir=lambda _p: False,
+            )
+            self.assertNotIn('"', merged)
+            self.assertEqual(
+                merged.split(";"),
+                [
+                    r"C:\Tools",
+                    r"C:\Java\jdk\bin",
+                    r"C:\Java\jdk\jre\bin",
+                    r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\\",
+                    r"C:\Program Files\Git\cmd",
+                    r"C:\Users\alice\.local\bin",
+                ],
+            )
+
     def test_app_terminal_and_shell_delegate_to_user_env_ssot(self):
         from harness_app import shell, terminal
 
