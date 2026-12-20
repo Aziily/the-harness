@@ -991,7 +991,8 @@ button.sb:hover, button.sb[aria-expanded="true"] { color: var(--ar-fg); backgrou
 .dlg .kept .kh { display: flex; align-items: baseline; gap: 10px; font: 500 12px var(--ar-mono); color: var(--ar-dim); }
 .dlg .kept .kh button { margin-left: auto; font: 400 12px var(--ar-body); color: var(--ar-muted); text-decoration: underline; }
 /* once a source is kept, the other sources step back: its model and effort are what is left to choose */
-.dlg.is-kept .opt[data-i]:not(.on), .dlg.is-kept .opt-extra, .dlg.is-kept .note { display: none; }
+.dlg.is-kept .opt[data-i]:not(.on), .dlg.is-kept .opt-extra, .dlg.is-kept .opt-default, .dlg.is-kept .note { display: none; }
+.dlg .opt-default { margin: 10px 0 2px; font-size: 13px; }
 .dlg .kept label { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 13px; min-width: 0; }
 .dlg .kept label > span { min-width: 78px; width: 78px; flex: none; color: var(--ar-muted); }
 .dlg .kept .select-btn, .dlg .kept .mcb-in { background: var(--ar-bg); height: 34px; border-radius: var(--r-sm, 6px); font-size: 13px; }

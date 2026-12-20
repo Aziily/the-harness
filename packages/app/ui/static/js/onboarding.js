@@ -88,7 +88,7 @@ function options(f) {
     return { all, start: usable ? 0 : all.length - 1 }
 }
 
-export async function modelDialog(app, { first = false, provider: wantProvider = '', model: wantModel = '', after } = {}) {
+export async function modelDialog(app, { first = false, setDefault = first, provider: wantProvider = '', model: wantModel = '', after } = {}) {
     const f = (await found()) || { agents: [], keys: [], local: [], elsewhere: [], providers: [] }
     const providers = f.providers || []
     const { all: opts, start: defaultStart } = options(f)
@@ -106,9 +106,11 @@ export async function modelDialog(app, { first = false, provider: wantProvider =
         }
     }
     const question = tt('模型来源', 'Model source')
+    const showDefaultToggle = !first && !setDefault
     const d = dialog(`${first ? steps(NAMES(), 0) : ''}<h5>${question}</h5>
 <div role="radiogroup" aria-label="${esc(question)}">${opts.map((o, i) => `<button type="button" class="opt${i === start ? ' on' : ''}" role="radio" aria-checked="${i === start}" tabindex="${i === start ? 0 : -1}"${i === start ? ' autofocus' : ''} data-i="${i}"><b>${esc(o.title)}</b>${o.note ? `<small>${esc(o.note)}</small>` : ''}</button>`).join('')}</div>
 <div class="opt-extra"></div>
+${showDefaultToggle ? `<label class="check opt-default"><input type="checkbox" data-set-default><span>${tt('同时设为全局默认模型', 'Also set as global default model')}</span></label>` : ''}
 <div class="kept" hidden></div>
 
 ${first && (f.elsewhere || []).length ? `<button type="button" class="imp" data-import>${tt(`检测到本机已有 ${KIND[f.elsewhere[0]] || f.elsewhere[0]} 身份 · 导入`, `Found local ${KIND[f.elsewhere[0]] || f.elsewhere[0]} agent · Import`)}</button>` : ''}
@@ -121,6 +123,8 @@ ${first && (f.elsewhere || []).length ? `<button type="button" class="imp" data-
     let keptCb = null
     let lastCatalog = { provider: '', models: [] }
     const extra = d.querySelector('.opt-extra')
+    const defaultCb = d.querySelector('[data-set-default]')
+    const wantsDefault = () => (!!setDefault || !!(defaultCb && defaultCb.checked))
     const btn = d.querySelector('[data-try]'), res = d.querySelector('.res'), later = d.querySelector('[data-later]'), cancel = d.querySelector('[data-cancel]')
     const keptBox = d.querySelector('.kept')
     const cleanupExtra = () => {
@@ -142,15 +146,21 @@ ${first && (f.elsewhere || []).length ? `<button type="button" class="imp" data-
     }
     // The source answered and one of its models is kept: which model, and how hard it thinks.
     // Both ACP agents and API providers get a live searchable model selector + themed effort menu.
-    const kept = async (entry) => {
+    const kept = async (entry, asDefault = true) => {
         const source = entry.source || models.sourceLabel(entry), agent = models.isAgent(entry)
+        let activeAsDefault = asDefault
         const switchToModel = async (targetModel, prevModel, onFail) => {
             if (!targetModel || targetModel === prevModel) return
             res.innerHTML = `<span class="spin"></span>${tt('正在测试连接…', 'Testing connection…')}`
-            const r = await post('/api/app/onboard', { provider: entry.provider, model: targetModel, base_url: entry.base_url || null })
+            const r = await post('/api/app/onboard', { provider: entry.provider, model: targetModel, base_url: entry.base_url || null, set_default: activeAsDefault })
             if (r.ok && r.data && r.data.ok) {
-                res.innerHTML = `<span class="c-done">✓ ${tt(`${models.modelLabel(r.data)} 连接成功 · ${r.data.seconds} 秒 · 已保存`, `${models.modelLabel(r.data)} connected · ${r.data.seconds} s · saved`)}</span>`
-                await post('/api/app/settings', { model: { reasoning_effort: 'default' } })
+                activeAsDefault = r.data.default_updated !== false
+                res.innerHTML = `<span class="c-done">✓ ${activeAsDefault
+                    ? tt(`${models.modelLabel(r.data)} 连接成功 · ${r.data.seconds} 秒 · 已保存`, `${models.modelLabel(r.data)} connected · ${r.data.seconds} s · saved`)
+                    : tt(`${models.modelLabel(r.data)} 连接成功 · ${r.data.seconds} 秒 · 已保存（默认模型未更改）`, `${models.modelLabel(r.data)} connected · ${r.data.seconds} s · saved (default model unchanged)`)}</span>`
+                if (activeAsDefault) {
+                    await post('/api/app/settings', { model: { reasoning_effort: 'default' } })
+                }
                 const cached = lastCatalog.provider === r.data.provider ? lastCatalog.models : null
                 drawKept(r.data, cached)
             } else {
@@ -180,11 +190,11 @@ ${first && (f.elsewhere || []).length ? `<button type="button" class="imp" data-
                 })
                 : `<small>—</small>`
             keptBox.innerHTML = `<div class="kh"><span>${esc(source)}</span><button type="button" data-other>${tt('换一个来源', 'Another source')}</button></div>
-<label><span>${tt('模型', 'Model')}</span>${modelCtl}</label>
-<label><span>${tt('思考强度', 'Reasoning effort')}</span>${effortCtl}</label>`
+<label><span>${tt('模型', 'Model')}</span>${modelCtl}</label>${activeAsDefault ? `
+<label><span>${tt('思考强度', 'Reasoning effort')}</span>${effortCtl}</label>` : ''}`
             keptBox.querySelector('[data-other]').onclick = () => { reset(); radios[chosen].focus() }
             const keBtn = keptBox.querySelector('[data-ke]')
-            if (keBtn && hasEfforts) {
+            if (activeAsDefault && keBtn && hasEfforts) {
                 const effOpts = ['default', ...m.efforts].map((e) => ({ value: e, label: models.effortLabel(e, m) }))
                 wireSelect(keBtn, {
                     options: effOpts,
@@ -456,14 +466,18 @@ ${first && (f.elsewhere || []).length ? `<button type="button" class="imp" data-
             }
         }
         if (extraState && extraState.combobox) extraState.combobox.close()
+        body.set_default = wantsDefault()
         res.innerHTML = `<span class="spin"></span>${tt('正在测试连接…', 'Testing connection…')}`
         const r = await post('/api/app/onboard', body)
         if (r.ok && r.data && r.data.ok) {
+            const asDefault = r.data.default_updated !== false
             f.chosenProvider = body.provider
-            res.innerHTML = `<span class="c-done">✓ ${tt(`${r.data.source || ''} 连接成功 · ${r.data.seconds} 秒 · 已保存`, `${r.data.source || 'Model'} connected · ${r.data.seconds} s · saved`)}</span>`
+            res.innerHTML = `<span class="c-done">✓ ${asDefault
+                ? tt(`${r.data.source || '模型'} 连接成功 · ${r.data.seconds} 秒 · 已保存`, `${r.data.source || 'Model'} connected · ${r.data.seconds} s · saved`)
+                : tt(`${r.data.source || '模型'} 连接成功 · ${r.data.seconds} 秒 · 已保存（默认模型未更改）`, `${r.data.source || 'Model'} connected · ${r.data.seconds} s · saved (default model unchanged)`)}</span>`
             btn.textContent = tt('继续', 'Continue'); btn.dataset.next = '1'
             btn.focus()
-            kept(r.data)
+            kept(r.data, asDefault)
         } else {
             const why = (r.data && (r.data.detail || r.data.error)) || r.error || tt('连接失败', 'Connection failed')
             const fix = (r.data && r.data.fix) || r.fix || ''

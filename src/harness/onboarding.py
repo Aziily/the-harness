@@ -82,6 +82,12 @@ def kept_ready(directory: Path) -> bool:
     return selected is not None and _key_kept(Path(directory), selected)
 
 
+def promotes_default(directory: Path, set_default: bool = True) -> bool:
+    """Whether saving a source now writes the global default: when asked to (`set_default`), or
+    when no ready default exists yet."""
+    return bool(set_default) or not kept_ready(Path(directory))
+
+
 def _selected(directory: Path) -> dict | None:
     from . import model_list
 
@@ -911,16 +917,17 @@ def sign_in_offer(provider, problem) -> dict:
 
 # Keeping it.
 
-def choose(directory: Path, choice: dict, key: str | None = None, log=None) -> dict:
-    """Make the choice the model in use: its entry in the model list (enabled), [model] of
-    config.toml, and its key in the credentials file (a key typed now, or the one found in
-    the environment). The entry is kept as its source describes the model (described): by
-    the model's name, with its effort levels; an agent chosen without a model keeps the one
-    it is set to. Returns the entry."""
+def choose(directory: Path, choice: dict, key: str | None = None, log=None, *, set_default: bool = True) -> dict:
+    """Save the chosen model: its entry in the model list (enabled), its key in the credentials
+    file (a key typed now, or the one found in the environment), and — when `set_default` is True
+    or no ready global default exists yet — `[model]` of config.toml. The entry is kept as its
+    source describes the model (described): by the model's name, with its effort levels; an agent
+    chosen without a model keeps the one it is set to. Returns the entry."""
     from . import model_list
     from .settings import Credentials
 
     directory = Path(directory)
+    should_set_default = promotes_default(directory, set_default)
     entry = entry_of(choice)
     provider = providers.PROVIDERS.get(entry["provider"])
     if provider is not None and provider.key_env:
@@ -934,8 +941,9 @@ def choose(directory: Path, choice: dict, key: str | None = None, log=None) -> d
     entry = {name: kept[name] for name in ("provider", "model", "base_url")}
     wanted = model_list.entry(entry)["id"]
     if any(row["id"] == wanted and not row.get("enabled", True) for row in saved):
-        model_list.models(directory, {"action": "enable", "id": wanted, "enabled": True})
-    providers.save(directory, entry)
+        saved = model_list.models(directory, {"action": "enable", "id": wanted, "enabled": True})
+    if should_set_default:
+        providers.save(directory, entry)
     return next(row for row in saved if row["id"] == wanted)
 
 

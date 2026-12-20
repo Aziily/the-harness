@@ -450,6 +450,217 @@ class CatalogTransientCredentialsTests(unittest.TestCase):
         self.assertEqual(key, "sk-or-test")
         self.assertTrue(select_calls[1][2].get("search"))
 
+    def test_choose_set_default_matrix(self):
+        """TDT matrix: adding a provider preserves an existing ready global default when set_default=False,
+        falls back to setting default when no ready default exists, and overwrites when set_default=True."""
+        from harness.settings import Credentials
+
+        cases = [
+            {
+                "name": "existing_ready_default_add_other_provider_preserves_default",
+                "seed_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None, "sk-or-init", True),
+                "add": {"provider": "openai", "model": "gpt-5", "base_url": None},
+                "add_key": "sk-openai-new",
+                "set_default": False,
+                "want_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None),
+                "want_is_default": False,
+            },
+            {
+                "name": "existing_ready_default_add_same_provider_other_model_preserves_default",
+                "seed_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None, "sk-or-init", True),
+                "add": {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6", "base_url": None},
+                "add_key": None,
+                "set_default": False,
+                "want_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None),
+                "want_is_default": False,
+            },
+            {
+                "name": "existing_ready_default_add_custom_base_url_preserves_default",
+                "seed_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None, "sk-or-init", True),
+                "add": {"provider": "custom", "model": "qwen3-coder", "base_url": "https://gw.example/v1/chat/completions"},
+                "add_key": "sk-custom-new",
+                "set_default": False,
+                "want_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None),
+                "want_is_default": False,
+            },
+            {
+                "name": "disabled_existing_default_falls_back_to_new_provider",
+                "seed_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None, "sk-or-init", False),
+                "add": {"provider": "openai", "model": "gpt-5", "base_url": None},
+                "add_key": "sk-openai-new",
+                "set_default": False,
+                "want_default": ("openai", "gpt-5", None),
+                "want_is_default": True,
+            },
+            {
+                "name": "missing_key_existing_default_falls_back_to_new_provider",
+                "seed_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None, "", True),
+                "add": {"provider": "openai", "model": "gpt-5", "base_url": None},
+                "add_key": "sk-openai-new",
+                "set_default": False,
+                "want_default": ("openai", "gpt-5", None),
+                "want_is_default": True,
+            },
+            {
+                "name": "empty_directory_falls_back_to_new_provider",
+                "seed_default": None,
+                "add": {"provider": "openai", "model": "gpt-5", "base_url": None},
+                "add_key": "sk-openai-new",
+                "set_default": False,
+                "want_default": ("openai", "gpt-5", None),
+                "want_is_default": True,
+            },
+            {
+                "name": "explicit_set_default_true_overwrites_existing_default",
+                "seed_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None, "sk-or-init", True),
+                "add": {"provider": "openai", "model": "gpt-5", "base_url": None},
+                "add_key": "sk-openai-new",
+                "set_default": True,
+                "want_default": ("openai", "gpt-5", None),
+                "want_is_default": True,
+            },
+            {
+                "name": "omitted_set_default_defaults_to_true_for_backwards_compat",
+                "seed_default": ("openrouter", "deepseek/deepseek-v4.1-flash", None, "sk-or-init", True),
+                "add": {"provider": "openai", "model": "gpt-5", "base_url": None},
+                "add_key": "sk-openai-new",
+                "set_default": None,
+                "want_default": ("openai", "gpt-5", None),
+                "want_is_default": True,
+            },
+        ]
+
+        clean_env = {"OPENROUTER_API_KEY": "", "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "", "HARNESS_LLM_API_KEY": ""}
+        with mock.patch.object(onboarding, "offered", return_value={"models": [], "current": None, "efforts": []}):
+            for tc in cases:
+                with self.subTest(tc["name"]), mock.patch.dict(os.environ, clean_env, clear=False):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        d = Path(tmp)
+                        if tc["seed_default"] is not None:
+                            p, m, url, key, keep_enabled = tc["seed_default"]
+                            seeded = onboarding.choose(d, {"provider": p, "model": m, "base_url": url}, key or None)
+                            if not keep_enabled:
+                                model_list.models(d, {"action": "enable", "id": seeded["id"], "enabled": False})
+                        settings.change(d, lambda data: data.setdefault("model", {}).update({"reasoning_effort": "high"}))
+
+                        if tc["set_default"] is None:
+                            entry = onboarding.choose(d, tc["add"], tc["add_key"])
+                        else:
+                            entry = onboarding.choose(d, tc["add"], tc["add_key"], set_default=tc["set_default"])
+
+                        # Newly added model must always be saved and enabled in model_list (and returned enabled).
+                        self.assertTrue(entry.get("enabled", True))
+                        rows = model_list.models(d)
+                        added_row = next((r for r in rows if r["id"] == entry["id"]), None)
+                        self.assertIsNotNone(added_row)
+                        self.assertTrue(added_row.get("enabled", True))
+
+                        # API key must be persisted regardless of set_default.
+                        if tc["add_key"]:
+                            prov = providers.PROVIDERS[tc["add"]["provider"]]
+                            self.assertEqual(Credentials(d, [prov.key_env]).secret(prov.key_env), tc["add_key"])
+
+                        # Global default and reasoning_effort in config.toml must match expectation.
+                        current = providers.load(d)
+                        self.assertEqual(
+                            (current["provider"], current["model"], current.get("base_url")),
+                            tc["want_default"],
+                        )
+                        self.assertEqual(
+                            model_list.entry(current)["id"] == entry["id"],
+                            tc["want_is_default"],
+                        )
+                        self.assertEqual((settings.read(d).get("model") or {}).get("reasoning_effort"), "high")
+
+    def test_set_model_set_default_contract(self):
+        """Host TaskHost.set_model enforces bool/None set_default and reports is_default."""
+        from harness.host.tasks import TaskHost
+        from harness.settings import Credentials
+
+        app = TaskHost(self.directory)
+        self.addCleanup(app.close)
+
+        with mock.patch.object(onboarding, "tryout", return_value={"seconds": 0.2}), \
+                mock.patch.object(onboarding, "offered", return_value={"models": [], "current": None, "efforts": []}):
+            # 1. Empty directory: set_default=False still falls back to default and reports is_default=True.
+            r0 = app.set_model({
+                "provider": "openrouter",
+                "model": "deepseek/deepseek-v4.1-flash",
+                "key": "sk-or-1",
+                "set_default": False,
+            })
+            self.assertTrue(r0["ok"])
+            self.assertTrue(r0["is_default"])
+            self.assertTrue(r0["default_updated"], "no ready default existed, so the request wrote it")
+            self.assertEqual(providers.load(self.directory)["provider"], "openrouter")
+
+            # 2. Existing ready default: set_default=False saves key + model_list, preserves default, reports is_default=False.
+            r1 = app.set_model({
+                "provider": "openai",
+                "model": "gpt-5",
+                "key": "sk-openai-1",
+                "set_default": False,
+            })
+            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["is_default"])
+            self.assertFalse(r1["default_updated"])
+            self.assertEqual(providers.load(self.directory)["provider"], "openrouter")
+            self.assertEqual(providers.load(self.directory)["model"], "deepseek/deepseek-v4.1-flash")
+            self.assertEqual(Credentials(self.directory, ["OPENAI_API_KEY"]).secret("OPENAI_API_KEY"), "sk-openai-1")
+            self.assertTrue(any(row["provider"] == "openai" and row["model"] == "gpt-5" for row in model_list.models(self.directory)))
+
+            # 3. Non-boolean set_default (e.g. string "false") is rejected fail-closed without mutating default.
+            r2 = app.set_model({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "key": "sk-ant-1",
+                "set_default": "false",
+            })
+            self.assertFalse(r2["ok"])
+            self.assertEqual(providers.load(self.directory)["provider"], "openrouter")
+
+            # 4. Explicit set_default=True switches the global default and reports is_default=True.
+            r3 = app.set_model({
+                "provider": "openai",
+                "model": "gpt-5",
+                "set_default": True,
+            })
+            self.assertTrue(r3["ok"])
+            self.assertTrue(r3["is_default"])
+            self.assertEqual(providers.load(self.directory)["provider"], "openai")
+            self.assertEqual(providers.load(self.directory)["model"], "gpt-5")
+
+    def test_set_model_matching_existing_default_does_not_claim_default_update(self):
+        """Regression: re-testing the pre-existing global default with set_default=False reports
+        is_default=True (the saved entry has the same id) but default_updated=False, so the keptBox
+        stays non-default and a later model switch must not overwrite the global default."""
+        from harness.host.tasks import TaskHost
+
+        app = TaskHost(self.directory)
+        self.addCleanup(app.close)
+
+        with mock.patch.object(onboarding, "tryout", return_value={"seconds": 0.2}), \
+                mock.patch.object(onboarding, "offered", return_value={"models": [], "current": None, "efforts": []}):
+            # Existing ready global default: openai/gpt-5 with reasoning_effort=high.
+            seeded = onboarding.choose(self.directory, {"provider": "openai", "model": "gpt-5", "base_url": None}, "sk-openai-1")
+            settings.change(self.directory, lambda data: data.setdefault("model", {}).update({"reasoning_effort": "high"}))
+            self.assertEqual((seeded["provider"], seeded["model"]), ("openai", "gpt-5"))
+
+            # Add-provider dialog: unchecked set_default, test model happens to equal the global default.
+            r0 = app.set_model({"provider": "openai", "model": "gpt-5", "key": "sk-openai-1", "set_default": False})
+            self.assertTrue(r0["ok"])
+            self.assertTrue(r0["is_default"], "the saved entry matches the existing global default")
+            self.assertFalse(r0["default_updated"], "this request did not write the global default")
+
+            # The user then picks gpt-5-mini in keptBox with set_default=False: global default stays gpt-5.
+            r1 = app.set_model({"provider": "openai", "model": "gpt-5-mini", "set_default": False})
+            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["is_default"])
+            self.assertFalse(r1["default_updated"])
+            self.assertEqual(providers.load(self.directory)["provider"], "openai")
+            self.assertEqual(providers.load(self.directory)["model"], "gpt-5")
+            self.assertEqual((settings.read(self.directory).get("model") or {}).get("reasoning_effort"), "high")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1297,7 +1297,7 @@ const effortChoiceToSend = (app, row, m, lvl) => {
 // Model picker aligned with Cursor / Zed ACP / OpenCode / T3 — delegates directly to
 // the shared SSOT `models.openModelConfigPopover()` also used by Settings › Models & Profile.
 export async function pickModel(app, anchor) {
-    if (!sources.models.length && !ready(app)) return onboarding.modelDialog(app, { after: () => app.refresh() })
+    if (!sources.models.length && !ready(app)) return onboarding.modelDialog(app, { setDefault: true, after: () => app.refresh() })
     const btn = anchor && document.contains(anchor) ? anchor : $('.pick.model')
     if (sources.read) loadSources({ found: true })
     else if (!(await loadSources({ found: true }))) return said(failed.get('/api/app/models'), tt('无法加载模型列表', 'Failed to load models'))
