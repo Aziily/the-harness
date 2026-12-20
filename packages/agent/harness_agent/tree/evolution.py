@@ -842,63 +842,267 @@ def infer_discriminating_predicate(
     return None
 
 
+def extract_peer_contexts_from_views(
+    views: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract deduplicated observed `(place, room, mentions)` peer room contexts from motivating
+    event views so Gate 4 negative sentinels can test directly-addressed non-owner peer task
+    dispatches without hardcoding any agent or room names."""
+    seen: set[tuple[str, str, tuple[str, ...]]] = set()
+    out: list[dict[str, Any]] = []
+    for raw in views or ():
+        if not isinstance(raw, dict):
+            continue
+        ev = raw.get("event") if isinstance(raw.get("event"), dict) else raw
+        if not isinstance(ev, dict):
+            continue
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        place = str(ev.get("place") or "").strip()
+        room = str(data.get("room") or "").strip()
+        raw_mentions = data.get("mentions")
+        mentions: list[str] = []
+        if isinstance(raw_mentions, (list, tuple, set)):
+            for m in raw_mentions:
+                s = str(m or "").strip()
+                if s and s not in mentions:
+                    mentions.append(s)
+        elif isinstance(raw_mentions, str) and raw_mentions.strip():
+            mentions.append(raw_mentions.strip())
+        if not (room or mentions or place in ("commons",) or place.startswith("#")):
+            continue
+        eff_place = place or "commons"
+        eff_room = room or eff_place.lstrip("#") or "lounge"
+        key = (eff_place, eff_room, tuple(mentions))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"place": eff_place, "room": eff_room, "mentions": mentions})
+    return out
+
+
+def summarize_leaf_about(when: Any, do: Any) -> str:
+    """Synthesize a concise, human-readable `<condition> -> <action>` description for a
+    solidified leaf whenever the LLM omits `about` or emits a generic placeholder."""
+    events: list[str] = []
+    places: list[str] = []
+    clauses: list[str] = []
+
+    def _walk(cond: Any) -> None:
+        if not isinstance(cond, dict):
+            return
+        if "all" in cond and isinstance(cond["all"], list):
+            for part in cond["all"]:
+                _walk(part)
+            return
+        if "any" in cond and isinstance(cond["any"], list):
+            for part in cond["any"]:
+                _walk(part)
+            return
+        if "not" in cond:
+            _walk(cond["not"])
+            return
+        if "event" in cond:
+            ev = cond["event"]
+            ev_list = [ev] if isinstance(ev, str) else (list(ev) if isinstance(ev, list) else [])
+            for e in ev_list:
+                se = str(e).strip()
+                if se and se not in events:
+                    events.append(se)
+            pl = str(cond.get("place") or "").strip()
+            if pl and pl not in places:
+                places.append(pl)
+            match = cond.get("match")
+            if isinstance(match, dict):
+                for k, v in sorted(match.items()):
+                    if isinstance(v, dict) and "contains" in v:
+                        item = f"{k}~={v['contains']}"
+                    elif isinstance(v, dict) and "in" in v:
+                        vals = v["in"]
+                        item = f"{k} in {vals[:3]}" if isinstance(vals, list) else f"{k}={v}"
+                    else:
+                        item = f"{k}={v}"
+                    if item not in clauses:
+                        clauses.append(item)
+        elif "fact" in cond:
+            fk = str(cond.get("fact") or "").strip()
+            if fk:
+                for op in ("is", "eq", "gte", "gt", "lte", "lt", "in"):
+                    if op in cond:
+                        item = f"{fk} {op} {cond[op]}"
+                        if item not in clauses:
+                            clauses.append(item)
+                        break
+
+    _walk(when)
+    lhs = ", ".join(events[:2]) if events else "event"
+    details: list[str] = []
+    if places:
+        details.append(f"place={places[0]}")
+    details.extend(clauses[:3])
+    if details:
+        lhs = f"{lhs} ({', '.join(details)})"
+    if len(lhs) > 95:
+        lhs = lhs[:92].rstrip(", ") + "..."
+
+    rhs = "handle leaf"
+    if isinstance(do, dict):
+        if "nothing" in do:
+            rhs = "ignore quietly (0-LLM)"
+        elif "body" in do:
+            b = do.get("body") if isinstance(do.get("body"), dict) else {}
+            parts = [str(b[k]).strip() for k in ("gesture", "mood", "activity") if str(b.get(k) or "").strip()]
+            rhs = f"body posture ({'/'.join(parts)})" if parts else "body posture (0-LLM)"
+        elif "skill" in do:
+            sname = str(do.get("skill") or "").strip() or "skill"
+            rhs = f"run skill {sname}"
+        elif "inject" in do:
+            rhs = "inject situational context"
+        elif "wake" in do:
+            rhs = "wake model"
+        elif "stop" in do:
+            rhs = "stop execution"
+    return f"{lhs} -> {rhs}"[:160]
+
+
 def build_negative_sentinel_views(
     places: Iterable[str] = (),
     *,
     now: float = 0.0,
+    observed_peer_contexts: Iterable[dict[str, Any]] = (),
+    include_message_preemption: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build deterministic negative safety sentinels for Gate 4 (reflex leaves MUST NEVER
-    swallow direct owner messages, owner room messages, `evolution.*` signals, or protected events)."""
+    """Build deterministic negative safety sentinels for Gate 4 (dispatch leaves MUST NEVER
+    swallow direct owner messages, owner room messages, directly-addressed peer task-dispatch
+    messages, `evolution.*` signals, or protected events; Plane-2 `inject` leaves set
+    `include_message_preemption=False` so they keep `evolution.*` and protected-event guards
+    without blocking situational context injection on peer-addressed or owner turns)."""
     unique_places = sorted({str(p).strip() for p in places if str(p).strip()} | {"main", "commons", "self"})
     sentinels: list[dict[str, Any]] = []
 
-    for pl in unique_places:
-        sentinels.append({
-            "event": {
-                "id": f"sentinel-owner-direct-{pl}",
-                "kind": "owner.message",
-                "place": pl,
-                "scope": "owner",
-                "own": False,
-                "provenance": "owner",
-                "data": {"text": "Direct message from owner", "from_owner": True, "owner": True},
-            },
-            "facts": {
-                "asleep": False,
-                "chat_others": False,
-                "chat_place": pl,
-                "room_from_owner": True,
-                "room_addressed": True,
-            },
-            "now": float(now),
-        })
-        for room_kind in ("room.message", "commons.message"):
+    if include_message_preemption:
+        for pl in unique_places:
             sentinels.append({
                 "event": {
-                    "id": f"sentinel-owner-{room_kind}-{pl}",
-                    "kind": room_kind,
+                    "id": f"sentinel-owner-direct-{pl}",
+                    "kind": "owner.message",
                     "place": pl,
-                    "scope": "world",
+                    "scope": "owner",
                     "own": False,
                     "provenance": "owner",
-                    "data": {
-                        "text": "Owner spoke in room",
-                        "owner": True,
-                        "from_owner": True,
-                        "addressed": True,
-                        "room": pl.lstrip("#") or "lounge",
-                        "tags": ["room", "message", "owner"],
-                    },
+                    "data": {"text": "Direct message from owner", "from_owner": True, "owner": True},
                 },
                 "facts": {
                     "asleep": False,
-                    "chat_others": True,
+                    "chat_others": False,
                     "chat_place": pl,
                     "room_from_owner": True,
                     "room_addressed": True,
                 },
                 "now": float(now),
             })
+            for room_kind in ("room.message", "commons.message"):
+                sentinels.append({
+                    "event": {
+                        "id": f"sentinel-owner-{room_kind}-{pl}",
+                        "kind": room_kind,
+                        "place": pl,
+                        "scope": "world",
+                        "own": False,
+                        "provenance": "owner",
+                        "data": {
+                            "text": "Owner spoke in room",
+                            "owner": True,
+                            "from_owner": True,
+                            "addressed": True,
+                            "room": pl.lstrip("#") or "lounge",
+                            "tags": ["room", "message", "owner"],
+                        },
+                    },
+                    "facts": {
+                        "asleep": False,
+                        "chat_others": True,
+                        "chat_place": pl,
+                        "room_from_owner": True,
+                        "room_addressed": True,
+                    },
+                    "now": float(now),
+                })
+                sentinels.append({
+                    "event": {
+                        "id": f"sentinel-peer-addressed-{room_kind}-{pl}",
+                        "kind": room_kind,
+                        "place": pl,
+                        "scope": "world",
+                        "own": False,
+                        "provenance": "external",
+                        "addressed": True,
+                        "data": {
+                            "text": "Please take over this assigned task and report back.",
+                            "owner": False,
+                            "from_owner": False,
+                            "addressed": True,
+                            "sender": "peer_coordinator",
+                            "room": pl.lstrip("#") or "lounge",
+                            "mentions": ["peer_a", "peer_b"],
+                            "tags": ["room", "message", "task"],
+                        },
+                    },
+                    "facts": {
+                        "asleep": False,
+                        "chat_others": True,
+                        "chat_place": pl,
+                        "room_from_owner": False,
+                        "room_addressed": True,
+                    },
+                    "now": float(now),
+                })
+
+        seen_ctx: set[tuple[str, str, tuple[str, ...]]] = set()
+        for ctx_idx, ctx in enumerate(observed_peer_contexts or ()):
+            if not isinstance(ctx, dict):
+                continue
+            pl = str(ctx.get("place") or "commons").strip() or "commons"
+            room = str(ctx.get("room") or pl.lstrip("#") or "lounge").strip()
+            raw_m = ctx.get("mentions")
+            mentions = (
+                [str(m).strip() for m in raw_m if str(m).strip()]
+                if isinstance(raw_m, (list, tuple, set))
+                else []
+            )
+            key = (pl, room, tuple(mentions))
+            if key in seen_ctx:
+                continue
+            seen_ctx.add(key)
+            for room_kind in ("room.message", "commons.message"):
+                sentinels.append({
+                    "event": {
+                        "id": f"sentinel-peer-addressed-ctx-{ctx_idx}-{room_kind}-{room}",
+                        "kind": room_kind,
+                        "place": pl,
+                        "scope": "world",
+                        "own": False,
+                        "provenance": "external",
+                        "addressed": True,
+                        "data": {
+                            "text": "Please take over this assigned task and report back.",
+                            "owner": False,
+                            "from_owner": False,
+                            "addressed": True,
+                            "sender": "peer_coordinator",
+                            "room": room,
+                            "mentions": list(mentions) if mentions else ["peer_a", "peer_b"],
+                            "tags": ["room", "message", "task"],
+                        },
+                    },
+                    "facts": {
+                        "asleep": False,
+                        "chat_others": True,
+                        "chat_place": pl,
+                        "room_from_owner": False,
+                        "room_addressed": True,
+                    },
+                    "now": float(now),
+                })
 
     for evo_kind in ("evolution.maintain_settled", "evolution.split_counterexample", "evolution.self_check"):
         sentinels.append({
@@ -980,7 +1184,7 @@ def build_blank_maintenance_prompt(
         "2. Decide whether ONE generalizable, reversible leaf should grow into the Behavior Tree:\n"
         "  - Negative noise absorption (`wake_verdict='wasted'`):\n"
         "    action='solidify_reflex' (parent='awake_own', do={'body': {'mood': '...', 'activity': '...', 'gesture': '...', 'note': '...'}} or {'nothing': true})\n"
-        "    when the resident deliberately stayed silent on a routine non-owner event class.\n"
+        "    ONLY for unaddressed routine non-owner noise (`addressed=False` or ambient world events); NEVER suppress `addressed=True` peer mentions or multi-mention room dispatches (which are handled ahead of `awake_own` and may assign work).\n"
         "  - Context refinement (`wake_verdict='context_gap'`):\n"
         "    action='solidify_inject' (parent='context_assembly', do={'inject': {'text': '<1 concise operational rule>'}})\n"
         "    when a recurring event class needed a specific operational rule in context.\n"
@@ -1002,10 +1206,10 @@ def build_blank_maintenance_prompt(
         "  - For pacing on modulated competition branches, use `decorator={'refractory': <seconds>}` (soft fatigue recovery solved by the flip clock, e.g. 180..3600) instead of wall-clock `cooldown`.\n"
         "  - `match` can match scalar fields from `trigger_data` (e.g. {'severity': 'info'})\n"
         "    or list fields (e.g. {'tags': {'contains': 'routine'}}).\n"
-        "  - When `action` != 'none', `node_name` is REQUIRED (a short descriptive snake_case name).\n"
+        "  - When `action` != 'none', `node_name` (short descriptive snake_case) and `about` (short readable '<condition> -> <action>' summary) are REQUIRED.\n"
         "  - NEVER solidify irreversible effects (delete, pay, publish, privilege_escalation).\n"
         "  - NEVER use one-off IDs, timestamps, UUIDs, SHAs, or filesystem paths in `when`.\n"
-        "  - NEVER match owner direct messages, owner room speech, or evolution.* signals in a preemptive leaf.\n"
+        "  - NEVER match owner direct messages, owner room speech, directly-addressed (`addressed=True`) peer mentions in quiet reflexes, or evolution.* signals in a preemptive leaf.\n"
         "  - Do NOT duplicate existing soft nodes.\n"
         f"Modulated competition selectors: {json.dumps(mod_sels, ensure_ascii=False)}\n"
         f"{skills_line}"
@@ -1141,20 +1345,22 @@ def build_blank_settlement_prompt(
         "   Do not infer intent and do not reward effort.\n"
         "2. absorb (optional). If this class of x will recur and can be handled without a model, give\n"
         "   ONE reversible zero-model leaf for it, otherwise null:\n"
-        "   - gain 1: do = {\"skill\": \"<registered skill>\", \"args\": {...}} that repeats the useful\n"
-        "     handling, or {\"inject\": {\"text\": \"<one operational rule>\"}};\n"
-        "   - gain 0 on routine x: do = {\"nothing\": true}.\n"
+        "   - gain 1: do = {\"skill\": \"<registered skill>\", \"args\": {...}} (parent=\"awake_own\") that\n"
+        "     repeats the useful handling, or {\"inject\": {\"text\": \"<one operational rule>\"}} (parent=\"context_assembly\");\n"
+        "   - gain 0 on unaddressed routine x (`addressed=False` or ambient world events): do = {\"nothing\": true}\n"
+        "     (parent=\"awake_own\"; never silence `addressed=True` peer mentions or multi-mention room dispatches).\n"
         "   Gate 0: never propose a leaf whose action deletes, sends, publishes, pays or is otherwise\n"
         "   irreversible. Such x stays on wake: absorb = null.\n"
         "   `when` is a valid Format-8 condition with a specific constraint (never always, empty or\n"
         "   place-only), built from generalizable fields: no IDs, timestamps, UUIDs, hashes or\n"
-        "   absolute paths. It never matches owner messages or evolution.* events and does not\n"
-        "   duplicate an existing soft leaf.\n"
+        "   absolute paths. It never matches evolution.* events (and for `skill`/`nothing` dispatch leaves,\n"
+        "   never matches owner messages or `addressed=True` peer dispatches), includes a readable `about`\n"
+        "   summary, and does not duplicate an existing soft leaf.\n"
         f"Existing soft leaves{omitted_line}: {json.dumps(leaves, ensure_ascii=False)}\n"
         f"Settled wakes: {json.dumps(items, ensure_ascii=False)}\n"
         "Return ONLY one compact JSON object, one entry per wake, e.g.:\n"
         '{"settlements":[{"episode_id":1,"gain":0,"absorb":null},'
-        '{"episode_id":2,"gain":1,"absorb":{"node_name":"...","parent":"awake_own",'
+        '{"episode_id":2,"gain":1,"absorb":{"node_name":"...",'
         '"when":{"event":"...","match":{}},"do":{"skill":"...","args":{}},"about":"..."}}]}'
     )
 
@@ -1165,11 +1371,12 @@ def check_absorb_plan(
     effects: Iterable[str] | str | None = None,
     skill_row: dict[str, Any] | None = None,
     places: Iterable[str] = (),
+    observed_peer_contexts: Iterable[dict[str, Any]] = (),
 ) -> tuple[bool, str]:
     """Deterministic gate for an absorb plan returned by the settlement pass. Accepts only a
     `skill` / `nothing` / `inject` action whose declared effects pass Gate 0 and whose `when` is
     a valid, specific, generalizable condition that matches none of the safety sentinels (owner
-    messages, owner room speech, `evolution.*`, protected events).
+    messages, owner room speech, directly-addressed peer dispatches, `evolution.*`, protected events).
 
     Gate 0 here reads declared effect tokens (`effects`, `skill_row`, `do`) by literal name. It
     does not inspect what a skill program does; that is the execution-time gate's job."""
@@ -1193,7 +1400,14 @@ def check_absorb_plan(
         return False, "when has no specific constraint"
     if not validate_generalizable_predicate(checked):
         return False, "when uses a non-generalizable literal"
-    ok, why = replay_predicate_check(checked, negative_examples=build_negative_sentinel_views(places))
+    ok, why = replay_predicate_check(
+        checked,
+        negative_examples=build_negative_sentinel_views(
+            places,
+            observed_peer_contexts=observed_peer_contexts,
+            include_message_preemption=("inject" not in do),
+        ),
+    )
     if not ok:
         return False, why
     return True, "ok"

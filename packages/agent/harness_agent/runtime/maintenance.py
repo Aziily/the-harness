@@ -40,6 +40,7 @@ from harness_agent.tree.evolution import (
     check_irreversible_effects,
     ensure_modulated_branch_when,
     extract_json_object,
+    extract_peer_contexts_from_views,
     extract_wake_hint,
     has_specific_constraint,
     infer_discriminating_predicate,
@@ -53,6 +54,7 @@ from harness_agent.tree.evolution import (
     replay_predicate_check,
     sanitize_node_name,
     select_prunable_soft_leaves,
+    summarize_leaf_about,
     validate_generalizable_predicate,
 )
 from harness_agent.tree.reactions import check_condition, holds, is_executable_skill_row
@@ -3422,7 +3424,24 @@ class MaintenanceEngine:
         order: float | None,
         *,
         for_wake: bool = False,
+        for_inject: bool = False,
     ) -> tuple[str, str | None]:
+        if for_inject:
+            req = str(parent or "").strip()
+            if req and req != "context_assembly":
+                pnode = self.life.tree.node(req)
+                if (
+                    isinstance(pnode, dict)
+                    and pnode.get("invariant") != "hard"
+                    and str(pnode.get("kind") or "") in ("selector", "sequence", "parallel")
+                    and "context_assembly" in self.life.tree.path_of(req)
+                ):
+                    return req, before
+            if req == "context_assembly":
+                return "context_assembly", before
+            # Never mount Plane-2 `inject` leaves inside `dispatch` (where returning SUCCESS
+            # would short-circuit event dispatch and drop downstream wake branches).
+            return "context_assembly", None
         eff_parent = str(parent or "awake_own").strip() or "awake_own"
         if eff_parent == "reflex_branches" and self.life.tree.node("reflex_branches") is None:
             eff_parent = "awake_own"
@@ -3440,6 +3459,94 @@ class MaintenanceEngine:
                     eff_before = anchor_name
                     break
         return eff_parent, eff_before
+
+    @staticmethod
+    def _is_generic_about(about: str, node_name: str = "") -> bool:
+        clean = str(about or "").strip()
+        if not clean:
+            return True
+        if node_name and clean == node_name:
+            return True
+        low = clean.lower()
+        return low.startswith("maintained ") or low.startswith("blank-maintained")
+
+    def _check_dispatch_reachability(
+        self,
+        *,
+        node_name: str,
+        checked_when: dict[str, Any],
+        clean_do: dict[str, Any],
+        parent: str,
+        before: str | None,
+        after: str | None,
+        order: float | None,
+        about: str,
+        tags: list[str],
+        decorator: dict[str, Any] | None,
+        authority: str,
+        skills_map: dict[str, Any],
+        positive_examples: list[dict[str, Any]],
+        now: float,
+    ) -> tuple[bool, str]:
+        """Tree-level dispatch reachability gate (zero hardcoded node names).
+
+        Simulates inserting the candidate dispatch leaf into an in-memory clone of the live
+        Behavior Tree (`clone_memory`, zero disk/Git/stats side effects) and replays motivating
+        positive event views through the real `dispatch` root. Rejects dead leaves that are
+        100% shadowed by an earlier selector sibling across all motivating examples."""
+        if "inject" in clean_do:
+            if "dispatch" in self.life.tree.path_of(parent):
+                return False, "inject_leaf_disallowed_under_dispatch"
+            return True, "ok"
+        if not positive_examples:
+            return True, "ok"
+        if "dispatch" not in self.life.tree.path_of(parent):
+            return True, "ok"
+        clone_fn = getattr(self.life.tree, "clone_memory", None)
+        if not callable(clone_fn):
+            return True, "ok"
+        probe_tree = clone_fn()
+        try:
+            probe_tree.add(
+                node_name,
+                checked_when,
+                clean_do,
+                parent=parent,
+                before=before,
+                after=after,
+                order=order,
+                about=about[:200],
+                tags=tags or None,
+                decorator=decorator,
+                authority=authority,
+                skills=skills_map,
+            )
+        except ValueError as exc:
+            return False, str(exc)
+
+        is_mod_parent = self._is_modulated_selector_parent(parent)
+        shadow_winner = ""
+        for raw_pv in positive_examples:
+            pv = normalize_event_view(raw_pv, now=now)
+            res = probe_tree.tick(pv, root_name="dispatch", record_use=False)
+            winners = [
+                str(item.get("node") or "")
+                for item in (res.taken or ())
+                if isinstance(item, dict) and item.get("node")
+            ]
+            if node_name in winners:
+                return True, "ok"
+            if is_mod_parent and any(
+                parent in (item.get("path") or ())
+                for item in (res.taken or ())
+                if isinstance(item, dict)
+            ):
+                return True, "ok"
+            if not shadow_winner and winners:
+                shadow_winner = winners[0]
+        if shadow_winner:
+            return False, f"unreachable_shadowed_by:{shadow_winner}"
+        return False, "unreachable_in_tree"
 
     def solidify_one_shot(
         self,
@@ -3555,13 +3662,18 @@ class MaintenanceEngine:
         if isinstance(clean_do, dict) and isinstance(clean_do.get("skill"), str):
             skill_name = str(clean_do["skill"]).strip()
 
+        is_inject_do = bool(isinstance(clean_do, dict) and "inject" in clean_do)
         eff_parent, eff_before = self._resolve_solidify_parent_and_before(
             parent,
             before,
             after,
             order,
             for_wake=bool(isinstance(clean_do, dict) and "wake" in clean_do),
+            for_inject=is_inject_do,
         )
+        eff_after = after
+        if is_inject_do and eff_parent == "context_assembly" and str(parent or "").strip() not in ("", "context_assembly"):
+            eff_after = None
         if not eff_parent:
             if is_world_idle_only_when(checked_when):
                 return SolidifyResult(
@@ -3611,12 +3723,37 @@ class MaintenanceEngine:
         clean_tags = [str(t).strip() for t in (tags or ()) if str(t).strip()]
         eff_about = str(about or "").strip()
         if wake_hint:
-            if not eff_about or eff_about == clean_name or eff_about.startswith("Blank-maintained") or eff_about.startswith("Maintained "):
+            if self._is_generic_about(eff_about, clean_name):
                 eff_about = wake_hint
             elif wake_hint not in eff_about:
                 eff_about = f"{eff_about} — {wake_hint}"
-        if not eff_about:
-            eff_about = clean_name
+        if self._is_generic_about(eff_about, clean_name):
+            eff_about = summarize_leaf_about(checked_when, clean_do)
+
+        if positive_examples or is_inject_do:
+            ok_reach, reach_reason = self._check_dispatch_reachability(
+                node_name=clean_name,
+                checked_when=checked_when,
+                clean_do=clean_do,
+                parent=eff_parent,
+                before=eff_before,
+                after=eff_after,
+                order=order,
+                about=eff_about,
+                tags=clean_tags,
+                decorator=checked_dec,
+                authority=authority,
+                skills_map=skills_map,
+                positive_examples=positive_examples or [],
+                now=now,
+            )
+            if not ok_reach:
+                return SolidifyResult(
+                    ok=False,
+                    node_name=clean_name,
+                    skill_name=skill_name,
+                    reason=reach_reason,
+                )
         try:
             self.life.tree.add(
                 clean_name,
@@ -3624,7 +3761,7 @@ class MaintenanceEngine:
                 clean_do,
                 parent=eff_parent,
                 before=eff_before,
-                after=after,
+                after=eff_after,
                 order=order,
                 about=eff_about[:200],
                 tags=clean_tags or None,
@@ -5051,8 +5188,14 @@ class MaintenanceEngine:
         skill_row = None
         if skill_name and hasattr(self.life, "learning"):
             skill_row = next((s for s in self.life.learning.skills() if s.get("name") == skill_name), None)
+        trigger_view = normalize_event_view(pending.trigger_event)
+        peer_contexts = extract_peer_contexts_from_views([trigger_view])
         ok, why = check_absorb_plan(
-            plan, effects=plan.get("effects"), skill_row=skill_row, places=[place] if place else ()
+            plan,
+            effects=plan.get("effects"),
+            skill_row=skill_row,
+            places=[place] if place else (),
+            observed_peer_contexts=peer_contexts,
         )
         if not ok:
             return f"rejected: {why}"
@@ -5062,31 +5205,43 @@ class MaintenanceEngine:
         if covered:
             return f"duplicate: {leaf}"
         kind = str((pending.trigger_event or {}).get("kind") or "event").replace(".", "_")
-        eff_parent = str(plan.get("parent") or "awake_own")
-        eff_before = str(plan.get("before") or "").strip() or None
-        if eff_before is None and pending.branch:
-            # Seat the absorbed zero-LLM leaf ahead of the wake branch that fired so ordered
-            # selectors dispatch the new leaf instead of shadowing it behind the wake branch.
-            cur = self.life.tree.node(pending.branch)
-            seen_walk: set[str] = set()
-            while isinstance(cur, dict):
-                cname = str(cur.get("name") or "")
-                cparent = str(cur.get("parent") or "")
-                if not cname or cname in seen_walk:
-                    break
-                seen_walk.add(cname)
-                if cparent == eff_parent:
-                    eff_before = cname
-                    break
-                cur = self.life.tree.node(cparent) if cparent else None
+        if "inject" in do:
+            raw_parent = str(plan.get("parent") or "").strip() or None
+            eff_parent, eff_before = self._resolve_solidify_parent_and_before(
+                raw_parent,
+                str(plan.get("before") or "").strip() or None,
+                None,
+                None,
+                for_inject=True,
+            )
+        else:
+            eff_parent = str(plan.get("parent") or "awake_own")
+            eff_before = str(plan.get("before") or "").strip() or None
+            if eff_before is None and pending.branch:
+                # Seat the absorbed zero-LLM leaf ahead of the wake branch that fired so ordered
+                # selectors dispatch the new leaf instead of shadowing it behind the wake branch.
+                cur = self.life.tree.node(pending.branch)
+                seen_walk: set[str] = set()
+                while isinstance(cur, dict):
+                    cname = str(cur.get("name") or "")
+                    cparent = str(cur.get("parent") or "")
+                    if not cname or cname in seen_walk:
+                        break
+                    seen_walk.add(cname)
+                    if cparent == eff_parent:
+                        eff_before = cname
+                        break
+                    cur = self.life.tree.node(cparent) if cparent else None
+        raw_about = str(plan.get("about") or "").strip()
+        eff_about = raw_about if not self._is_generic_about(raw_about) else summarize_leaf_about(plan.get("when") or {}, do)
         res = self.solidify_one_shot(
             node_name=str(plan.get("node_name") or f"absorbed_{kind}"),
             when=plan.get("when") or {},
             do=do,
-            about=str(plan.get("about") or f"absorbed from settled wake {pending.episode_id}"),
+            about=eff_about,
             parent=eff_parent,
             before=eff_before,
-            positive_examples=[normalize_event_view(pending.trigger_event)],
+            positive_examples=[trigger_view],
             authority="own",
             chat=chat,
         )
@@ -5876,12 +6031,12 @@ class MaintenanceEngine:
 
         eff_about = str(parsed.get("about") or "").strip()
         if wake_hint:
-            if not eff_about:
+            if self._is_generic_about(eff_about):
                 eff_about = wake_hint
             elif wake_hint not in eff_about:
                 eff_about = f"{eff_about} — {wake_hint}"
-        if not eff_about:
-            eff_about = f"Maintained {action}"
+        if self._is_generic_about(eff_about):
+            eff_about = summarize_leaf_about(checked_when, clean_do)
 
         when_canon = json.dumps(checked_when, sort_keys=True, ensure_ascii=False)
         raw_node_name = str(parsed.get("node_name") or "").strip()
@@ -5997,11 +6152,12 @@ class MaintenanceEngine:
                 )
             )
 
-        matched_any = any(
-            replay_predicate_check(checked_when, positive_examples=[pv], negative_examples=(), now=now)[0]
+        matched_positive_views = [
+            pv
             for pv in positive_views
-        )
-        if not matched_any:
+            if replay_predicate_check(checked_when, positive_examples=[pv], negative_examples=(), now=now)[0]
+        ]
+        if not matched_positive_views:
             return {
                 "solidified": False,
                 "action": action,
@@ -6012,7 +6168,12 @@ class MaintenanceEngine:
 
         # Gate 4: Position-Based Negative Preemption Sentinel Replay Gate.
         if self._mount_requires_preemption_sentinels(parent, clean_do, order=eff_order):
-            negative_sentinels = build_negative_sentinel_views(observed_places, now=now)
+            observed_peer_contexts = extract_peer_contexts_from_views(matched_positive_views)
+            negative_sentinels = build_negative_sentinel_views(
+                observed_places,
+                now=now,
+                observed_peer_contexts=observed_peer_contexts,
+            )
             ok_neg, neg_reason = replay_predicate_check(
                 checked_when,
                 positive_examples=(),
@@ -6028,7 +6189,7 @@ class MaintenanceEngine:
                     **verdict_meta,
                 }
 
-        # Gate 5: Native Git Invariant Gate + atomic commit via solidify_one_shot.
+        # Gate 5: Tree-level reachability + Native Git Invariant Gate + atomic commit via solidify_one_shot.
         sol = self.solidify_one_shot(
             node_name=node_name,
             when=checked_when,
@@ -6040,6 +6201,7 @@ class MaintenanceEngine:
             decorator=checked_dec,
             effects=parsed.get("effects"),
             action_settled=True,
+            positive_examples=matched_positive_views,
             authority=authority,
             chat=chat,
         )

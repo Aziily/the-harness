@@ -120,6 +120,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_milestone5_event_settlement",
     "test_milestone5_zero_polling_loop",
     "test_milestone5_contract_migration",
+    "test_solidify_reflex_guards",
     "test_cooldown_scope_and_waiting_release",
     "test_departure_suspension",
     "test_tree_evolve_target_alias",
