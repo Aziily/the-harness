@@ -234,15 +234,97 @@ def reach(settings: dict, key: str | None, timeout: float = 20.0) -> dict:
             "models": ids[:200]}
 
 
+_OPENROUTER_ALL_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
+
+
+def _clean_effort_list(raw, valid_effort) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(v for v in raw if isinstance(v, str) and v and valid_effort(v)))
+
+
+def _extract_efforts(item: dict, backend: str, base_url, model_id: str, effort_levels, valid_effort) -> list[str]:
+    """Extract advertised reasoning effort IDs across common /v1/models dialects."""
+    reasoning = item.get("reasoning") if isinstance(item.get("reasoning"), dict) else None
+    if reasoning is not None and "supported_efforts" in reasoning:
+        raw_supported = reasoning.get("supported_efforts")
+        if raw_supported is None:
+            # On OpenRouter, null explicitly means all documented effort values;
+            # on other gateways it typically means unspecified.
+            efforts = list(_OPENROUTER_ALL_EFFORTS) if backend == "openrouter" else []
+        else:
+            efforts = _clean_effort_list(raw_supported, valid_effort)
+        if reasoning.get("mandatory"):
+            efforts = [level for level in efforts if level != "none"]
+        if efforts or backend == "openrouter":
+            return efforts
+
+    efforts = _clean_effort_list(item.get("reasoning_levels"), valid_effort)
+    if efforts:
+        return efforts
+
+    supported_levels = item.get("supported_reasoning_levels")
+    if isinstance(supported_levels, list):
+        efforts = list(dict.fromkeys(
+            v for entry in supported_levels
+            if isinstance(entry, dict)
+            for v in (entry.get("effort"),)
+            if isinstance(v, str) and v and valid_effort(v)
+        ))
+        if efforts:
+            return efforts
+
+    model_info = item.get("model_info") if isinstance(item.get("model_info"), dict) else {}
+    for candidate in (
+        item.get("reasoning_effort_levels"),
+        item.get("reasoning_efforts"),
+        model_info.get("reasoning_effort_levels"),
+    ):
+        efforts = _clean_effort_list(candidate, valid_effort)
+        if efforts:
+            return efforts
+
+    if backend == "openrouter":
+        return []
+    return effort_levels(backend, base_url, model_id)
+
+
+def _extract_default_effort(item: dict, efforts: list[str], valid_effort) -> str | None:
+    reasoning = item.get("reasoning") if isinstance(item.get("reasoning"), dict) else {}
+    for candidate in (reasoning.get("default_effort"), item.get("default_reasoning_effort")):
+        if (
+            isinstance(candidate, str)
+            and candidate
+            and candidate != "default"
+            and valid_effort(candidate)
+            and candidate in efforts
+        ):
+            return candidate
+    return None
+
+
+def _extract_images(item: dict) -> bool | None:
+    arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
+    modalities = arch.get("input_modalities")
+    if isinstance(modalities, list) and modalities:
+        return any(isinstance(m, str) and m.lower() == "image" for m in modalities)
+    top = item.get("modalities")
+    if isinstance(top, list) and top:
+        return any(isinstance(m, str) and m.lower() == "image" for m in top)
+    if isinstance(top, dict) and isinstance(top.get("input"), list) and top["input"]:
+        return any(isinstance(m, str) and m.lower() == "image" for m in top["input"])
+    return None
+
+
 def catalog(directory: Path, identifier: str, *, base_url: str | None = None, key: str | None = None) -> list[dict]:
-    """What a provider lists: [{id, name, efforts, base_url, images?}]. `efforts`: the model's
-    reasoning effort levels, as a gateway's catalog names them for each model; for a
-    provider's own endpoint, the levels its API tells apart (effort_levels).
+    """What a provider lists: [{id, name, efforts, base_url, effort_default?, images?, context_window?}].
+    `efforts`: the model's reasoning effort levels, as a gateway's catalog names them for each model;
+    for a provider's own endpoint without catalog metadata, the levels its API tells apart (effort_levels).
 
     Optional transient `base_url` / `key` override the saved config / environment for this
     request only (used while configuring a new API provider before saving). Neither value is
     persisted to disk or environment."""
-    from .runtime.decision.model import effort_levels
+    from .runtime.decision.model import effort_levels, valid_effort
 
     provider = PROVIDERS.get(identifier)
     if provider is None:
@@ -282,17 +364,9 @@ def catalog(directory: Path, identifier: str, *, base_url: str | None = None, ke
         model_id = item.get("id") or item.get("name")
         if not isinstance(model_id, str) or not model_id:
             continue
-        reasoning = item.get("reasoning") or {} if provider.backend == "openrouter" else {}
-        efforts = reasoning.get("supported_efforts", [])
-        if efforts is None:
-            # Null explicitly means all the gateway's documented effort values.
-            efforts = ["max", "xhigh", "high", "medium", "low", "minimal", "none"]
-        efforts = [level for level in efforts if level != "none" or not reasoning.get("mandatory")]
-        if provider.backend != "openrouter":
-            # A provider's own list of models says nothing of effort: the levels its API tells apart.
-            efforts = effort_levels(provider.backend, base, model_id)
-        # Whether it reads images, where the provider says (OpenRouter's input modalities).
-        modalities = (item.get("architecture") or {}).get("input_modalities")
+        efforts = _extract_efforts(item, provider.backend, base, model_id, effort_levels, valid_effort)
+        effort_default = _extract_default_effort(item, efforts, valid_effort)
+        images = _extract_images(item)
         raw_window = (
             item.get("context_length")
             or (item.get("top_provider") or {}).get("context_length")
@@ -303,7 +377,8 @@ def catalog(directory: Path, identifier: str, *, base_url: str | None = None, ke
         context_window = int(raw_window) if isinstance(raw_window, (int, float)) and not isinstance(raw_window, bool) and int(raw_window) > 0 else None
         models.append({"id": model_id, "name": item.get("display_name") or item.get("name") or model_id,
                        "efforts": efforts, "base_url": base if base != provider.base_url else None,
-                       **({"images": "image" in modalities} if isinstance(modalities, list) else {}),
+                       **({"effort_default": effort_default} if effort_default else {}),
+                       **({"images": images} if isinstance(images, bool) else {}),
                        **({"context_window": context_window} if context_window else {})})
     return models
 

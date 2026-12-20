@@ -661,10 +661,14 @@ def _describe_from_found(entry: dict, found: dict) -> dict:
                 model = parsed[0]
     if row is None:
         return dict(entry)
-    efforts = found["efforts"] if providers.is_agent(entry["provider"]) else list(row.get("efforts") or ())
-    options = list(found.get("options") or ()) if providers.is_agent(entry["provider"]) else []
-    effort_labels = dict(found.get("effort_labels") or {}) if providers.is_agent(entry["provider"]) else {}
-    effort_default = found.get("effort_default") if providers.is_agent(entry["provider"]) else None
+    is_ag = providers.is_agent(entry["provider"])
+    efforts = found["efforts"] if is_ag else list(row.get("efforts") or ())
+    options = list(found.get("options") or ()) if is_ag else []
+    effort_labels = dict(found.get("effort_labels") or {}) if is_ag else {}
+    raw_default = found.get("effort_default") if is_ag else row.get("effort_default")
+    effort_default = raw_default if (
+        is_ag or (isinstance(raw_default, str) and raw_default and raw_default != "default" and raw_default in efforts)
+    ) else None
     # a gateway names a model with its maker in front ("DeepSeek: DeepSeek V4.1 Flash"): the model's own name
     maker, _, name = str(row["name"]).partition(": ")
     name = name if name and len(maker) <= 24 and "/" not in maker else str(row["name"])

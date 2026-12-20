@@ -1948,10 +1948,19 @@ class TaskHandler(Handler):
                             next_model = parsed[0]
                 known = known or {}
                 is_ag = providers.is_agent(row["provider"])
-                efforts = found["efforts"] if is_ag else list(known.get("efforts") or ())
+                catalog_efforts = list(known.get("efforts") or ())
+                efforts = found["efforts"] if is_ag else (catalog_efforts or list(row.get("efforts") or ()))
                 options = list(found.get("options") or ()) if is_ag else list(row.get("options") or ())
                 effort_labels = dict(found.get("effort_labels") or {}) if is_ag else dict(row.get("effort_labels") or {})
-                effort_default = found.get("effort_default") if is_ag else row.get("effort_default")
+                if is_ag:
+                    effort_default = found.get("effort_default")
+                else:
+                    raw_default = known.get("effort_default") if catalog_efforts else row.get("effort_default")
+                    effort_default = (
+                        raw_default
+                        if isinstance(raw_default, str) and raw_default and raw_default != "default" and raw_default in efforts
+                        else None
+                    )
                 raw_win = known.get("context_window") if not is_ag else None
                 context_window = (
                     int(raw_win)

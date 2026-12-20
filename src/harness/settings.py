@@ -715,8 +715,23 @@ def _language(value):
     raise ValueError("system, zh, en, or a language code such as ja or pt-BR")
 
 
+def _reasoning_effort(value):
+    """model.reasoning_effort: 'default', a standard ladder level, or any valid provider effort ID."""
+    from harness.runtime.decision.model import valid_effort
+
+    if not isinstance(value, str):
+        raise ValueError("default or a provider reasoning effort ID")
+    text = value.strip()
+    if not text:
+        raise ValueError("default or a provider reasoning effort ID")
+    if text == "default" or valid_effort(text):
+        return text
+    raise ValueError("default or a provider reasoning effort ID")
+
+
 _CORE_CHECKS = {
       ("general", "language"): _language,  ("session", "environment"): _environment,
+    ("model", "reasoning_effort"): _reasoning_effort,
     ("environments", "rules"): _attach_rules,
     ("approvals", "rules"): _program_rules,
     ("access", "mcp"): access_mod.check_domain_bucket,

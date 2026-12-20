@@ -81,6 +81,7 @@ CORE_TESTS: tuple[str, ...] = (
     "test_host_tool_validation",
     "test_registry_sync",
     "test_output_token_defaults_and_truncation",
+    "test_catalog_reasoning_effort",
     "test_ui_plugin_hooks",
     "test_error_traceback_and_none_content",
     "test_avatar_package",
