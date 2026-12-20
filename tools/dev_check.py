@@ -179,6 +179,7 @@ AGENT_CONTRACT_TESTS: tuple[str, ...] = (
     "test_persist_tool_commentary",
     "test_channel_owner_commands",
     "test_space_processtree_lifecycle",
+    "test_external_agent_processtree",
 )
 
 WINDOWS_CORE_TESTS: tuple[str, ...] = (

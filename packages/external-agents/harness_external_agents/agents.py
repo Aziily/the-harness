@@ -22,6 +22,7 @@ HARNESS_CLAUDE_CODE_COMMAND / HARNESS_CODEX_COMMAND (a command line), else `clau
 `codex` on PATH.
 """
 
+import contextlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -36,7 +37,7 @@ import tempfile
 import threading
 import time
 
-from harness.sdk import Trace, approval, events, hidden_window_kwargs
+from harness.sdk import ProcessTree, Trace, approval, events, hidden_window_kwargs
 
 WAITING = "WAITING_FOR_CONFIRMATION"
 
@@ -86,6 +87,7 @@ class ExternalAgent:
         self.instruction = task
         self._closing = self._ended = False
         self._process = None
+        self._process_tree: ProcessTree | None = None
         self._charged = (0, 0.0)
         self._spans = {}
         self._lock = threading.Lock()
@@ -122,12 +124,21 @@ class ExternalAgent:
                 self._set_status("IDLE", reason="external_turn")
 
     def close(self) -> None:
-        self._closing = True
+        with self._lock:
+            self._closing = True
+            process = self._process
+            tree = self._process_tree
+            self._process_tree = None
         with self._asking:
             self._asking.notify_all()
-        process = self._process
-        if process is not None and process.poll() is None:
-            process.terminate()
+        if process is not None and process.stdin is not None:
+            with contextlib.suppress(OSError, ValueError):
+                process.stdin.close()
+        if tree is not None:
+            tree.terminate(force=True)
+        elif process is not None and process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.terminate()
 
     def confirm(self, accept: bool, reason: str = "", remember: str | None = None,
                 *, request_id: str | None = None) -> None:
@@ -277,39 +288,65 @@ class ExternalAgent:
         executable = self.command()
         if executable is None:
             return self._end("error", f"the {self.program} CLI is not installed or not on PATH ({self.install})")
+        with self._lock:
+            if self._closing:
+                return self._end("closed")
         try:
-            self._process = subprocess.Popen(self.argv(executable), cwd=self.workspace, env=self.environment(),
-                                             stdin=subprocess.PIPE if self.talks or self.multi_turn else subprocess.DEVNULL,
-                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                             encoding="utf-8", errors="replace", **hidden_window_kwargs())
+            proc = subprocess.Popen(self.argv(executable), cwd=self.workspace, env=self.environment(),
+                                    stdin=subprocess.PIPE if self.talks or self.multi_turn else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    encoding="utf-8", errors="replace", **hidden_window_kwargs(),
+                                    **({} if os.name == "nt" else {"start_new_session": True}))
         except OSError as error:
             return self._end("error", f"{self.program} could not start: {error}")
+        tree = ProcessTree(proc)
+        with self._lock:
+            self._process = proc
+            if self._closing:
+                cancelled = True
+            else:
+                self._process_tree = tree
+                cancelled = False
+        if cancelled:
+            tree.terminate(force=True)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError, ValueError):
+                    if pipe is not None:
+                        pipe.close()
+            with contextlib.suppress(OSError):
+                proc.wait()
+            return self._end("closed")
         threading.Thread(target=self._deadline, name=f"{self.kind}-budget", daemon=True).start()
         # Its stderr is read as it comes (a full pipe would stop the CLI); the end of it is kept.
         stderr = []
-        reading = threading.Thread(target=lambda: stderr.extend(self._process.stderr), name=f"{self.kind}-stderr",
+        reading = threading.Thread(target=lambda: stderr.extend(proc.stderr), name=f"{self.kind}-stderr",
                                    daemon=True)
         reading.start()
-        self.opened()
-        for line in self._process.stdout:
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                self.read(json.loads(line))
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-            self.charge_up()
-            if self._over_budget():
-                self.close()
-        code = self._process.wait()
-        reading.join(5)
-        for pipe in (self._process.stdin, self._process.stdout, self._process.stderr):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except OSError:
-                pass
+        try:
+            self.opened()
+            for line in proc.stdout:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    self.read(json.loads(line))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                self.charge_up()
+                if self._over_budget():
+                    self.close()
+            code = proc.wait()
+        finally:
+            with self._lock:
+                remaining_tree = self._process_tree
+                self._process_tree = None
+            if remaining_tree is not None:
+                remaining_tree.terminate(force=False, grace=0.5)
+            reading.join(5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError, ValueError):
+                    if pipe is not None:
+                        pipe.close()
         error = "".join(stderr[-50:]).strip()
         if self.summary["status"] == "budget_exhausted":
             self._end("budget_exhausted")

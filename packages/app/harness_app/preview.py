@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-import ctypes
+import contextlib
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,7 +34,6 @@ import re
 import secrets
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -44,7 +43,7 @@ from urllib.parse import quote, unquote, urlsplit
 import uuid
 import weakref
 
-from harness.sdk import hidden_window_kwargs
+from harness.sdk import ProcessTree, hidden_window_kwargs
 
 MAX_SERVICES = 8
 MAX_LOG_LINES = 200
@@ -275,200 +274,6 @@ def _safe_subpath_under(root_dir: Path, raw_subpath: str) -> tuple[Path, bool]:
     return resolved, ended_with_slash
 
 
-# -- Windows Job Object helper for leak-free process-tree cleanup --------------------------
-
-class _WinJobObject:
-    """Dedicated Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-
-    Guarantees that the managed preview server AND every descendant process it spawns are
-    terminated atomically on `terminate()` or even if the Ghost Bot host process crashes.
-    """
-
-    def __init__(self) -> None:
-        self._handle = None
-        self._k32 = None
-        if os.name != "nt":
-            return
-        from ctypes import wintypes
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        k32.SetInformationJobObject.restype = wintypes.BOOL
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        k32.AssignProcessToJobObject.restype = wintypes.BOOL
-        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k32.TerminateJobObject.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-
-        class _IO_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_uint64),
-                ("WriteOperationCount", ctypes.c_uint64),
-                ("OtherOperationCount", ctypes.c_uint64),
-                ("ReadTransferCount", ctypes.c_uint64),
-                ("WriteTransferCount", ctypes.c_uint64),
-                ("OtherTransferCount", ctypes.c_uint64),
-            ]
-
-        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ("IoInfo", _IO_COUNTERS),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        hjob = k32.CreateJobObjectW(None, None)
-        if not hjob:
-            return
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        ok = k32.SetInformationJobObject(hjob, 9, ctypes.byref(info), ctypes.sizeof(info))
-        if not ok:
-            k32.CloseHandle(hjob)
-            return
-        self._k32 = k32
-        self._handle = hjob
-
-    def assign(self, proc: subprocess.Popen) -> bool:
-        if self._handle is None or self._k32 is None:
-            return False
-        raw_handle = getattr(proc, "_handle", None)
-        if not raw_handle:
-            return False
-        try:
-            return bool(self._k32.AssignProcessToJobObject(self._handle, int(raw_handle)))
-        except Exception:
-            return False
-
-    def terminate(self) -> None:
-        handle = self._handle
-        k32 = self._k32
-        self._handle = None
-        if handle and k32 is not None:
-            try:
-                k32.TerminateJobObject(handle, 1)
-            except Exception:
-                pass
-            try:
-                k32.CloseHandle(handle)
-            except Exception:
-                pass
-
-
-def _terminate_process_tree(proc: subprocess.Popen | None, job: _WinJobObject | None = None) -> None:
-    """Terminate a spawned subprocess and its entire descendant tree across Windows/macOS/Linux."""
-    if job is not None:
-        job.terminate()
-    if proc is None:
-        return
-    if os.name == "nt":
-        if proc.poll() is not None:
-            return
-        try:
-            proc.wait(timeout=1.5)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                **hidden_window_kwargs(),
-            )
-        except Exception:
-            pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except Exception:
-            pass
-        return
-
-    # POSIX: always signal the dedicated process group started with start_new_session=True,
-    # even when the wrapper parent process has already exited while a child keeps running.
-    pgid = proc.pid
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
-        return
-    except Exception:
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            try:
-                os.killpg(pgid, 0)
-            except ProcessLookupError:
-                return
-            except PermissionError:
-                pass
-            except Exception:
-                return
-        time.sleep(0.05)
-
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    except Exception:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-
-    reap_deadline = time.monotonic() + 2.0
-    while time.monotonic() < reap_deadline:
-        if proc.poll() is not None:
-            try:
-                os.killpg(pgid, 0)
-            except ProcessLookupError:
-                return
-            except PermissionError:
-                pass
-            except Exception:
-                return
-        time.sleep(0.05)
-
-
 # -- Data models ---------------------------------------------------------------------------
 
 @dataclass
@@ -537,7 +342,7 @@ class ManagedPreviewService:
         self._logs: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self._logs_lock = threading.Lock()
         self._closed = False
-        self._job: _WinJobObject | None = None
+        self._tree: ProcessTree | None = None
         self._proc: subprocess.Popen | None = None
         self._exit_code: int | None = None
         self._spawn(env)
@@ -555,18 +360,8 @@ class ManagedPreviewService:
             kwargs.update(hidden_window_kwargs())
         else:
             kwargs["start_new_session"] = True
-        job = _WinJobObject() if os.name == "nt" else None
-        try:
-            self._proc = subprocess.Popen(self.resolved_argv, **kwargs)
-        except Exception:
-            if job is not None:
-                job.terminate()
-            raise
-        if job is not None:
-            if job.assign(self._proc):
-                self._job = job
-            else:
-                job.terminate()
+        self._proc = subprocess.Popen(self.resolved_argv, **kwargs)
+        self._tree = ProcessTree(self._proc)
         threading.Thread(target=self._drain_output, name=f"preview-log-{self.id}", daemon=True).start()
 
     def _drain_output(self) -> None:
@@ -638,8 +433,14 @@ class ManagedPreviewService:
             return
         self._closed = True
         proc, self._proc = self._proc, None
-        job, self._job = self._job, None
-        _terminate_process_tree(proc, job)
+        tree, self._tree = self._tree, None
+        if tree is not None:
+            tree.terminate(force=False, grace=2.0)
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
         if proc is not None and proc.returncode is not None:
             self._exit_code = int(proc.returncode)
 

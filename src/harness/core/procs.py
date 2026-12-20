@@ -500,9 +500,15 @@ class ProcessTree:
                 try:
                     os.killpg(self._pid, signal.SIGTERM)
                 except (ProcessLookupError, PermissionError, OSError):
+                    if self._process.poll() is None:
+                        with contextlib.suppress(OSError):
+                            self._process.terminate()
+                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                            self._process.wait(timeout=max(0.0, float(grace)))
                     return
                 deadline = time.monotonic() + max(0.0, float(grace))
                 while time.monotonic() < deadline:
+                    self._process.poll()
                     try:
                         os.killpg(self._pid, 0)
                     except (ProcessLookupError, PermissionError, OSError):
@@ -510,6 +516,9 @@ class ProcessTree:
                     time.sleep(min(0.025, max(0.0, deadline - time.monotonic())))
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.killpg(self._pid, signal.SIGKILL)
+                if self._process.poll() is None:
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        self._process.wait(timeout=2.0)
 
     def close(self) -> None:
         """Release any held OS handle (closing the Win32 Job Object also kills any survivors)."""

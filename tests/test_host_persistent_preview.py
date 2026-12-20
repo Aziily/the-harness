@@ -438,7 +438,9 @@ class TestManagedPreviewServiceLifecycle(unittest.TestCase):
             finally:
                 mgr.close()
 
-    def test_terminate_process_tree_posix_signals_pgroup_even_when_parent_exited(self):
+    def test_managed_service_stop_posix_signals_pgroup_even_when_parent_exited(self):
+        from harness.core import procs as core_procs
+
         calls: list[tuple[int, int]] = []
         probe_count = {"n": 0}
 
@@ -451,16 +453,22 @@ class TestManagedPreviewServiceLifecycle(unittest.TestCase):
 
         fake_proc = SimpleNamespace(pid=42424, poll=lambda: 0, returncode=0)
         with (
-            patch.object(app_preview.os, "name", "posix"),
-            patch.object(app_preview.os, "killpg", fake_killpg, create=True),
-            patch.object(app_preview.signal, "SIGTERM", 15, create=True),
-            patch.object(app_preview.signal, "SIGKILL", 9, create=True),
-            patch.object(app_preview.time, "sleep", lambda _s: None),
+            patch.object(core_procs.os, "name", "posix"),
+            patch.object(core_procs.os, "killpg", fake_killpg, create=True),
+            patch.object(core_procs.signal, "SIGTERM", 15, create=True),
+            patch.object(core_procs.signal, "SIGKILL", 9, create=True),
+            patch.object(core_procs.time, "sleep", lambda _s: None),
         ):
-            app_preview._terminate_process_tree(fake_proc)
+            svc = object.__new__(app_preview.ManagedPreviewService)
+            svc._closed = False
+            svc._proc = fake_proc
+            svc._tree = app_preview.ProcessTree(fake_proc)
+            svc._exit_code = None
+            svc.stop()
 
         self.assertIn((42424, 15), calls, "POSIX cleanup must send SIGTERM to pgid even after parent exited")
         self.assertGreaterEqual(probe_count["n"], 2)
+        self.assertEqual(svc._exit_code, 0)
 
         # Escalate to SIGKILL if a child in the process group ignores SIGTERM.
         kill_calls: list[tuple[int, int]] = []
@@ -478,14 +486,19 @@ class TestManagedPreviewServiceLifecycle(unittest.TestCase):
                 raise ProcessLookupError()
 
         with (
-            patch.object(app_preview.os, "name", "posix"),
-            patch.object(app_preview.os, "killpg", stubborn_killpg, create=True),
-            patch.object(app_preview.signal, "SIGTERM", 15, create=True),
-            patch.object(app_preview.signal, "SIGKILL", 9, create=True),
-            patch.object(app_preview.time, "monotonic", fake_monotonic),
-            patch.object(app_preview.time, "sleep", lambda _s: None),
+            patch.object(core_procs.os, "name", "posix"),
+            patch.object(core_procs.os, "killpg", stubborn_killpg, create=True),
+            patch.object(core_procs.signal, "SIGTERM", 15, create=True),
+            patch.object(core_procs.signal, "SIGKILL", 9, create=True),
+            patch.object(core_procs.time, "monotonic", fake_monotonic),
+            patch.object(core_procs.time, "sleep", lambda _s: None),
         ):
-            app_preview._terminate_process_tree(fake_proc)
+            svc = object.__new__(app_preview.ManagedPreviewService)
+            svc._closed = False
+            svc._proc = fake_proc
+            svc._tree = app_preview.ProcessTree(fake_proc)
+            svc._exit_code = None
+            svc.stop()
 
         self.assertIn((42424, 15), kill_calls)
         self.assertIn((42424, 9), kill_calls)
