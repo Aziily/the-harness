@@ -410,8 +410,43 @@ function sanitizeHtml(html, purifyLib) {
     return html
 }
 
+const MD_CACHE_MAX_ENTRIES = 256
+const MD_CACHE_MAX_CHARS = 4_000_000
+const MD_CACHE_ENTRY_MAX_CHARS = 500_000
+const mdCache = new Map()
+let mdCacheChars = 0
+
+function mdCachePrefix() {
+    let lang = 'en'
+    try {
+        const raw = (typeof document !== 'undefined' && document.documentElement.lang) || ''
+        if (raw.toLowerCase().startsWith('zh')) lang = 'zh'
+    } catch { /* default en */ }
+    const hasKatex = ((typeof globalThis !== 'undefined' && globalThis.katex) || defaultKatex) ? '1' : '0'
+    const hasHljs = (typeof window !== 'undefined' && window.hljs) ? '1' : '0'
+    const hasPurify = (DOMPurify && DOMPurify.isSupported && typeof DOMPurify.sanitize === 'function') ? '1' : '0'
+    return `${lang}:${hasKatex}${hasHljs}${hasPurify}:`
+}
+
+export function clearMarkdownCache() {
+    mdCache.clear()
+    mdCacheChars = 0
+}
+
 export function renderMarkdown(raw, opts = {}) {
     const src = String(raw ?? '').replace(/\r\n?/g, '\n')
+    const cacheable = opts.cache !== false && !opts.katex && !opts.purify && typeof opts.resolveMediaSrc !== 'function' && src.length <= MD_CACHE_ENTRY_MAX_CHARS
+    let cacheKey = ''
+    if (cacheable) {
+        cacheKey = mdCachePrefix() + src
+        const hit = mdCache.get(cacheKey)
+        if (hit !== undefined) {
+            // Refresh LRU order.
+            mdCache.delete(cacheKey)
+            mdCache.set(cacheKey, hit)
+            return hit
+        }
+    }
     const prevKatex = activeKatex
     const prevMedia = activeMediaResolver
     activeKatex = opts.katex || null
@@ -423,7 +458,19 @@ export function renderMarkdown(raw, opts = {}) {
         activeKatex = prevKatex
         activeMediaResolver = prevMedia
     }
-    return sanitizeHtml(parsed, opts.purify)
+    const clean = sanitizeHtml(parsed, opts.purify)
+    if (cacheable && clean.length <= MD_CACHE_ENTRY_MAX_CHARS) {
+        mdCache.set(cacheKey, clean)
+        mdCacheChars += clean.length
+        while (mdCache.size > MD_CACHE_MAX_ENTRIES || mdCacheChars > MD_CACHE_MAX_CHARS) {
+            const oldestKey = mdCache.keys().next().value
+            if (oldestKey === undefined) break
+            const oldestVal = mdCache.get(oldestKey)
+            mdCache.delete(oldestKey)
+            if (typeof oldestVal === 'string') mdCacheChars -= oldestVal.length
+        }
+    }
+    return clean
 }
 
 export const markdown = renderMarkdown

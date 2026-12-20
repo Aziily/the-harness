@@ -99,8 +99,15 @@ function stampTree(root) {
     for (const el of root.querySelectorAll('[data-step-key]')) {
         el._rawHtml = el.outerHTML
     }
-    for (const sum of root.querySelectorAll('details.act > summary')) {
+    for (const sum of root.querySelectorAll('details.act > summary, details.thinking > summary')) {
         sum._rawHtml = sum.outerHTML
+    }
+    if (root.classList && root.classList.contains('say') && root.classList.contains('live')) {
+        const md = root.querySelector(':scope > .md')
+        if (md) {
+            md._rawMdHtml = md.innerHTML
+            for (const ch of [...md.children]) ch._rawHtml = ch.outerHTML
+        }
     }
 }
 
@@ -260,6 +267,85 @@ function patchActivityRow(cur, next) {
     return true
 }
 
+function patchMdBlocks(curMd, nextMd) {
+    const nextChildren = [...nextMd.children]
+    if (!nextChildren.length) {
+        curMd.innerHTML = nextMd.innerHTML
+        return
+    }
+    let i = 0
+    while (i < curMd.children.length && i < nextChildren.length) {
+        const curChild = curMd.children[i]
+        const nextHtml = nextChildren[i].outerHTML
+        if (curChild._rawHtml === undefined) curChild._rawHtml = curChild.outerHTML
+        if (curChild._rawHtml !== nextHtml) break
+        i++
+    }
+    while (curMd.children.length > i) curMd.lastElementChild.remove()
+    for (; i < nextChildren.length; i++) {
+        const node = nextChildren[i]
+        node._rawHtml = node.outerHTML
+        curMd.appendChild(node)
+    }
+}
+
+function patchLiveRow(cur, next) {
+    if (!cur || !next || cur.tagName !== 'DIV' || next.tagName !== 'DIV') return false
+    if (!cur.classList.contains('say') || !cur.classList.contains('live')) return false
+    if (!next.classList.contains('say') || !next.classList.contains('live')) return false
+
+    const curSmall = cur.querySelector(':scope > small')
+    const nextSmall = next.querySelector(':scope > small')
+    if (curSmall && nextSmall && curSmall.textContent !== nextSmall.textContent) {
+        curSmall.textContent = nextSmall.textContent
+    }
+
+    const curThink = cur.querySelector(':scope > details.thinking')
+    const nextThink = next.querySelector(':scope > details.thinking')
+    if (curThink && nextThink) {
+        if (curThink.getAttribute('data-dk') !== nextThink.getAttribute('data-dk')) {
+            cur.replaceChild(nextThink, curThink)
+        } else {
+            const curSum = curThink.firstElementChild
+            const nextSum = nextThink.firstElementChild
+            if (curSum && nextSum) {
+                const nextSumHtml = nextSum.outerHTML
+                if (curSum._rawHtml !== nextSumHtml) {
+                    curSum.innerHTML = nextSum.innerHTML
+                    curSum._rawHtml = nextSumHtml
+                }
+            }
+            const curTx = curThink.querySelector(':scope > .tx')
+            const nextTx = nextThink.querySelector(':scope > .tx')
+            if (curTx && nextTx && curTx.textContent !== nextTx.textContent) {
+                curTx.textContent = nextTx.textContent
+            }
+        }
+    } else if (!curThink && nextThink) {
+        const curMdRef = cur.querySelector(':scope > .md')
+        cur.insertBefore(nextThink, curMdRef || null)
+    } else if (curThink && !nextThink) {
+        curThink.remove()
+    }
+
+    const curMd = cur.querySelector(':scope > .md')
+    const nextMd = next.querySelector(':scope > .md')
+    if (curMd && nextMd) {
+        const nextMdHtml = nextMd.innerHTML
+        if (curMd._rawMdHtml !== nextMdHtml) {
+            patchMdBlocks(curMd, nextMd)
+            curMd._rawMdHtml = nextMdHtml
+        }
+    } else if (!curMd && nextMd) {
+        nextMd._rawMdHtml = nextMd.innerHTML
+        for (const ch of [...nextMd.children]) ch._rawHtml = ch.outerHTML
+        cur.appendChild(nextMd)
+    } else if (curMd && !nextMd) {
+        curMd.remove()
+    }
+    return true
+}
+
 // Reconcile rendered row HTML against the live feed DOM:
 // - Existing rows are patched in-place (for .pe.acts) or replaced with .still (never replaying rise animation).
 // - When `prepend` is true, matching trailing rows stay mounted in-place and only the prepended prefix is inserted.
@@ -323,6 +409,7 @@ export function reconcileFeed(feed, html, { prepend = false } = {}) {
         const next = parseFragment(html[i])
         if (!cur || !next) break
         if (patchActivityRow(cur, next)) continue
+        if (patchLiveRow(cur, next)) continue
         const curQid = cur.getAttribute && cur.getAttribute('data-queue-id')
         const nextQid = next.getAttribute && next.getAttribute('data-queue-id')
         if (curQid && curQid === nextQid && cur.classList && cur.classList.contains('editing') && next.classList && next.classList.contains('editing')) {

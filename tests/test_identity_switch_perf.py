@@ -265,6 +265,196 @@ class ChatsSqlitePaginationAndSseTests(unittest.TestCase):
             finally:
                 restored_chats.close()
 
+    def test_chats_meta_cache_avoids_rereads_and_invalidates_on_change(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"HARNESS_HOME": folder, "HARNESS_DATA": folder}):
+            from harness_agent.places import chats as chats_mod
+            from harness_agent.places.chats import Chats
+            from harness_agent.memory.state import Identity
+
+            ident = Identity("perf-meta-cache")
+            chats = Chats(ident)
+            try:
+                # Prime cache once.
+                m1 = chats.meta("main")
+                self.assertEqual(m1["kind"], "main")
+                # Mutating returned dict must never poison the cache.
+                m1["title"] = "MUTATED_BY_CALLER"
+
+                read_calls = 0
+                orig_read = chats_mod.read
+
+                def counting_read(path, *a, **kw):
+                    nonlocal read_calls
+                    if Path(path).name == "meta.json":
+                        read_calls += 1
+                    return orig_read(path, *a, **kw)
+
+                with mock.patch.object(chats_mod, "read", counting_read):
+                    for _ in range(20):
+                        got = chats.meta("main")
+                        self.assertEqual(got["title"], "Main conversation")
+                    self.assertEqual(read_calls, 0, "steady-state chats.meta() must hit stat-validated cache")
+
+                    # Updating meta invalidates via (mtime_ns, size) change and serves updated title immediately.
+                    chats.update("main", title="Renamed Main Conversation")
+                    got2 = chats.meta("main")
+                    self.assertEqual(got2["title"], "Renamed Main Conversation")
+                    self.assertEqual(read_calls, 1)
+
+                    # Subsequent reads hit cache again.
+                    for _ in range(10):
+                        self.assertEqual(chats.meta("main")["title"], "Renamed Main Conversation")
+                    self.assertEqual(read_calls, 1)
+            finally:
+                chats.close()
+
+    def test_context_summary_caches_state_and_conversation_disk_reads(self):
+        import json
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"HARNESS_HOME": folder, "HARNESS_DATA": folder}):
+            from harness_agent.memory.state import Identity
+            from harness_agent.runtime import life_context as lc_mod
+
+            ident = Identity("perf-ctx-cache")
+            sess_dir = ident.directory / "sessions" / "main"
+            (sess_dir / "run").mkdir(parents=True, exist_ok=True)
+            state_path = sess_dir / "state.json"
+            conv_path = sess_dir / "run" / "conversation.json"
+            state_path.write_text(
+                json.dumps({"context": {"context_tokens": 1234, "window": 200000, "model": "m1"}, "messages": [{"role": "user", "content": "x" * 10000}]}),
+                encoding="utf-8",
+            )
+            conv_path.write_text(json.dumps({"backend_session": {"agent": "antigravity"}}), encoding="utf-8")
+
+            class DummyLife(lc_mod._LifeContextMixin):
+                def __init__(self, identity):
+                    self.identity = identity
+                    self.sessions = {}
+
+                def _chat(self, chat):
+                    return str(chat)
+
+            life = DummyLife(ident)
+            s1 = life.context_summary("main")
+            self.assertEqual(s1["context_tokens"], 1234)
+            self.assertTrue(s1["external"])
+
+            reads = []
+            orig_read = lc_mod.read
+
+            def spy_read(path, *a, **kw):
+                reads.append(Path(path).name)
+                return orig_read(path, *a, **kw)
+
+            with mock.patch.object(lc_mod, "read", spy_read):
+                for _ in range(25):
+                    s = life.context_summary("main")
+                    self.assertEqual(s["context_tokens"], 1234)
+                    self.assertTrue(s["external"])
+                self.assertEqual(reads, [], "unchanged state.json and conversation.json must not be re-read on context_summary()")
+
+                # Updating state.json invalidates immediately.
+                state_path.write_text(
+                    json.dumps({"context": {"context_tokens": 56789, "window": 200000, "model": "m1"}}),
+                    encoding="utf-8",
+                )
+                s2 = life.context_summary("main")
+                self.assertEqual(s2["context_tokens"], 56789)
+                self.assertEqual(reads, ["state.json"])
+
+    def test_sse_stream_coalesces_high_frequency_live_deltas_and_flushes_urgent_immediately(self):
+        import io
+        import json
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"HARNESS_HOME": folder, "HARNESS_DATA": folder}):
+            from harness_agent import host as agent_host
+            from harness_agent.places.chats import Chats
+            from harness_agent.memory.state import Identity
+
+            ident = Identity("perf-sse-coalesce")
+            chats = Chats(ident)
+            try:
+                chats.record("main", "user", text="hi")
+                fake_life = SimpleNamespace(
+                    alive=True,
+                    chats=chats,
+                    live={"main": {"job": "j1", "text": "", "reasoning": "t0", "since": 1.0}},
+                    busy={"main"},
+                    stopping=lambda _c: None,
+                    queue=lambda _c: {"chat": _c, "held": False, "running": {"id": "j1"}, "queued": []},
+                    context_summary=lambda _c: {"context_tokens": 100, "window": 1000},
+                    context=lambda _c: {"context_tokens": 100, "window": 1000},
+                )
+                fake_server = SimpleNamespace(background={"agent": SimpleNamespace(life=lambda _id: fake_life)})
+
+                buf = io.BytesIO()
+                first_text_written = threading.Event()
+                orig_write = buf.write
+
+                def spy_write(data):
+                    res = orig_write(data)
+                    if b'"text": "A"' in data:
+                        first_text_written.set()
+                    return res
+
+                buf.write = spy_write
+                fake_handler = SimpleNamespace(
+                    answered=False,
+                    wfile=buf,
+                    send_response=lambda _code: None,
+                    send_header=lambda _k, _v: None,
+                    end_headers=lambda: None,
+                )
+
+                def producer():
+                    time.sleep(0.02)
+                    # Phase transition: first text token -> must flush immediately.
+                    fake_life.live["main"] = {"job": "j1", "text": "A", "reasoning": "t0", "since": 1.0}
+                    chats.notify("main")
+                    first_text_written.wait(timeout=1.0)
+                    # Burst of 20 rapid pure-live text deltas back-to-back -> must coalesce.
+                    for i in range(1, 21):
+                        fake_life.live["main"] = {"job": "j1", "text": "A" + "x" * i, "reasoning": "t0", "since": 1.0}
+                        chats.notify("main")
+                    # Wait past one coalesce window (50ms) so coalesced batch flushes.
+                    time.sleep(0.09)
+                    # Urgent turn completion: live cleared + busy cleared -> must flush immediately.
+                    fake_life.live.pop("main", None)
+                    fake_life.busy.clear()
+                    chats.record("main", "reply", text="A" + "x" * 20)
+                    time.sleep(0.03)
+                    fake_life.alive = False
+                    chats.notify("main")
+
+                t = threading.Thread(target=producer, daemon=True)
+                t.start()
+                with mock.patch.object(agent_host, "_identity", lambda _b: ident):
+                    serve = agent_host.stream(fake_server, {"chat": "main", "after": str(chats.last_seq("main")), "slim": "1"})
+                    serve(fake_handler)
+                t.join(timeout=2.0)
+
+                raw = buf.getvalue().decode("utf-8")
+                payloads = [
+                    json.loads(line[len("data: "):])
+                    for line in raw.splitlines()
+                    if line.startswith("data: ")
+                ]
+                # Expected: initial frame + first-text frame + 1 coalesced burst frame + final reply frame (~4 frames, NOT 23).
+                self.assertGreaterEqual(len(payloads), 3)
+                self.assertLessEqual(len(payloads), 6, f"20 rapid live chunks must coalesce (got {len(payloads)} frames)")
+                live_texts = [(p.get("live") or {}).get("text") for p in payloads if p.get("live")]
+                self.assertIn("A", live_texts, "first text token transition must flush without delay")
+                self.assertIn("A" + "x" * 20, live_texts, "coalesced frame must deliver latest accumulated live text")
+                self.assertFalse(payloads[-1]["busy"], "final urgent completion frame must flush immediately")
+                self.assertTrue(any(r.get("event") == "reply" for r in (payloads[-1].get("records") or [])))
+            finally:
+                chats.close()
+
 
 if __name__ == "__main__":
     unittest.main()

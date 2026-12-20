@@ -779,10 +779,14 @@ def chat(server, body):
     return resp
 
 
+STREAM_LIVE_COALESCE_SEC = 0.05
+
+
 def stream(server, body):
     """GET {identity, chat, after, slim?}: event-driven Server-Sent Events stream pushing chat
     records and live reply chunks. Idle timeouts emit keepalive comments without reading disk
-    or acquiring Chats._lock."""
+    or acquiring Chats._lock. High-frequency pure-live text/reasoning deltas are coalesced at
+    STREAM_LIVE_COALESCE_SEC while records and phase/status transitions flush immediately."""
     import json
     import time
 
@@ -806,19 +810,28 @@ def stream(server, body):
         last_bg = None
         last_ctx_payload = None
         last_ping = time.monotonic()
+        last_live_emit = 0.0
+        pending_live_deadline = None
         first = True
         seen_ver = found.chats.chat_version(name)
         try:
             while found.alive:
                 if not first:
-                    changed, seen_ver = found.chats.wait_chat_change(name, seen_ver, timeout=15.0)
+                    wait_timeout = (
+                        max(0.0, pending_live_deadline - time.monotonic())
+                        if pending_live_deadline is not None
+                        else 15.0
+                    )
+                    changed, seen_ver = found.chats.wait_chat_change(name, seen_ver, timeout=wait_timeout)
                     if not found.alive:
                         break
                     if not changed:
-                        handler.wfile.write(b": keepalive\n\n")
-                        handler.wfile.flush()
-                        last_ping = time.monotonic()
-                        continue
+                        if pending_live_deadline is None:
+                            handler.wfile.write(b": keepalive\n\n")
+                            handler.wfile.flush()
+                            last_ping = time.monotonic()
+                            continue
+                        pending_live_deadline = None
                 with found.chats.together():
                     if cursor <= 0 or found.chats.last_seq(name) > cursor:
                         records = found.chats.read(name, after=cursor, limit=0 if cursor > 0 else 500, slim=slim)
@@ -840,7 +853,38 @@ def stream(server, body):
                 meta_sig = (meta.get("title"), meta.get("title_source"), meta.get("mode"), meta.get("model"))
                 queue_sig = (is_busy, is_stopping, (q.get("running") or {}).get("id"), len(q.get("queued") or ()), bool(q.get("held")))
                 ctx_sig = (ctx_sum.get("context_tokens"), ctx_sum.get("window"))
-                if first or records or live_sig != last_live or meta_sig != last_meta or queue_sig != last_queue or ctx_sig != last_ctx or bg_sig != last_bg:
+                urgent_changed = (
+                    first
+                    or bool(records)
+                    or meta_sig != last_meta
+                    or queue_sig != last_queue
+                    or ctx_sig != last_ctx
+                    or bg_sig != last_bg
+                )
+                live_changed = live_sig != last_live
+                live_phase_changed = (
+                    live_changed
+                    and (
+                        (live_sig is None) != (last_live is None)
+                        or (live_sig is not None and last_live is not None and (
+                            live_sig[2] != last_live[2]
+                            or live_sig[3] != last_live[3]
+                            or bool(live_sig[0]) != bool(last_live[0])
+                        ))
+                    )
+                )
+                if urgent_changed or live_phase_changed or live_changed:
+                    now_m = time.monotonic()
+                    coalesce_s = max(0.0, float(STREAM_LIVE_COALESCE_SEC))
+                    if (
+                        not urgent_changed
+                        and not live_phase_changed
+                        and coalesce_s > 0.0
+                        and (now_m - last_live_emit) < coalesce_s
+                    ):
+                        pending_live_deadline = last_live_emit + coalesce_s
+                        continue
+                    pending_live_deadline = None
                     if records:
                         cursor = records[-1]["seq"]
                     need_full_ctx = first or bool(records) or ctx_sig != last_ctx or last_ctx_payload is None
@@ -857,8 +901,10 @@ def stream(server, body):
                                **({"background": bg} if isinstance(bg, dict) else {})}
                     handler.wfile.write(f"event: chat\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
                     handler.wfile.flush()
-                    last_ping = time.monotonic()
+                    last_ping = now_m
+                    last_live_emit = now_m
                 elif time.monotonic() - last_ping >= 15.0:
+                    pending_live_deadline = None
                     handler.wfile.write(b": keepalive\n\n")
                     handler.wfile.flush()
                     last_ping = time.monotonic()

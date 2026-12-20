@@ -312,6 +312,7 @@ function drawBar() {
     s.title = kind === 'presence' ? presence : ''
 }
 function drawChat(opts = {}) {
+    cancelStreamDraw()
     if (app.view !== 'chat') return
     drawBar(); drawDiffBar()
     if (app.identity && app.identity.moved) {
@@ -499,7 +500,12 @@ function applyChatPayload(id, chat, got, { fromStream = false, initial = false, 
     const ctxChanged = prevCtx.context_tokens !== curCtx.context_tokens
         || prevCtx.input_tokens !== curCtx.input_tokens
         || prevCtx.window !== curCtx.window
-    drawChat()
+    if (fromStream && !initial && !addedRecords && wasBusy === nowBusy) {
+        scheduleStreamDraw(epoch, id, chat)
+    } else {
+        cancelStreamDraw()
+        drawChat()
+    }
     if (!initial && addedRecords) {
         for (const rec of unseen) {
             if (rec && rec.event === 'preview' && rec.url) {
@@ -522,8 +528,41 @@ function applyChatPayload(id, chat, got, { fromStream = false, initial = false, 
     }
 }
 
+const STREAM_DRAW_MIN_MS = 40
+let streamDrawTimer = null, streamDrawRaf = null, lastStreamDrawAt = 0
+function cancelStreamDraw() {
+    if (streamDrawTimer !== null) { clearTimeout(streamDrawTimer); streamDrawTimer = null }
+    if (streamDrawRaf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(streamDrawRaf)
+    }
+    streamDrawRaf = null
+}
+function scheduleStreamDraw(epoch, id, chat) {
+    if (typeof requestAnimationFrame !== 'function') {
+        drawChat()
+        return
+    }
+    if (streamDrawTimer !== null || streamDrawRaf !== null) return
+    const flush = () => {
+        streamDrawRaf = null
+        if (epoch !== identityEpoch || app.view !== 'chat' || app.chat !== chat || app.identity.id !== id) return
+        lastStreamDrawAt = Date.now()
+        drawChat()
+    }
+    const wait = Math.max(0, STREAM_DRAW_MIN_MS - (Date.now() - lastStreamDrawAt))
+    if (wait > 0) {
+        streamDrawTimer = setTimeout(() => {
+            streamDrawTimer = null
+            streamDrawRaf = requestAnimationFrame(flush)
+        }, wait)
+    } else {
+        streamDrawRaf = requestAnimationFrame(flush)
+    }
+}
+
 let chatStream = null, streamKey = '', streamUp = false
 function closeChatStream() {
+    cancelStreamDraw()
     if (chatStream) { try { chatStream.close() } catch { /* ignore */ } chatStream = null }
     streamKey = ''; streamUp = false
 }

@@ -2018,7 +2018,7 @@ function liveCommentaryRow(live, ctx) {
     const thinking = live.reasoning && mode !== 'hidden'
         ? `<details class="thinking" data-dk="live:thinking:done"><summary>${icon('right', 12)}<span>${esc(thoughtSummaryLabel(live.thinking_seconds))}</span></summary><div class="tx">${esc(live.reasoning)}</div></details>`
         : ''
-    return `<div class="pe say"><small>${esc(ctx.name)}</small>${thinking}<div class="md">${markdown(live.text)}</div></div>`
+    return `<div class="pe say"><small>${esc(ctx.name)}</small>${thinking}<div class="md">${markdown(live.text, { cache: false })}</div></div>`
 }
 
 // The reply being written (the contract's `live`): unified single-line status language across
@@ -2061,6 +2061,6 @@ export function liveRow(live, ctx, now = null) {
     const thinking = live.reasoning && mode !== 'hidden'
         ? `<details class="thinking" data-dk="${answerDk}"><summary>${icon('right', 12)}<span>${esc(thoughtSummaryLabel(live.thinking_seconds))}</span></summary><div class="tx">${esc(live.reasoning)}</div></details>`
         : ''
-    return `<div class="pe say live"><small>${esc(ctx.name)}</small>${thinking}<div class="md">${markdown(live.text)}</div></div>`
+    return `<div class="pe say live"><small>${esc(ctx.name)}</small>${thinking}<div class="md">${markdown(live.text, { cache: false })}</div></div>`
 }
 export const working = (ctx = null) => `<div class="pe think${ctx && ctx.stopping ? ' stopping' : ''}" role="status"><span class="spin"></span><span class="t ts-sum">${esc(ctx && ctx.stopping ? tt('正在停止…', 'Stopping…') : tt('工作中', 'Working'))}</span></div>`

@@ -704,6 +704,7 @@ class Chats:
         self._legacy_updated: dict[str, tuple[tuple[int, int], float]] = {}
         self._legacy_preview: dict[str, tuple[tuple[int, int], str]] = {}
         self._kind_cache: dict[str, str] = {}
+        self._meta_cache: dict[str, tuple[tuple[int, int], dict]] = {}
         self._conn: sqlite3.Connection | None = None
         self._sqlite_timeout_sec: float = _SQLITE_TIMEOUT_SEC
         self._sqlite_busy_timeout_ms: int = _SQLITE_BUSY_TIMEOUT_MS
@@ -1071,13 +1072,26 @@ class Chats:
         with self._lock:
             folder = self.folder(chat)
             meta_path = folder / "meta.json"
-            if meta_path.exists():
+            try:
+                st = meta_path.stat()
+            except OSError:
+                st = None
+            if st is not None:
+                sig = (st.st_mtime_ns, st.st_size)
+                cached = self._meta_cache.get(chat)
+                if cached is not None and cached[0] == sig:
+                    return dict(cached[1])
                 meta = read(meta_path, None, recover=True)
                 if not isinstance(meta, dict):
+                    self._meta_cache.pop(chat, None)
                     meta = self._recover_meta(chat, folder)
-            else:
-                # A conversation of an earlier version (state.json, no meta): read only.
-                meta = self._recover_meta(chat, folder, kind="earlier")
+                    return self._normalize_title_source(chat, meta)
+                norm = self._normalize_title_source(chat, meta)
+                self._meta_cache[chat] = (sig, dict(norm))
+                return dict(norm)
+            self._meta_cache.pop(chat, None)
+            # A conversation of an earlier version (state.json, no meta): read only.
+            meta = self._recover_meta(chat, folder, kind="earlier")
             return self._normalize_title_source(chat, meta)
 
     def ensure(self, chat, *, kind, title, place=None, thing=None, title_source=None) -> dict:
@@ -1839,6 +1853,8 @@ class Chats:
             self._migrated_cache.pop(target, None)
             self._legacy_updated.pop(target, None)
             self._legacy_preview.pop(target, None)
+            self._meta_cache.pop(target, None)
+            self._kind_cache.pop(target, None)
 
     def _known(self, chat) -> str:
         if not chat or chat not in self.ids():

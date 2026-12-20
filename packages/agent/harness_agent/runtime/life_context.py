@@ -42,16 +42,43 @@ life__calendar(op="update", id="...", until=None, outcome="..."); due entries wa
 class _LifeContextMixin:
     """Context assembly, Behavior Tree context providers, capability headers, and experience helpers."""
 
-    def _context_state(self, chat_name: str) -> tuple[dict, dict, bool]:
+    def _context_state(self, chat_name: str, *, need_messages: bool = True) -> tuple[dict, dict, bool]:
         """Load session state, normalized context occupancy, and whether the chat runs an
         external ACP agent (whose prompt assembly is opaque to Harness)."""
         sess = self.sessions.get(chat_name)
         state = getattr(sess, "state", None)
         if state is None:
-            try:
-                state = read(self.identity.directory / "sessions" / chat_name / "state.json", {})
-            except (OSError, ValueError):
-                state = {}
+            state_path = self.identity.directory / "sessions" / chat_name / "state.json"
+            if not need_messages:
+                cache = getattr(self, "_ctx_state_summary_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._ctx_state_summary_cache = cache
+                try:
+                    st = state_path.stat()
+                    sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    sig = None
+                if sig is not None:
+                    hit = cache.get(chat_name)
+                    if hit is not None and hit[0] == sig:
+                        state = hit[1]
+                    else:
+                        try:
+                            loaded = read(state_path, {})
+                        except (OSError, ValueError):
+                            loaded = {}
+                        ctx_only = loaded.get("context") if isinstance(loaded, dict) and isinstance(loaded.get("context"), dict) else {}
+                        state = {"context": dict(ctx_only)}
+                        cache[chat_name] = (sig, state)
+                else:
+                    cache.pop(chat_name, None)
+                    state = {}
+            else:
+                try:
+                    state = read(state_path, {})
+                except (OSError, ValueError):
+                    state = {}
         if not isinstance(state, dict):
             state = {}
         last = state.get("context") if isinstance(state.get("context"), dict) else {}
@@ -61,12 +88,32 @@ class _LifeContextMixin:
             or getattr(getattr(sess, "chat", None), "backend", None) == "acp"
         )
         if not is_external:
+            conv_path = self.identity.directory / "sessions" / chat_name / "run" / "conversation.json"
+            ext_cache = getattr(self, "_ctx_conv_ext_cache", None)
+            if ext_cache is None:
+                ext_cache = {}
+                self._ctx_conv_ext_cache = ext_cache
             try:
-                conv = read(self.identity.directory / "sessions" / chat_name / "run" / "conversation.json", {})
-                if isinstance(conv, dict) and isinstance(conv.get("backend_session"), dict) and conv["backend_session"].get("agent"):
-                    is_external = True
-            except (OSError, ValueError):
-                pass
+                cst = conv_path.stat()
+                csig = (cst.st_mtime_ns, cst.st_size)
+            except OSError:
+                csig = None
+            if csig is not None:
+                chit = ext_cache.get(chat_name)
+                if chit is not None and chit[0] == csig:
+                    is_external = chit[1]
+                else:
+                    found_ext = False
+                    try:
+                        conv = read(conv_path, {})
+                        if isinstance(conv, dict) and isinstance(conv.get("backend_session"), dict) and conv["backend_session"].get("agent"):
+                            found_ext = True
+                    except (OSError, ValueError):
+                        pass
+                    ext_cache[chat_name] = (csig, found_ext)
+                    is_external = found_ext
+            else:
+                ext_cache.pop(chat_name, None)
         raw_win = last.get("window")
         window = int(raw_win) if isinstance(raw_win, (int, float)) and not isinstance(raw_win, bool) and raw_win > 0 else None
         raw_ctx = last.get("context_tokens")
@@ -106,7 +153,7 @@ class _LifeContextMixin:
     def context_summary(self, chat) -> dict:
         """Lightweight context summary (context_tokens, window, model) without file scans."""
         chat_name = self._chat(chat)
-        _, ctx, _ = self._context_state(chat_name)
+        _, ctx, _ = self._context_state(chat_name, need_messages=False)
         return {
             "context_tokens": ctx["context_tokens"],
             "input_tokens": ctx["context_tokens"],
