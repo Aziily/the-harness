@@ -50,7 +50,6 @@ the-harness                       # launch terminal chat (or: the-harness app)
 
 > **No API key required to start:** Already signed in to **Claude Code**, **Codex**, or **Gemini CLI**? First launch detects them automatically and runs under your existing plan, or connect OpenRouter, OpenAI, Anthropic, DeepSeek, Qwen, or local **Ollama**.
 
-<!-- To embed native GitHub inline video autoplay, drag design/site-preview/web/ghost/demo/stronger.dark.en.mp4 into GitHub's web editor here -->
 <p align="center">
   <a href="https://agent.lmms-lab.com">
     <picture>

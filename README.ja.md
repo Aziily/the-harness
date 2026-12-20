@@ -44,7 +44,6 @@ the-harness                       # launch terminal chat (or: the-harness app)
 
 > **API キーなしで使い始められます：** **Claude Code**、**Codex**、**Gemini CLI** にログイン済みなら、初回起動時に自動検出し、既存のプランで動作します。OpenRouter、OpenAI、Anthropic、DeepSeek、Qwen、ローカルの **Ollama** に接続することもできます。
 
-<!-- To embed native GitHub inline video autoplay, drag design/site-preview/web/ghost/demo/stronger.dark.en.mp4 into GitHub's web editor here -->
 <p align="center">
   <a href="https://agent.lmms-lab.com">
     <picture>

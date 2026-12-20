@@ -50,7 +50,6 @@ the-harness                       # 启动终端对话（或运行：the-harness
 
 > **免 API Key 直接启动：** 本机已登录 **Claude Code**、**Codex** 或 **Gemini CLI** 时，首次启动会自动检测并复用现有账号；也可以随时接入 OpenRouter、OpenAI、Anthropic、DeepSeek、Qwen 或本地 **Ollama**。
 
-<!-- 如需在 GitHub 网页端原生内嵌自动播放视频，可将 design/site-preview/web/ghost/demo/stronger.dark.zh.mp4 拖入 GitHub 网页编辑器此处 -->
 <p align="center">
   <a href="https://agent.lmms-lab.com/?lang=zh">
     <picture>
