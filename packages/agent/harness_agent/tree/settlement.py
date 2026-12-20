@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from threading import RLock
 from typing import Any
 
-from harness_agent.tree.dynamics import DEFAULT_TARGET_WAKE_RATE
+from harness_agent.tree.dynamics import DEFAULT_SERIAL_CAPACITY_RATE
 from harness_agent.tree.evolution import normalize_do_for_tree, normalize_event_view
 from harness_agent.tree.reactions import (
     _infer_kind,
@@ -58,12 +58,29 @@ class EvolutionSettler:
     """Track outstanding episodes and one-shot credit independently of delivery cursors."""
 
     def __init__(
-        self, *, target_wake_rate: float = DEFAULT_TARGET_WAKE_RATE, default_delay_s: float | None = None
+        self,
+        *,
+        capacity_rate: float | None = None,
+        target_wake_rate: float | None = None,
+        default_delay_s: float | None = None,
+        min_delay_s: float | None = None,
+        max_delay_s: float | None = None,
     ) -> None:
-        # lambda* is measured in wakes per second. Tests may override the period.
-        self.default_delay_s = (
-            1.0 / max(target_wake_rate, 1e-6) if default_delay_s is None else default_delay_s
+        # lambda_cap is measured in wakes per second. Tests may override the period.
+        rate = (
+            target_wake_rate
+            if target_wake_rate is not None
+            else (capacity_rate if capacity_rate is not None else DEFAULT_SERIAL_CAPACITY_RATE)
         )
+        if default_delay_s is not None:
+            self.default_delay_s = float(default_delay_s)
+        else:
+            raw_delay = 1.0 / max(float(rate), 1e-6)
+            if min_delay_s is not None:
+                raw_delay = max(float(min_delay_s), raw_delay)
+            if max_delay_s is not None:
+                raw_delay = min(float(max_delay_s), raw_delay)
+            self.default_delay_s = raw_delay
         self._lock = RLock()
         self._pending: dict[int, PendingWake] = {}
         self._claimed: set[int] = set()
@@ -80,10 +97,22 @@ class EvolutionSettler:
 
     @classmethod
     def from_state(
-        cls, data: dict[str, Any], *, target_wake_rate: float = DEFAULT_TARGET_WAKE_RATE,
+        cls,
+        data: dict[str, Any],
+        *,
+        capacity_rate: float | None = None,
+        target_wake_rate: float | None = None,
         default_delay_s: float | None = None,
+        min_delay_s: float | None = None,
+        max_delay_s: float | None = None,
     ) -> EvolutionSettler:
-        queue = cls(target_wake_rate=target_wake_rate, default_delay_s=default_delay_s)
+        queue = cls(
+            capacity_rate=capacity_rate,
+            target_wake_rate=target_wake_rate,
+            default_delay_s=default_delay_s,
+            min_delay_s=min_delay_s,
+            max_delay_s=max_delay_s,
+        )
         for row in data.get("settled", ()):
             receipt = SettlementOutcome(
                 **{**row, "precursor_nodes": tuple(row["precursor_nodes"])}

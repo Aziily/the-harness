@@ -28,7 +28,7 @@ from harness.sdk import atomic_read_text, atomic_write, file_lock, sha256
 from harness_agent.places.chats import MAIN, MAINTENANCE
 from harness_agent.memory.experience import classify_action_signal
 from harness_agent.memory.state import read as read_json_file, save as save_json_file
-from harness_agent.tree.dynamics import DEFAULT_TARGET_WAKE_RATE
+from harness_agent.tree.dynamics import DEFAULT_SERIAL_CAPACITY_RATE, DEFAULT_TAU_WAKE_RATE
 from harness_agent.tree.evolution import (
     BLANK_MODEL_SYSTEM_PROMPT,
     SolidifyResult,
@@ -4949,8 +4949,21 @@ class MaintenanceEngine:
         if pending_only:
             data = {"pending": data.get("pending", ())}
         dynamics = getattr(getattr(self.life, "tree", None), "dynamics", None)
+        cap_rate = getattr(
+            dynamics,
+            "capacity_rate",
+            getattr(dynamics, "target_wake_rate", DEFAULT_SERIAL_CAPACITY_RATE),
+        )
+        cap_state = getattr(dynamics, "_cap", None)
+        is_fixed = cap_state is not None and getattr(cap_state, "fixed_rate", None) is not None
+        tau_cap = float(getattr(dynamics, "tau_wake_rate", DEFAULT_TAU_WAKE_RATE))
+        # Physical world-reply settling horizon stays within [tau/3, tau] under live capacity
+        # so fast local/subscription turn speeds never prematurely expire peer replies, while
+        # explicit fixed-rate overrides keep exact `1 / fixed_rate`.
+        min_delay = None if is_fixed else tau_cap / 3.0
+        max_delay = None if is_fixed else tau_cap
         return EvolutionSettler.from_state(
-            data, target_wake_rate=getattr(dynamics, "target_wake_rate", DEFAULT_TARGET_WAKE_RATE),
+            data, capacity_rate=cap_rate, min_delay_s=min_delay, max_delay_s=max_delay,
         )
 
     def next_settlement_deadline(self) -> float | None:

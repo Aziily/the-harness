@@ -106,8 +106,10 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
         self.clock.advance(5.0)
         self.commons.post_message("lounge", "looks good", sender_id="bob", sender_name="Bob", reply_to=on_time["id"])
         late = self._wake(life, ev, post="second draft is up")
-        delay = 1 / life.tree.dynamics.target_wake_rate
-        self.clock.advance(delay + 5.0)  # past the second wake's deadline, then the answer arrives
+        late_deadline = max(
+            p["deadline_ts"] for p in life.maintenance._read_state_unlocked()["settler"]["pending"]
+        )
+        self.clock.advance((late_deadline - self.clock()) + 5.0)  # past the second wake's deadline, then the answer arrives
         self.commons.post_message("lounge", "too late", sender_id="bob", sender_name="Bob", reply_to=late["id"])
         pending = life.maintenance._read_state_unlocked()["settler"]["pending"]
         self.assertEqual(len(pending), 2)
@@ -211,6 +213,8 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
     def test_05_absorption_moves_class_off_model_and_total_rate_holds(self) -> None:
         life = self._life(state.create("closure-five"))
         tree, dyn = life.tree, life.tree.dynamics
+        # Resource-bound phase: configure a real physical daily call limit (72 calls/day = 3.0/h).
+        life.identity.set_setting("daily_calls", 72)
         free = dict(life._view(chat=MAIN, now=self.clock())["facts"])
         free.update({"asleep": False, "paused": False, "busy": False, "chat_busy": False,
                      "proactive_mode": "on", "pace_ok": True, "idle_settled": False})

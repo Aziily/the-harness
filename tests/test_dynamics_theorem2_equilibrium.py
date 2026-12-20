@@ -42,11 +42,14 @@ for _p in (
         sys.path.insert(0, _p)
 
 from harness_agent.tree.dynamics import (  # noqa: E402
-    DEFAULT_TARGET_WAKE_RATE,
+    DEFAULT_AIMD_BETA,
+    DEFAULT_COST_MIN,
+    DEFAULT_SERIAL_CAPACITY_RATE,
     DEFAULT_TAU_WAKE_RATE,
     DEFAULT_THRESHOLD_GAIN,
     DEFAULT_THRESHOLD_MAX,
     DEFAULT_THRESHOLD_MIN,
+    DEFAULT_TURN_SECONDS,
     GATE_DRIVE_SUPREMUM,
     REFRACTORY_THRESHOLD,
     CognitiveDynamics,
@@ -58,7 +61,8 @@ from harness_agent.tree.dynamics import (  # noqa: E402
 )
 
 TAU = DEFAULT_TAU_WAKE_RATE
-LSTAR = DEFAULT_TARGET_WAKE_RATE
+# Pinned physical capacity rate used in synthetic RK4 / mean-field / event-level reference tests.
+LSTAR = 3.0 / 3600.0
 KAPPA = DEFAULT_THRESHOLD_GAIN
 G_LO = DEFAULT_THRESHOLD_MIN
 G_HI = DEFAULT_THRESHOLD_MAX
@@ -69,9 +73,9 @@ N_KAPPA = 0.05
 N_HI = 1.3
 
 
-def _anchored(lam0: float, gam0: float, t0: float, *, narrow: bool = False) -> CognitiveDynamics:
+def _anchored(lam0: float, gam0: float, t0: float, *, narrow: bool = False, cap: float = LSTAR) -> CognitiveDynamics:
     kw = {"threshold_gain": N_KAPPA, "threshold_max": N_HI} if narrow else {}
-    dyn = CognitiveDynamics(path=None, **kw)
+    dyn = CognitiveDynamics(path=None, capacity_rate=cap, **kw)
     dyn._eq = EquilibriumState(wake_rate=lam0, threshold=gam0, updated_at=t0)
     return dyn
 
@@ -283,16 +287,16 @@ class MeanFieldEquilibriumTests(TestCase):
 
     def test_lyapunov_decreases_monotonically_from_high_and_low_states(self):
         pop = _population()
-        g_star = equilibrium_threshold(pop)
+        g_star = equilibrium_threshold(pop, capacity=LSTAR)
         self.assertTrue(G_LO < g_star < G_HI)
         self.assertAlmostEqual(expected_wake_rate(g_star, pop)["total"], LSTAR, delta=1e-12)
-        self.assertAlmostEqual(lyapunov_value(LSTAR, g_star, pop), 0.0, delta=1e-18)
-        for label, lam0, gam0 in (("high", 8.0 * LSTAR, G_LO), ("low", 0.0, G_HI)):
+        self.assertAlmostEqual(lyapunov_value(LSTAR, g_star, pop, capacity=LSTAR), 0.0, delta=1e-18)
+        for label, lam0, gam0 in (("high", 8.0 * LSTAR, G_LO), ("low", 0.0, G_HI), ("boundary_low", 0.2 * LSTAR, G_LO)):
             prev_v = None
-            v0 = lyapunov_value(lam0, gam0, pop)
+            v0 = lyapunov_value(lam0, gam0, pop, capacity=LSTAR)
             last = (lam0, gam0)
             for _t, lam, gam in _mean_field(pop, lam0, gam0, total=240_000.0, step=2.0):
-                v = lyapunov_value(lam, gam, pop)
+                v = lyapunov_value(lam, gam, pop, capacity=LSTAR)
                 self.assertGreaterEqual(v, -1e-18)
                 if prev_v is not None:
                     self.assertLessEqual(v, prev_v + 1e-15 * max(1.0, v0), label)
@@ -302,10 +306,30 @@ class MeanFieldEquilibriumTests(TestCase):
             self.assertAlmostEqual(last[1], g_star, delta=1e-6, msg=label)
             self.assertLess(prev_v, 1e-9 * v0, label)
 
+    def test_opportunity_bound_phase_drives_shadow_price_to_zero_in_finite_time(self):
+        # Phase 2 (KKT complementary slackness): Lambda(gamma_0, S) < lambda_cap => mu -> 0
+        # in finite time and lambda converges endogenously to Lambda(gamma_0, S).
+        quiet_pop = [
+            {"name": "rare_novelty", "kind": "active", "rate": 0.4 * LSTAR, "drive": 1.05},
+        ]
+        lam_nat = expected_wake_rate(G_LO, quiet_pop)["total"]
+        self.assertLess(lam_nat, LSTAR)
+        self.assertAlmostEqual(equilibrium_threshold(quiet_pop, capacity=LSTAR), G_LO, delta=1e-15)
+        hit_zero_at = None
+        last = (0.0, 0.0)
+        for t, lam, gam in _mean_field(quiet_pop, 4.0 * LSTAR, 1.35, total=120_000.0, step=2.0):
+            if hit_zero_at is None and gam <= G_LO + 1e-12:
+                hit_zero_at = t
+            last = (lam, gam)
+        self.assertIsNotNone(hit_zero_at)
+        self.assertLess(hit_zero_at, 60_000.0)
+        self.assertAlmostEqual(last[1], G_LO, delta=1e-12)
+        self.assertAlmostEqual(last[0], lam_nat, delta=1e-9)
+
     def test_enlarging_the_absorbed_set_lowers_gamma_and_shifts_rate_to_active(self):
         s1 = _population(covered=("digest",))
         s2 = _population(covered=("digest", "world_noise"))
-        g1 = equilibrium_threshold(s1)
+        g1 = equilibrium_threshold(s1, capacity=LSTAR)
         *_, (_t, lam1, gam1) = _mean_field(s1, 3.0 * LSTAR, 1.0, total=240_000.0, step=2.0)
         self.assertAlmostEqual(lam1, LSTAR, delta=1e-9)
         self.assertAlmostEqual(gam1, g1, delta=1e-6)
@@ -314,7 +338,7 @@ class MeanFieldEquilibriumTests(TestCase):
         dip = expected_wake_rate(gam1, s2)["total"]
         self.assertLess(dip, LSTAR)
         *_, (_t, lam2, gam2) = _mean_field(s2, lam1, gam1, total=240_000.0, step=2.0)
-        g2 = equilibrium_threshold(s2)
+        g2 = equilibrium_threshold(s2, capacity=LSTAR)
         after = expected_wake_rate(gam2, s2)
         self.assertAlmostEqual(lam2, LSTAR, delta=1e-9)
         self.assertAlmostEqual(gam2, g2, delta=1e-6)
@@ -324,24 +348,38 @@ class MeanFieldEquilibriumTests(TestCase):
         self.assertGreater(d_active, 0.0)
         self.assertAlmostEqual(d_active, -d_passive, delta=1e-9)
         self.assertAlmostEqual(after["total"], before["total"], delta=1e-9)
+        # Shadow-price cost also strictly falls once absorption relieves scarcity.
+        c1 = wake_cost(lam1, capacity=LSTAR, shadow_price=gam1 - G_LO)
+        c2 = wake_cost(lam2, capacity=LSTAR, shadow_price=gam2 - G_LO)
+        self.assertLess(c2, c1)
 
 
 class CostAndRewardTests(TestCase):
-    def test_cost_is_strictly_increasing_inside_the_unit_interval(self):
+    def test_cost_is_strictly_increasing_in_rate_and_shadow_price_inside_unit_interval(self):
         prev = None
         for i in range(4001):
             lam = LSTAR * i / 100.0
-            c = wake_cost(lam)
+            c = wake_cost(lam, capacity=LSTAR)
             self.assertTrue(0.0 < c < 1.0)
             if prev is not None:
                 self.assertGreater(c, prev)
             prev = c
-        self.assertAlmostEqual(wake_cost(0.0), 0.15, places=12)
-        self.assertAlmostEqual(wake_cost(LSTAR), 0.5, places=12)
-        self.assertLess(wake_cost(1e9), 0.85)
+        self.assertAlmostEqual(wake_cost(0.0, capacity=LSTAR), 0.15, places=12)
+        self.assertAlmostEqual(wake_cost(LSTAR, capacity=LSTAR), 0.5, places=12)
+        self.assertLess(wake_cost(1e9, capacity=LSTAR), 0.85)
+        # Strictly increasing in KKT shadow price mu and strictly decreasing in capacity.
+        prev_mu = None
+        for j in range(101):
+            mu = 0.05 * j
+            c_mu = wake_cost(LSTAR, capacity=LSTAR, shadow_price=mu)
+            self.assertTrue(0.0 < c_mu < 1.0)
+            if prev_mu is not None:
+                self.assertGreater(c_mu, prev_mu)
+            prev_mu = c_mu
+        self.assertGreater(wake_cost(LSTAR, capacity=LSTAR), wake_cost(LSTAR, capacity=10.0 * LSTAR))
 
     def test_reward_sign_invariants_and_cost_follows_the_wake_rate(self):
-        dyn = CognitiveDynamics(path=None)
+        dyn = CognitiveDynamics(path=None, capacity_rate=LSTAR)
         t = 5_000.0
         last_cost = None
         for k in range(40):
@@ -436,7 +474,7 @@ class EventLevelProcessTests(TestCase):
 
     def test_event_trajectory_is_bounded_and_settles_on_the_target_rate(self):
         pop = _population(covered=("digest",))
-        g_star = equilibrium_threshold(pop)
+        g_star = equilibrium_threshold(pop, capacity=LSTAR)
         for seed, lam0, gam0 in ((7, 8.0 * LSTAR, G_LO), (11, 0.0, G_HI)):
             out = self._run(pop, hours=600.0, seed=seed, lam0=lam0, gam0=gam0)
             self.assertGreater(out["steps"], 10_000)
@@ -451,8 +489,8 @@ class EventLevelProcessTests(TestCase):
     def test_event_trajectory_shifts_wakes_to_active_when_the_absorbed_set_grows(self):
         s1 = _population(covered=("digest",))
         s2 = _population(covered=("digest", "world_noise"))
-        a = self._run(s1, hours=600.0, seed=3, lam0=LSTAR, gam0=equilibrium_threshold(s1))
-        b = self._run(s2, hours=600.0, seed=3, lam0=LSTAR, gam0=equilibrium_threshold(s1))
+        a = self._run(s1, hours=600.0, seed=3, lam0=LSTAR, gam0=equilibrium_threshold(s1, capacity=LSTAR))
+        b = self._run(s2, hours=600.0, seed=3, lam0=LSTAR, gam0=equilibrium_threshold(s1, capacity=LSTAR))
         self.assertLess(b["gam_mean"], a["gam_mean"] - 0.02)
         self.assertAlmostEqual(b["lam_mean"] / LSTAR, 1.0, delta=0.05)
         share_a = a["wakes"]["active"] / max(1, a["wakes"]["active"] + a["wakes"]["passive"])
@@ -465,6 +503,7 @@ def _tension_run(hours: float, **kw) -> dict:
     way the tree does: an idle loop that restarts at the last wake and an unread loop that grows
     with a world change every four minutes. The stronger branch wakes when its gate drive reaches
     `gamma(t)`. A third branch without tags (no tension) is only watched."""
+    kw.setdefault("capacity_rate", LSTAR)
     dyn = CognitiveDynamics(path=None, **kw)
     t0 = 2_000_000.0
     idle = {"name": "idle_explore", "tags": ["idle", "rest", "explore"]}
@@ -577,7 +616,7 @@ class GateBoundTests(TestCase):
                 path.write_text(json.dumps({"format": 1, "states": {}, "equilibrium": {
                     "wake_rate": 2.0 * LSTAR, "threshold": stored, "updated_at": t0, "wake_count": 40,
                 }}), encoding="utf-8")
-                dyn = CognitiveDynamics(path=path)
+                dyn = CognitiveDynamics(path=path, capacity_rate=LSTAR)
                 self.assertAlmostEqual(dyn.wake_threshold(t0), loaded, places=12)
                 # no longer pinned: above-target rate keeps raising a threshold loaded at 1.3
                 if stored == 1.3:
@@ -590,7 +629,7 @@ class PersistenceAndCompatibilityTests(TestCase):
     def test_state_survives_a_reload_and_lives_outside_the_git_tree(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             path = Path(tmp) / "tree-dynamics.json"
-            dyn = CognitiveDynamics(path=path)
+            dyn = CognitiveDynamics(path=path, capacity_rate=LSTAR)
             t0 = 300_000.0
             dyn.record_wake(t0, woke=True, node_name="active_idle", persist=True)
             dyn.record_wake(t0 + 90.0, woke=True, persist=True)
@@ -601,33 +640,39 @@ class PersistenceAndCompatibilityTests(TestCase):
             for dt in (90.0, 900.0, 7_200.0, 60_000.0):
                 a = dyn.equilibrium_state(t0 + dt)
                 b = again.equilibrium_state(t0 + dt)
-                self.assertEqual(set(a), {"lambda", "gamma", "lambda_star", "cost"})
+                self.assertEqual(
+                    set(a),
+                    {"lambda", "gamma", "mu", "lambda_cap", "lambda_star", "cost", "regime", "binding_source"},
+                )
                 self.assertAlmostEqual(a["lambda"], b["lambda"], places=15)
                 self.assertAlmostEqual(a["gamma"], b["gamma"], places=12)
             clone = dyn.clone_memory()
             clone.record_wake(t0 + 100.0, woke=True, persist=True)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["equilibrium"]["wake_count"], 2)
 
-    def test_a_snapshot_without_the_homeostat_loads_at_the_neutral_state(self):
+    def test_a_snapshot_without_the_homeostat_loads_at_zero_rate_and_zero_shadow_price(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             path = Path(tmp) / "tree-dynamics.json"
             path.write_text(json.dumps({"format": 1, "states": {"x": {"slow_weight": 1.2}}}), encoding="utf-8")
             dyn = CognitiveDynamics(path=path)
             state = dyn.equilibrium_state(42_000.0)
-            self.assertAlmostEqual(state["lambda"], LSTAR, places=15)
+            self.assertAlmostEqual(state["lambda"], 0.0, places=15)
             self.assertAlmostEqual(state["gamma"], G_LO, places=15)
+            self.assertAlmostEqual(state["mu"], 0.0, places=15)
+            self.assertEqual(state["regime"], "opportunity_bound")
+            self.assertEqual(state["binding_source"], "serial")
+            self.assertAlmostEqual(state["lambda_cap"], DEFAULT_SERIAL_CAPACITY_RATE, places=12)
             self.assertAlmostEqual(dyn.state_of("x").slow_weight, 1.2, places=12)
-            # never observed before: the clock starts at the first instant it is asked about
             later = dyn.equilibrium_state(42_000.0 + 3_600.0)
-            self.assertAlmostEqual(later["lambda"], LSTAR * math.exp(-1.0), places=15)
+            self.assertAlmostEqual(later["lambda"], 0.0, places=15)
             self.assertAlmostEqual(later["gamma"], G_LO, places=15)
 
     def test_default_state_starts_open_and_tightens_only_on_evidence(self):
         """Upgrading an existing tree must not shut its branches: the first observed threshold is
-        `gamma_min`, it stays there while the wake rate is at or below target, and it rises only
-        under a sustained rate above target, then comes back."""
+        `gamma_min`, it stays there while the wake rate is at or below capacity, and it rises only
+        under a sustained rate above capacity, then comes back."""
         t0 = 900_000.0
-        dyn = CognitiveDynamics(path=None)
+        dyn = CognitiveDynamics(path=None, capacity_rate=LSTAR)
         self.assertAlmostEqual(dyn.wake_threshold(t0), G_LO, places=15)
         for name, weight in (("habit", 1.4), ("plain", 1.0), ("worn", 0.816), ("weak", 0.62)):
             dyn.set_slow_weight(name, weight, now=t0, persist=False)
@@ -638,13 +683,13 @@ class PersistenceAndCompatibilityTests(TestCase):
         self.assertGreaterEqual(dyn.gate_drive("plain", now=t0 + 300.0, precise=True), dyn.wake_threshold(t0 + 300.0))
         # no wakes for a day: nothing moves
         self.assertAlmostEqual(dyn.wake_threshold(t0 + 86_400.0), G_LO, places=15)
-        # waking exactly at the target rate for six hours barely lifts it
-        at_target = CognitiveDynamics(path=None)
+        # waking exactly at the capacity rate for six hours barely lifts it
+        at_target = CognitiveDynamics(path=None, capacity_rate=LSTAR)
         for k in range(18):
             at_target.record_wake(t0 + 1_200.0 * k, woke=True, persist=False)
         self.assertLess(at_target.wake_threshold(t0 + 6.0 * 3_600.0), G_LO + 0.06)
-        # three times the target rate for six hours tightens it well above a rested default branch
-        busy = CognitiveDynamics(path=None)
+        # three times the capacity rate for six hours tightens it well above a rested default branch
+        busy = CognitiveDynamics(path=None, capacity_rate=LSTAR)
         for k in range(54):
             busy.record_wake(t0 + 400.0 * k, woke=True, persist=False)
         peak = busy.wake_threshold(t0 + 6.0 * 3_600.0)
@@ -655,12 +700,12 @@ class PersistenceAndCompatibilityTests(TestCase):
 
     def test_numeric_threshold_calls_keep_their_old_behaviour(self):
         now = 5_000.0
-        dyn = CognitiveDynamics(path=None, threshold_initial=1.1)
+        dyn = CognitiveDynamics(path=None, capacity_rate=LSTAR, threshold_initial=1.1)
         dyn.record_activation("x", now=now, persist=False)
         for _ in range(30):
             dyn.record_wake(now, woke=True, persist=False)
         busy = dyn.next_threshold_crossing("x", threshold=REFRACTORY_THRESHOLD, now=now, include_activation=False)
-        plain = CognitiveDynamics(path=None)
+        plain = CognitiveDynamics(path=None, capacity_rate=LSTAR)
         plain.record_activation("x", now=now, persist=False)
         calm = plain.next_threshold_crossing("x", threshold=REFRACTORY_THRESHOLD, now=now, include_activation=False)
         self.assertIsNotNone(calm)
@@ -670,3 +715,169 @@ class PersistenceAndCompatibilityTests(TestCase):
         )
         # the moving threshold only enters when no number is given
         self.assertGreater(dyn.next_threshold_crossing("x", now=now, threshold=None), busy)
+
+
+class KKTPhysicalCapacityAndAIMDTests(TestCase):
+    def test_no_hardcoded_three_per_hour_constant_in_dynamics_module(self):
+        import harness_agent.tree.dynamics as dyn_mod
+
+        self.assertFalse(hasattr(dyn_mod, "DEFAULT_TARGET_WAKE_RATE"))
+        dyn = CognitiveDynamics(path=None)
+        eq = dyn.equilibrium_state(1_000.0)
+        self.assertEqual(eq["binding_source"], "serial")
+        self.assertAlmostEqual(eq["lambda_cap"], 1.0 / DEFAULT_TURN_SECONDS, places=12)
+        self.assertEqual(eq["mu"], 0.0)
+        self.assertEqual(eq["regime"], "opportunity_bound")
+
+    def test_budget_and_calls_derive_live_physical_capacity(self):
+        dyn = CognitiveDynamics(path=None)
+        t = 10_000.0
+        # 1. Priced API: $5 budget, $1 reserve, $0 spent, $0.10/wake, 10h remaining -> 4.0 wakes/h
+        eq = dyn.sync_capacity(
+            t,
+            daily_budget=5.0,
+            reserve=1.0,
+            spent_usd=0.0,
+            seconds_left_today=10.0 * 3600.0,
+            recent_costs_usd=[0.10, 0.10],
+        )
+        self.assertEqual(eq["binding_source"], "budget")
+        self.assertAlmostEqual(eq["lambda_cap"] * 3600.0, 4.0, places=6)
+        # Raising daily budget to $21 immediately raises lambda_cap to 20.0 wakes/h
+        eq_high = dyn.sync_capacity(
+            t + 60.0,
+            daily_budget=21.0,
+            reserve=1.0,
+            spent_usd=0.0,
+            seconds_left_today=10.0 * 3600.0,
+        )
+        self.assertEqual(eq_high["binding_source"], "budget")
+        self.assertAlmostEqual(eq_high["lambda_cap"] * 3600.0, 20.0, places=6)
+        # 2. Unpriced daily call cap tighter than budget binds automatically
+        eq_calls = dyn.sync_capacity(
+            t + 120.0,
+            daily_budget=21.0,
+            reserve=1.0,
+            spent_usd=0.0,
+            daily_calls=48,
+            unpriced_calls=0,
+            seconds_left_today=24.0 * 3600.0,
+        )
+        self.assertEqual(eq_calls["binding_source"], "calls")
+        self.assertAlmostEqual(eq_calls["lambda_cap"] * 3600.0, 2.0, places=6)
+        # 3. Switching to an unlimited subscription (both 0) drops artificial bounds back to serial
+        eq_unlim = dyn.sync_capacity(t + 180.0, daily_budget=0.0, daily_calls=0)
+        self.assertEqual(eq_unlim["binding_source"], "serial")
+        self.assertAlmostEqual(eq_unlim["lambda_cap"], 1.0 / DEFAULT_TURN_SECONDS, places=12)
+
+    def test_subscription_aimd_discovers_unknown_hidden_rate_limits_across_tiers(self):
+        def simulate_hidden_tier(hidden_per_hour: float) -> dict[str, float]:
+            hidden_rate = hidden_per_hour / 3600.0
+            dyn = CognitiveDynamics(path=None, initial_turn_seconds=20.0)
+            t = 100_000.0
+            accepted = 0
+            throttled = 0
+            # 120h simulated subscription run where demand wants up to 40/h (every 90s)
+            for step in range(4_800):
+                t += 90.0
+                eq = dyn.equilibrium_state(t)
+                # Demand branch with drive 1.15 competes against live threshold gamma(t)
+                if 1.15 < eq["gamma"]:
+                    continue
+                after = dyn.record_wake(t, woke=True, persist=False)
+                if after["lambda"] > hidden_rate:
+                    dyn.record_congestion(t, persist=False)
+                    throttled += 1
+                else:
+                    dyn.record_turn_metrics(t, duration_seconds=20.0, persist=False)
+                    accepted += 1
+            final = dyn.equilibrium_state(t)
+            return {
+                "aimd_per_hour": final["lambda_cap"] * 3600.0,
+                "binding": final["binding_source"],
+                "accepted_per_hour": accepted / 120.0,
+                "throttled": throttled,
+            }
+
+        pro = simulate_hidden_tier(5.0)
+        max_tier = simulate_hidden_tier(18.0)
+        self.assertEqual(pro["binding"], "aimd")
+        self.assertEqual(max_tier["binding"], "aimd")
+        # Both tiers self-discover their hidden capacity without any hardcoded rate constant
+        self.assertGreater(pro["aimd_per_hour"], 0.4 * 5.0)
+        self.assertLessEqual(pro["aimd_per_hour"], 1.1 * 5.0)
+        self.assertGreater(max_tier["aimd_per_hour"], 2.0 * pro["aimd_per_hour"])
+        self.assertLessEqual(max_tier["aimd_per_hour"], 1.1 * 18.0)
+        self.assertGreater(max_tier["accepted_per_hour"], 2.0 * pro["accepted_per_hour"])
+
+    def test_opportunity_bound_branches_self_tune_to_world_novelty_rate(self):
+        # Unlimited local compute (mu = 0): fast-changing world keeps high weight & short cadence,
+        # dead world (p = 0) gets negative reward r = -c_0 and suppresses itself below gamma_0.
+        dyn = CognitiveDynamics(path=None)
+        t = 50_000.0
+        for _step in range(80):
+            t += 120.0
+            dyn.record_activation("alive_world", now=t, persist=False)
+            dyn.record_activation("dead_world", now=t, persist=False)
+            r_alive = dyn.net_reward(1, now=t)
+            r_dead = dyn.net_reward(0, now=t)
+            self.assertAlmostEqual(r_alive, 1.0 - DEFAULT_COST_MIN, delta=0.02)
+            self.assertAlmostEqual(r_dead, -DEFAULT_COST_MIN, delta=0.02)
+            dyn.reinforce_chain(["alive_world"], reward=r_alive, now=t, persist=False)
+            dyn.reinforce_chain(["dead_world"], reward=r_dead, now=t, persist=False)
+        self.assertEqual(dyn.equilibrium_state(t)["mu"], 0.0)
+        # Even after local fatigue fully decays, alive stays well above gamma_0 and dead stays suppressed below gamma_0.
+        rested_t = t + 3_600.0
+        self.assertGreater(dyn.gate_drive("alive_world", now=rested_t, precise=True), dyn.wake_threshold(rested_t))
+        self.assertLess(dyn.gate_drive("dead_world", now=rested_t, precise=True), dyn.wake_threshold(rested_t))
+
+    def test_real_life_runtime_wires_budget_turn_metrics_and_429_aimd(self):
+        import os
+        from unittest.mock import patch
+        from harness_agent.memory import state as agent_state
+        from harness_agent.runtime.life import Life
+
+        now_box = [1_700_000_000.0]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with patch.dict(os.environ, {"HARNESS_HOME": tmp, "HARNESS_DATA": tmp}):
+                ident = agent_state.create("kkt-live-wire")
+                life = Life(ident, clock=lambda: now_box[0], orient_on_start=False)
+                try:
+                    # 1. Pure read_only snapshot does not mutate dynamics
+                    life._budget_snapshot(now_box[0], settings={"daily_calls": 48}, read_only=True)
+                    self.assertEqual(life.tree.dynamics.equilibrium_state(now_box[0])["binding_source"], "serial")
+
+                    # 2. Live snapshot syncs daily_calls into physical capacity
+                    life._budget_snapshot(now_box[0], settings={"daily_calls": 48}, read_only=False)
+                    eq_calls = life.tree.dynamics.equilibrium_state(now_box[0])
+                    self.assertEqual(eq_calls["binding_source"], "calls")
+                    self.assertGreater(eq_calls["lambda_cap"], 0.0)
+
+                    # 3. Completed turn updates real physical turn duration & cost EMA
+                    started = now_box[0]
+                    now_box[0] += 45.0
+                    life._record_capacity_turn_metrics(started, {"usage": {"cost_usd": 0.12}})
+                    self.assertAlmostEqual(life.tree.dynamics._cap.mean_turn_seconds, 45.0, places=6)
+                    self.assertAlmostEqual(life.tree.dynamics._cap.mean_cost_usd, 0.12, places=6)
+
+                    # 4. Real 429 error with retry-after triggers AIMD congestion backoff & persists
+                    life.tree.dynamics.sync_capacity(now_box[0], daily_budget=0.0, daily_calls=0)
+                    life.tree.dynamics.record_wake(now_box[0], woke=True, persist=True)
+                    life._record_capacity_congestion(
+                        RuntimeError("Provider HTTP 429: rate limit exceeded; retry-after: 120"),
+                        now=now_box[0],
+                    )
+                    eq_429 = life.tree.dynamics.equilibrium_state(now_box[0])
+                    self.assertEqual(eq_429["binding_source"], "aimd")
+                    expected_cap = DEFAULT_AIMD_BETA * min(
+                        1.0 / 45.0,
+                        life.tree.dynamics._eq.wake_rate,
+                        1.0 / (45.0 + 120.0),
+                    )
+                    self.assertAlmostEqual(eq_429["lambda_cap"], expected_cap, places=9)
+                    # Survives reload from disk
+                    reloaded = CognitiveDynamics(path=life.tree.dynamics_path)
+                    self.assertEqual(reloaded.equilibrium_state(now_box[0])["binding_source"], "aimd")
+                    self.assertAlmostEqual(reloaded.equilibrium_state(now_box[0])["lambda_cap"], expected_cap, places=9)
+                finally:
+                    life.close()

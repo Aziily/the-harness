@@ -45,7 +45,7 @@ stands, and the record says "interrupted". Stopped with `hold`, the owner's mess
 wait stay where they are until the queue is resumed. While the model writes a reply, what
 it has written so far is in `live` for the frontends to show."""
 
-from datetime import date as Date, datetime
+from datetime import date as Date
 import inspect
 import json
 from pathlib import Path
@@ -3363,89 +3363,6 @@ class Life(
         self._budget_avail_cache = (now_m, avail)
         return avail
 
-    def _budget_snapshot(
-        self,
-        now: float | None = None,
-        *,
-        settings: dict | None = None,
-        read_only: bool = False,
-    ) -> dict:
-        """Compute pure objective budget & pacing telemetry in a single account read so the
-        Behavior Tree can govern pacing directly from Blackboard measurements."""
-        empty = {
-            "pace_ok": True,
-            "daily_budget": 0.0,
-            "own_left_usd": None,
-            "own_budget_ratio": None,
-            "own_spent_1h_usd": 0.0,
-            "own_hourly_allowance_usd": None,
-            "own_calls_1h": 0,
-            "own_hourly_calls_allowance": None,
-        }
-        budget_ok = self.identity.budget_available() if read_only else self._budget_available()
-        try:
-            if settings is not None or read_only:
-                from harness.sdk import spending
-                if settings is None:
-                    settings = self.identity.settings()
-                account = spending.Account(self.identity.directory / "usage")
-                account.set_limits(
-                    settings.get("daily_budget", spending.DAILY_BUDGET),
-                    settings.get("daily_calls", spending.DAILY_CALLS),
-                    settings.get("reserve", 0.0),
-                    persist=not read_only,
-                )
-            else:
-                account = self.identity.account()
-            spent = account.day()
-        except (ValueError, OSError):
-            return empty
-        t = self.clock() if now is None else float(now)
-        midnight = datetime.combine(Date.fromtimestamp(t), datetime.min.time()).timestamp() + 86400
-        hours_left = max(1.0, (midnight - t) / 3600.0)
-        pace_ok = True
-        daily_budget = float(spent.get("daily_budget") or 0.0) if budget_ok else 0.0
-        own_left: float | None = None
-        ratio: float | None = None
-        own_hourly_allowance: float | None = None
-        own_hourly_calls_allowance: float | None = None
-        calls_cache = account.calls()
-        cutoff_1h = t - 3600
-        own_rows_1h = [
-            row for row in calls_cache
-            if row.get("time", 0) >= cutoff_1h and (row.get("source") or {}).get("whose") == "own"
-        ]
-        own_calls_1h = len(own_rows_1h)
-        own_unpriced_calls_1h = sum(1 for row in own_rows_1h if not row.get("priced"))
-        own_spent_1h = round(sum(float(row.get("cost_usd") or 0) for row in own_rows_1h), 6)
-        if budget_ok and daily_budget > 0:
-            left = daily_budget - float(spent.get("reserve") or 0.0) - float(spent.get("cost_usd") or 0.0)
-            own_left = round(max(0.0, left), 6)
-            ratio = round(own_left / daily_budget, 4)
-            own_hourly_allowance = round(max(0.0, left) / hours_left, 6)
-            if left <= 0 or own_spent_1h >= own_hourly_allowance:
-                pace_ok = False
-        daily_calls = int(spent.get("daily_calls") or 0)
-        if daily_calls > 0:
-            calls_left = daily_calls - int(spent.get("unpriced_calls") or 0)
-            own_hourly_calls_allowance = round(max(0.0, calls_left / hours_left), 4)
-            if calls_left <= 0:
-                pace_ok = False
-            else:
-                calls_pace = max(1.0, calls_left / hours_left)
-                if own_unpriced_calls_1h >= calls_pace:
-                    pace_ok = False
-        return {
-            "pace_ok": pace_ok,
-            "daily_budget": daily_budget,
-            "own_left_usd": own_left,
-            "own_budget_ratio": ratio,
-            "own_spent_1h_usd": own_spent_1h,
-            "own_hourly_allowance_usd": own_hourly_allowance,
-            "own_calls_1h": own_calls_1h,
-            "own_hourly_calls_allowance": own_hourly_calls_allowance,
-        }
-
     def _pace_ok(self) -> bool:
         """Whether hourly own-budget / call pacing allows another own wake right now."""
         return bool(self._budget_snapshot()["pace_ok"])
@@ -4010,6 +3927,9 @@ class Life(
                                     self._clear_fault_backoff(chat)
                             elif not res_dict.get("error") and not res_dict.get("interrupted") and not res_dict.get("asleep"):
                                 self._clear_fault_backoff(chat, force=(job.kind == "owner"))
+                                self._record_capacity_turn_metrics(started, res_dict)
+                            elif res_dict.get("error") and classify_error(res_dict.get("error"))[0] == "rate_limit":
+                                self._record_capacity_congestion(res_dict.get("error"))
                             if not res_dict.get("asleep") and job.kind != "compact":
                                 if not res_dict.get("review_only"):
                                     self._logged(chat, job, started, job.result)
@@ -4053,6 +3973,8 @@ class Life(
                         "error_kind": err_kind,
                         "error_recoverable": err_recoverable,
                     }
+                    if err_kind == "rate_limit":
+                        self._record_capacity_congestion(error)
                     if job.kind == "wake":
                         now_ts = self.clock()
                         self._fault_backoff_chat = chat

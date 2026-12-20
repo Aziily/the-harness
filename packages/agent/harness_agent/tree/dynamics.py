@@ -35,21 +35,27 @@ timestamp `t` with zero polling timers:
      tension and the slow weight shift the real re-entry time; the flip clock solves it exactly.
   7. Causal credit only flows through nodes that act: zero-cost posture/silence nodes
      (`passive_nodes`) are excluded from precursor credit in `reinforce_chain`.
-  8. Wake-rate homeostasis (one global pair, evaluated in closed form between events):
+  8. KKT primal-dual wake-rate homeostasis (one global pair, evaluated in closed form between events):
      the wake rate `lambda(t)` is an exponentially weighted count of wakes (each wake adds
-     `1/tau_lambda`, then it decays), and the wake threshold `gamma(t)` integrates the rate error,
+     `1/tau_lambda`, then it decays), and the resource shadow price `mu(t) = gamma(t) - gamma_0 >= 0`
+     integrates capacity pressure against the live physical ceiling `lambda_cap(t)` (derived from
+     real accounting budget/calls, online AIMD subscription rate-limit feedback, and serial turn
+     duration — zero hardcoded wake-rate quota):
          lambda(t) = lambda0 * exp(-dt / tau_lambda)
-         d gamma / dt = kappa * (lambda - lambda_star),   gamma kept inside [gamma_min, gamma_max]
+         d mu / dt = Pi_{[0, mu_max]}(kappa * (lambda - lambda_cap))
+         gamma(t)  = gamma_0 + mu(t)
      as a projected dynamics: on a bound `gamma` stays there only while the drift points outward
-     and leaves at the exact instant the drift reverses (`_threshold_segments`). `gamma_max` is
-     `GATE_DRIVE_SUPREMUM` plus a margin, so a threshold on its upper bound shuts every gated
-     branch whatever its weight and tension. It starts on
-     `gamma_min` (open) and rises only once the observed rate exceeds the target. A self-paced wake
-     branch competes when its gate drive `D_b = w_b - gamma_f * f_b + tension_b` reaches `gamma(t)`;
-     `next_threshold_crossing(node, now=..., threshold=None)` solves `D_b(t) = gamma(t)` exactly
-     (exponential polynomial plus a linear term, per `gamma` segment). The marginal cost of one
-     more wake is `c(lambda) = c_min + (c_max - c_min) * lambda / (lambda + lambda_star)` and the
-     single reward of a settled wake is `r = y - c(lambda)`.
+     and leaves at the exact instant the drift reverses (`_threshold_segments`). In the
+     resource-bound phase (`Lambda(gamma_0, S) > lambda_cap`), `mu*(S) > 0` and total wake rate
+     conserves at `lambda_cap`; in the opportunity-bound phase (`Lambda(gamma_0, S) <= lambda_cap`),
+     `mu(t)` hits `0` in finite time and wake rate settles endogenously at `Lambda(gamma_0, S)`.
+     `gamma_max` sits above every reachable gate drive, so on the upper bound no gated branch can
+     pass. A self-paced wake branch competes when its gate drive `D_b = w_b - gamma_f * f_b + tension_b`
+     reaches `gamma(t)`; `next_threshold_crossing(node, now=..., threshold=None)` solves `D_b(t) = gamma(t)`
+     exactly (exponential polynomial plus a linear term, per `gamma` segment). The marginal cost of
+     one more wake rises with both shadow price `mu` and load `lambda / lambda_cap`:
+         u = mu / mu_0 + lambda / lambda_cap,   c(lambda, mu) = c_min + (c_max - c_min) * u / (1 + u)
+     and the single reward of a settled wake is `r = y - c(lambda, mu)`.
 
 Runtime state persists strictly OUTSIDE `<identity>/tree/.git/` in
 `<identity>/tree-dynamics.json`, keeping the native Git working tree 100% clean.
@@ -97,21 +103,24 @@ DEFAULT_TAU_WEIGHT_RECOVERY = 21600.0
 REFRACTORY_THRESHOLD = 0.95
 DEFAULT_FLIP_HORIZON = 86400.0
 
-# Wake-rate homeostasis (lambda, gamma). Rates are wakes per second.
+# KKT primal-dual wake-rate homeostasis (lambda, mu = gamma - gamma_0). Rates are wakes per second.
 DEFAULT_TAU_WAKE_RATE = 3600.0
-DEFAULT_TARGET_WAKE_RATE = 3.0 / 3600.0
-# kappa: a silent agent lowers gamma by kappa * lambda_star = 0.3 per hour, and one sustained
-# wake per hour above target raises it by 0.1 per hour.
+# Physical serial execution prior before the first turn duration is measured (1 wake per turn).
+DEFAULT_TURN_SECONDS = 60.0
+DEFAULT_SERIAL_CAPACITY_RATE = 1.0 / DEFAULT_TURN_SECONDS
+MIN_CAPACITY_RATE = 1.0 / 86400.0
+DEFAULT_AIMD_BETA = 0.75
+DEFAULT_AIMD_PROBE_SCALE = 0.25
+DEFAULT_SHADOW_PRICE_SCALE = 1.0
+DEFAULT_EMA_ALPHA = 0.2
+# kappa: scales the shadow-price integral `d mu / dt = kappa * (lambda - lambda_cap)`.
 DEFAULT_THRESHOLD_GAIN = 0.1
 DEFAULT_THRESHOLD_MIN = 0.6
 # gamma_max sits above every reachable gate drive, so on the upper bound no gated branch can
 # pass: the gated wake rate there is zero by construction and the equilibrium threshold is
-# interior whenever the wakes that bypass the gate stay below the target rate. A bound below
-# the reachable drive (it was 1.3) lets tension-lifted branches walk through a saturated gate.
+# interior whenever the wakes that bypass the gate stay below the physical capacity ceiling.
 DEFAULT_THRESHOLD_MAX = round(GATE_DRIVE_SUPREMUM + 0.1, 6)
-# A homeostat that has never observed a wake starts fully open (gamma on its lower bound) and
-# tightens only on evidence of a wake rate above target. Starting higher would shut every
-# branch whose learned weight is below the guess at the instant an existing tree upgrades.
+# Start at zero shadow price (mu = 0, gamma = gamma_0) and tighten only on capacity pressure.
 DEFAULT_THRESHOLD_INITIAL = DEFAULT_THRESHOLD_MIN
 DEFAULT_COST_MIN = 0.15
 DEFAULT_COST_MAX = 0.85
@@ -361,25 +370,53 @@ def _all_positive_roots_exp_poly_linear(
 
 @dataclass
 class EquilibriumState:
-    """Global wake-rate homeostat: `wake_rate` = lambda (wakes/s), `threshold` = gamma."""
+    """Global KKT primal-dual state: `wake_rate` = lambda (wakes/s), `threshold` = gamma = gamma_0 + mu."""
 
-    wake_rate: float = DEFAULT_TARGET_WAKE_RATE
+    wake_rate: float = 0.0
     threshold: float = DEFAULT_THRESHOLD_INITIAL
     updated_at: float = 0.0
     wake_count: int = 0
 
 
+@dataclass
+class CapacityState:
+    """Physical sustainable wake-rate ceiling `lambda_cap(t)` (wakes/s) from real accounting,
+    online AIMD subscription congestion feedback, and measured serial turn duration."""
+
+    mean_turn_seconds: float = DEFAULT_TURN_SECONDS
+    turn_samples: int = 0
+    mean_cost_usd: float = 0.0
+    cost_samples: int = 0
+    budget_rate: float | None = None
+    calls_rate: float | None = None
+    aimd_rate: float | None = None
+    aimd_updated_at: float = 0.0
+    aimd_congestion_at: float = 0.0
+    congestion_count: int = 0
+    fixed_rate: float | None = None
+
+
 def wake_cost(
     wake_rate: float,
     *,
-    target: float = DEFAULT_TARGET_WAKE_RATE,
+    capacity: float = DEFAULT_SERIAL_CAPACITY_RATE,
+    target: float | None = None,
+    shadow_price: float = 0.0,
+    shadow_scale: float = DEFAULT_SHADOW_PRICE_SCALE,
     cost_min: float = DEFAULT_COST_MIN,
     cost_max: float = DEFAULT_COST_MAX,
 ) -> float:
-    """Marginal cost of one more wake at rate `lambda`: strictly increasing, inside `(0, 1)`."""
+    """Marginal cost `c(lambda, mu)` inside `[cost_min, cost_max) subset (0, 1)`.
+
+    Strictly increasing in both instantaneous load `lambda / lambda_cap` and KKT shadow price
+    `mu = gamma - gamma_0 >= 0`. Reduces to `c_0` at `(lambda=0, mu=0)` and to
+    `c_0 + (c_max - c_0) * lambda / (lambda + lambda_cap)` when `mu = 0`."""
     lam = max(0.0, float(wake_rate))
-    tgt = max(1e-12, float(target))
-    return float(cost_min) + (float(cost_max) - float(cost_min)) * lam / (lam + tgt)
+    cap = max(1e-12, float(target if target is not None else capacity))
+    mu = max(0.0, float(shadow_price))
+    mu_scale = max(1e-12, float(shadow_scale))
+    pressure = mu / mu_scale + lam / cap
+    return float(cost_min) + (float(cost_max) - float(cost_min)) * pressure / (1.0 + pressure)
 
 
 def _softplus(x: float) -> float:
@@ -418,21 +455,26 @@ def expected_wake_rate(
 def equilibrium_threshold(
     branches: Iterable[dict[str, Any]],
     *,
-    target: float = DEFAULT_TARGET_WAKE_RATE,
+    capacity: float = DEFAULT_SERIAL_CAPACITY_RATE,
+    target: float | None = None,
     lo: float = DEFAULT_THRESHOLD_MIN,
     hi: float = DEFAULT_THRESHOLD_MAX,
     dispersion: float = DEFAULT_RATE_DISPERSION,
 ) -> float:
-    """`gamma*(S)`: the threshold where `Lambda(gamma, S) = lambda_star`, saturated to `[lo, hi]`."""
+    """`gamma*(S) = gamma_0 + mu*(S)`: KKT equilibrium threshold for physical ceiling `lambda_cap`.
+
+    In the opportunity-bound phase (`Lambda(gamma_0, S) <= lambda_cap`), `mu* = 0` and `gamma* = lo`.
+    In the resource-bound phase (`Lambda(gamma_0, S) > lambda_cap`), solves `Lambda(gamma*, S) = lambda_cap`."""
+    cap = float(target if target is not None else capacity)
     pop = [b for b in (branches or ()) if isinstance(b, dict)]
-    if expected_wake_rate(lo, pop, dispersion=dispersion)["total"] <= target:
+    if expected_wake_rate(lo, pop, dispersion=dispersion)["total"] <= cap:
         return float(lo)
-    if expected_wake_rate(hi, pop, dispersion=dispersion)["total"] >= target:
+    if expected_wake_rate(hi, pop, dispersion=dispersion)["total"] >= cap:
         return float(hi)
     a, b = float(lo), float(hi)
     for _ in range(200):
         mid = 0.5 * (a + b)
-        if expected_wake_rate(mid, pop, dispersion=dispersion)["total"] > target:
+        if expected_wake_rate(mid, pop, dispersion=dispersion)["total"] > cap:
             a = mid
         else:
             b = mid
@@ -446,23 +488,25 @@ def lyapunov_value(
     threshold: float,
     branches: Iterable[dict[str, Any]],
     *,
-    target: float = DEFAULT_TARGET_WAKE_RATE,
+    capacity: float = DEFAULT_SERIAL_CAPACITY_RATE,
+    target: float | None = None,
     tau: float = DEFAULT_TAU_WAKE_RATE,
     gain: float = DEFAULT_THRESHOLD_GAIN,
     lo: float = DEFAULT_THRESHOLD_MIN,
     hi: float = DEFAULT_THRESHOLD_MAX,
     dispersion: float = DEFAULT_RATE_DISPERSION,
 ) -> float:
-    """`V(lambda, gamma) = (lambda - lambda*)^2 / 2 + (1 / (kappa * tau)) * int_{gamma*}^{gamma} (lambda* - Lambda(s)) ds`.
+    """`V(lambda, mu) = (lambda - lambda_cap)^2 / 2 + (1 / (kappa * tau)) * int_{gamma*}^{gamma} (lambda_cap - Lambda(s)) ds`.
 
-    Along the mean-field flow `d lambda/dt = (Lambda(gamma) - lambda) / tau`,
-    `d gamma/dt = kappa * (lambda - lambda*)` (projected on `[lo, hi]`) one gets
-    `dV/dt = -(lambda - lambda*)^2 / tau <= 0`. The integral is closed-form for the logistic field."""
+    Along the resource-bound KKT primal-dual flow `d lambda/dt = (Lambda(gamma_0 + mu) - lambda) / tau`,
+    `d mu/dt = Pi_{[0, mu_max]}(kappa * (lambda - lambda_cap))`, one gets `dV/dt = -(lambda - lambda_cap)^2 / tau <= 0`
+    in the interior and strictly `dV/dt < 0` on the boundary `mu = 0, lambda < lambda_cap`."""
+    cap = float(target if target is not None else capacity)
     pop = [b for b in (branches or ()) if isinstance(b, dict) and not b.get("covered")]
     width = max(1e-9, float(dispersion))
-    g_star = equilibrium_threshold(pop, target=target, lo=lo, hi=hi, dispersion=dispersion)
+    g_star = equilibrium_threshold(pop, capacity=cap, lo=lo, hi=hi, dispersion=dispersion)
     g = float(threshold)
-    integral = float(target) * (g - g_star)
+    integral = cap * (g - g_star)
     for br in pop:
         rate = max(0.0, float(br.get("rate") or 0.0))
         if rate <= 0.0:
@@ -470,13 +514,13 @@ def lyapunov_value(
         d = float(br.get("drive", SLOW_WEIGHT_BASELINE))
         # int_{g*}^{g} rate * sigma((d - s) / width) ds
         integral -= rate * width * (_softplus((d - g_star) / width) - _softplus((d - g) / width))
-    u = float(wake_rate) - float(target)
+    u = float(wake_rate) - cap
     return 0.5 * u * u + integral / (max(1e-12, float(gain)) * max(1e-9, float(tau)))
 
 
 class CognitiveDynamics:
     """Two-timescale activation, fatigue, hysteresis, signed lateral coupling, exact flip solver,
-    and the global wake-rate homeostat `(lambda, gamma)`."""
+    and the global KKT primal-dual wake-rate homeostat `(lambda, mu = gamma - gamma_0)`."""
 
     def __init__(
         self,
@@ -489,24 +533,36 @@ class CognitiveDynamics:
         hysteresis_margin: float = HYSTERESIS_MARGIN,
         initial_weights: dict[str, float] | None = None,
         tau_wake_rate: float = DEFAULT_TAU_WAKE_RATE,
-        target_wake_rate: float = DEFAULT_TARGET_WAKE_RATE,
+        capacity_rate: float | None = None,
+        target_wake_rate: float | None = None,
         threshold_gain: float = DEFAULT_THRESHOLD_GAIN,
         threshold_min: float = DEFAULT_THRESHOLD_MIN,
         threshold_max: float = DEFAULT_THRESHOLD_MAX,
         threshold_initial: float = DEFAULT_THRESHOLD_INITIAL,
         cost_min: float = DEFAULT_COST_MIN,
         cost_max: float = DEFAULT_COST_MAX,
+        aimd_beta: float = DEFAULT_AIMD_BETA,
+        aimd_probe_scale: float = DEFAULT_AIMD_PROBE_SCALE,
+        shadow_price_scale: float = DEFAULT_SHADOW_PRICE_SCALE,
+        initial_turn_seconds: float = DEFAULT_TURN_SECONDS,
     ) -> None:
         self.path: Path | None = Path(path) if path is not None else None
         self.tau_wake_rate = max(1.0, float(tau_wake_rate))
-        self.target_wake_rate = max(1e-12, float(target_wake_rate))
+        pinned = capacity_rate if capacity_rate is not None else target_wake_rate
+        self.aimd_beta = _clamp(aimd_beta, 0.25, 0.95)
+        self.aimd_probe_scale = max(0.0, float(aimd_probe_scale))
+        self.shadow_price_scale = max(1e-6, float(shadow_price_scale))
+        self._cap = CapacityState(
+            mean_turn_seconds=max(1.0, float(initial_turn_seconds)),
+            fixed_rate=None if pinned is None else max(MIN_CAPACITY_RATE, float(pinned)),
+        )
         self.threshold_gain = max(0.0, float(threshold_gain))
         self.threshold_min = float(min(threshold_min, threshold_max))
         self.threshold_max = float(max(threshold_min, threshold_max))
         self.threshold_initial = _clamp(threshold_initial, self.threshold_min, self.threshold_max)
         self.cost_min = _clamp(cost_min, 1e-6, 1.0 - 1e-6)
         self.cost_max = _clamp(max(cost_min, cost_max), self.cost_min, 1.0 - 1e-6)
-        self._eq = EquilibriumState(wake_rate=self.target_wake_rate, threshold=self.threshold_initial)
+        self._eq = EquilibriumState(wake_rate=0.0, threshold=self.threshold_initial)
         self.beta_activation = float(beta_activation)
         self.gamma_fatigue = float(gamma_fatigue)
         self.spread_alpha = float(spread_alpha)
@@ -528,6 +584,22 @@ class CognitiveDynamics:
                 if name not in self._states:
                     self._states[name] = NodeDynamicsState(slow_weight=_clamp(w, SLOW_WEIGHT_MIN, SLOW_WEIGHT_MAX))
 
+    @property
+    def capacity_rate(self) -> float:
+        """Current live physical sustainable wake-rate ceiling `lambda_cap` (wakes/s)."""
+        with self._lock:
+            return self._effective_capacity_unlocked()[0]
+
+    @property
+    def target_wake_rate(self) -> float:
+        """Alias for the live physical capacity ceiling `lambda_cap` (wakes/s)."""
+        return self.capacity_rate
+
+    @target_wake_rate.setter
+    def target_wake_rate(self, value: float | None) -> None:
+        with self._lock:
+            self._cap.fixed_rate = None if value is None else max(0.0, float(value))
+
     def clone_memory(self) -> "CognitiveDynamics":
         """Return an independent in-memory copy that never writes to disk."""
         with self._lock:
@@ -539,13 +611,30 @@ class CognitiveDynamics:
                 max_out_degree=self.max_out_degree,
                 hysteresis_margin=self.hysteresis_margin,
                 tau_wake_rate=self.tau_wake_rate,
-                target_wake_rate=self.target_wake_rate,
+                capacity_rate=self._cap.fixed_rate,
                 threshold_gain=self.threshold_gain,
                 threshold_min=self.threshold_min,
                 threshold_max=self.threshold_max,
                 threshold_initial=self.threshold_initial,
                 cost_min=self.cost_min,
                 cost_max=self.cost_max,
+                aimd_beta=self.aimd_beta,
+                aimd_probe_scale=self.aimd_probe_scale,
+                shadow_price_scale=self.shadow_price_scale,
+                initial_turn_seconds=self._cap.mean_turn_seconds,
+            )
+            clone._cap = CapacityState(
+                mean_turn_seconds=self._cap.mean_turn_seconds,
+                turn_samples=self._cap.turn_samples,
+                mean_cost_usd=self._cap.mean_cost_usd,
+                cost_samples=self._cap.cost_samples,
+                budget_rate=self._cap.budget_rate,
+                calls_rate=self._cap.calls_rate,
+                aimd_rate=self._cap.aimd_rate,
+                aimd_updated_at=self._cap.aimd_updated_at,
+                aimd_congestion_at=self._cap.aimd_congestion_at,
+                congestion_count=self._cap.congestion_count,
+                fixed_rate=self._cap.fixed_rate,
             )
             clone._eq = EquilibriumState(
                 wake_rate=self._eq.wake_rate,
@@ -579,7 +668,10 @@ class CognitiveDynamics:
             self._edges = {}
             self._incumbents = {}
             self._recent_fires = []
-            self._eq = EquilibriumState(wake_rate=self.target_wake_rate, threshold=self.threshold_initial)
+            pinned_fixed = self._cap.fixed_rate
+            init_turn = self._cap.mean_turn_seconds if self._cap.turn_samples == 0 else DEFAULT_TURN_SECONDS
+            self._cap = CapacityState(mean_turn_seconds=init_turn, fixed_rate=pinned_fixed)
+            self._eq = EquilibriumState(wake_rate=0.0, threshold=self.threshold_initial)
             if self.path is None or not self.path.is_file():
                 return
             try:
@@ -613,11 +705,35 @@ class CognitiveDynamics:
             for sel, inc in (snap.get("incumbents") or {}).items():
                 if isinstance(sel, str) and isinstance(inc, str) and sel and inc:
                     self._incumbents[sel] = inc
+            cap_raw = snap.get("capacity")
+            if isinstance(cap_raw, dict):
+                try:
+                    def _opt_rate(val: Any) -> float | None:
+                        if val is None:
+                            return None
+                        fval = float(val)
+                        return max(MIN_CAPACITY_RATE, fval) if fval >= 0.0 else None
+
+                    self._cap = CapacityState(
+                        mean_turn_seconds=max(1.0, float(cap_raw.get("mean_turn_seconds", init_turn))),
+                        turn_samples=max(0, int(cap_raw.get("turn_samples", 0))),
+                        mean_cost_usd=max(0.0, float(cap_raw.get("mean_cost_usd", 0.0))),
+                        cost_samples=max(0, int(cap_raw.get("cost_samples", 0))),
+                        budget_rate=_opt_rate(cap_raw.get("budget_rate")),
+                        calls_rate=_opt_rate(cap_raw.get("calls_rate")),
+                        aimd_rate=_opt_rate(cap_raw.get("aimd_rate")),
+                        aimd_updated_at=max(0.0, float(cap_raw.get("aimd_updated_at", 0.0))),
+                        aimd_congestion_at=max(0.0, float(cap_raw.get("aimd_congestion_at", 0.0))),
+                        congestion_count=max(0, int(cap_raw.get("congestion_count", 0))),
+                        fixed_rate=pinned_fixed if pinned_fixed is not None else _opt_rate(cap_raw.get("fixed_rate")),
+                    )
+                except (TypeError, ValueError):
+                    self._cap = CapacityState(mean_turn_seconds=init_turn, fixed_rate=pinned_fixed)
             eq_raw = snap.get("equilibrium")
             if isinstance(eq_raw, dict):
                 try:
                     self._eq = EquilibriumState(
-                        wake_rate=max(0.0, float(eq_raw.get("wake_rate", self.target_wake_rate))),
+                        wake_rate=max(0.0, float(eq_raw.get("wake_rate", 0.0))),
                         threshold=_clamp(
                             eq_raw.get("threshold", self.threshold_initial),
                             self.threshold_min,
@@ -627,7 +743,7 @@ class CognitiveDynamics:
                         wake_count=max(0, int(eq_raw.get("wake_count", 0))),
                     )
                 except (TypeError, ValueError):
-                    self._eq = EquilibriumState(wake_rate=self.target_wake_rate, threshold=self.threshold_initial)
+                    self._eq = EquilibriumState(wake_rate=0.0, threshold=self.threshold_initial)
 
     def reload_if_changed(self) -> bool:
         """Reload from disk only if another process or rollback modified `tree-dynamics.json`."""
@@ -676,6 +792,32 @@ class CognitiveDynamics:
                     "updated_at": self._eq.updated_at,
                     "wake_count": self._eq.wake_count,
                 }
+            if (
+                self._cap.turn_samples > 0
+                or self._cap.cost_samples > 0
+                or self._cap.budget_rate is not None
+                or self._cap.calls_rate is not None
+                or self._cap.aimd_rate is not None
+                or self._cap.fixed_rate is not None
+            ):
+                cap_payload: dict[str, Any] = {
+                    "mean_turn_seconds": round(self._cap.mean_turn_seconds, 4),
+                    "turn_samples": self._cap.turn_samples,
+                    "mean_cost_usd": round(self._cap.mean_cost_usd, 8),
+                    "cost_samples": self._cap.cost_samples,
+                    "congestion_count": self._cap.congestion_count,
+                }
+                if self._cap.budget_rate is not None:
+                    cap_payload["budget_rate"] = self._cap.budget_rate
+                if self._cap.calls_rate is not None:
+                    cap_payload["calls_rate"] = self._cap.calls_rate
+                if self._cap.aimd_rate is not None:
+                    cap_payload["aimd_rate"] = self._cap.aimd_rate
+                    cap_payload["aimd_updated_at"] = self._cap.aimd_updated_at
+                    cap_payload["aimd_congestion_at"] = self._cap.aimd_congestion_at
+                if self._cap.fixed_rate is not None:
+                    cap_payload["fixed_rate"] = self._cap.fixed_rate
+                payload["capacity"] = cap_payload
             atomic_write(
                 self.path,
                 json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -880,15 +1022,205 @@ class CognitiveDynamics:
         val = w - self.gamma_fatigue * f + tension
         return val if precise else round(val, 5)
 
-    # ── Wake-rate homeostat (lambda, gamma) ──────────────────────────────────
+    # ── KKT primal-dual wake-rate homeostat (lambda, mu = gamma - gamma_0) ───
+
+    def _effective_capacity_unlocked(self) -> tuple[float, str]:
+        """Return `(lambda_cap, binding_source)` (wakes/s) from live physical limits."""
+        cap = self._cap
+        if cap.fixed_rate is not None:
+            return max(0.0, float(cap.fixed_rate)), "fixed"
+        serial = 1.0 / max(1.0, float(cap.mean_turn_seconds))
+        best_rate, best_source = serial, "serial"
+        for src, rate in (
+            ("budget", cap.budget_rate),
+            ("calls", cap.calls_rate),
+            ("aimd", cap.aimd_rate),
+        ):
+            if rate is not None:
+                cand = max(MIN_CAPACITY_RATE, float(rate))
+                if cand < best_rate:
+                    best_rate, best_source = cand, src
+        return max(MIN_CAPACITY_RATE, best_rate), best_source
+
+    def _materialize_eq_unlocked(self, now: float) -> tuple[float, float]:
+        """Advance `(lambda, gamma)` exactly to `now` in place before any capacity or event jump."""
+        lam, gam = self._eq_values_unlocked(now)
+        self._eq.wake_rate = lam
+        self._eq.threshold = gam
+        if float(now) > 0.0:
+            self._eq.updated_at = max(self._eq.updated_at, float(now))
+        return lam, gam
+
+    def _advance_aimd_unlocked(self, now: float, *, mu: float) -> None:
+        """Additive increase on the inferred subscription ceiling only while congestion-free
+        and pushing against the AIMD cap (`mu > 0`)."""
+        cap = self._cap
+        if cap.fixed_rate is not None or cap.aimd_rate is None or self.aimd_probe_scale <= 0.0:
+            return
+        t = float(now)
+        if cap.aimd_updated_at <= 0.0:
+            cap.aimd_updated_at = t
+            return
+        dt = t - cap.aimd_updated_at
+        if dt <= 0.0:
+            return
+        _eff, src = self._effective_capacity_unlocked()
+        if mu > 1e-9 and src == "aimd":
+            serial = 1.0 / max(1.0, float(cap.mean_turn_seconds))
+            alpha_probe = self.aimd_probe_scale / (self.tau_wake_rate * self.tau_wake_rate)
+            cap.aimd_rate = min(serial, max(MIN_CAPACITY_RATE, float(cap.aimd_rate) + alpha_probe * dt))
+        cap.aimd_updated_at = t
+
+    def sync_capacity(
+        self,
+        now: float,
+        *,
+        daily_budget: float = 0.0,
+        reserve: float = 0.0,
+        spent_usd: float = 0.0,
+        daily_calls: int = 0,
+        unpriced_calls: int = 0,
+        seconds_left_today: float = 86400.0,
+        recent_costs_usd: Iterable[float] = (),
+        recent_turn_seconds: Iterable[float] = (),
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Update physical capacity bounds from live accounting telemetry without introducing
+        any hardcoded wake-rate quota. Materializes `(lambda, gamma)` at `now` first so the
+        piecewise trajectory remains exact and continuous."""
+        with self._lock:
+            t = float(now)
+            _lam, gam = self._materialize_eq_unlocked(t)
+            cap = self._cap
+            if cap.fixed_rate is None:
+                if cap.cost_samples == 0:
+                    pos_costs = [float(c) for c in recent_costs_usd if c is not None and float(c) > 0.0]
+                    if pos_costs:
+                        cap.mean_cost_usd = sum(pos_costs) / len(pos_costs)
+                        cap.cost_samples = len(pos_costs)
+                if cap.turn_samples == 0:
+                    pos_turns = [float(s) for s in recent_turn_seconds if s is not None and float(s) > 0.0]
+                    if pos_turns:
+                        cap.mean_turn_seconds = max(1.0, sum(pos_turns) / len(pos_turns))
+                        cap.turn_samples = len(pos_turns)
+
+                span_s = max(3600.0, float(seconds_left_today))
+                if float(daily_budget) > 0.0:
+                    left_usd = float(daily_budget) - float(reserve) - float(spent_usd)
+                    if left_usd <= 0.0:
+                        cap.budget_rate = MIN_CAPACITY_RATE
+                    elif cap.mean_cost_usd > 0.0:
+                        cap.budget_rate = max(MIN_CAPACITY_RATE, left_usd / (cap.mean_cost_usd * span_s))
+                    else:
+                        cap.budget_rate = None
+                else:
+                    cap.budget_rate = None
+
+                if int(daily_calls) > 0:
+                    calls_left = max(0, int(daily_calls) - int(unpriced_calls))
+                    cap.calls_rate = max(MIN_CAPACITY_RATE, calls_left / span_s)
+                else:
+                    cap.calls_rate = None
+
+            if persist:
+                self.persist(now=t)
+            return self.equilibrium_state(t)
+
+    def record_turn_metrics(
+        self,
+        now: float,
+        *,
+        duration_seconds: float | None = None,
+        cost_usd: float | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Record a completed non-throttled model turn: update measured physical turn duration
+        and per-turn cost EMAs, and perform ACK-clocked AIMD additive probing when pushing
+        against a subscription rate ceiling."""
+        with self._lock:
+            t = float(now)
+            _lam, gam = self._materialize_eq_unlocked(t)
+            mu = max(0.0, gam - self.threshold_min)
+            self._advance_aimd_unlocked(t, mu=mu)
+            cap = self._cap
+            if duration_seconds is not None and float(duration_seconds) > 0.0:
+                dur = max(1.0, float(duration_seconds))
+                if cap.turn_samples <= 0:
+                    cap.mean_turn_seconds = dur
+                else:
+                    cap.mean_turn_seconds = (1.0 - DEFAULT_EMA_ALPHA) * cap.mean_turn_seconds + DEFAULT_EMA_ALPHA * dur
+                cap.turn_samples += 1
+            if cost_usd is not None and float(cost_usd) > 0.0:
+                c = float(cost_usd)
+                if cap.cost_samples <= 0 or cap.mean_cost_usd <= 0.0:
+                    cap.mean_cost_usd = c
+                else:
+                    cap.mean_cost_usd = (1.0 - DEFAULT_EMA_ALPHA) * cap.mean_cost_usd + DEFAULT_EMA_ALPHA * c
+                cap.cost_samples += 1
+            if persist:
+                self.persist(now=t)
+            return self.equilibrium_state(t)
+
+    def record_congestion(
+        self,
+        now: float,
+        *,
+        retry_after: float | None = None,
+        beta: float | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Record a real provider rate-limit / quota throttle event (`429` / `rate_limit`).
+
+        Follows RFC 5681 AIMD single-decrease-per-congestion-epoch discipline: apply multiplicative
+        decrease on the first congestion, when `retry_after` reveals a tighter ceiling, when a
+        throttle still occurs after `lambda` has cooled to `<= aimd_rate`, or after a full
+        `tau_wake_rate` epoch; never cascade `beta^n -> 0` across back-to-back 429s in one burst.
+        Each congestion event also nudges shadow price `mu` upward immediately to damp bursts."""
+        with self._lock:
+            t = float(now)
+            lam, gam = self._materialize_eq_unlocked(t)
+            cap = self._cap
+            cur_cap, _src = self._effective_capacity_unlocked()
+            b = self.aimd_beta if beta is None else _clamp(beta, 0.25, 0.95)
+            retry_rate = (
+                1.0 / (max(1.0, float(cap.mean_turn_seconds)) + float(retry_after))
+                if retry_after is not None and float(retry_after) > 0.0
+                else None
+            )
+            candidates = [cur_cap]
+            if lam > 0.0:
+                candidates.append(lam)
+            if retry_rate is not None:
+                candidates.append(retry_rate)
+            should_decrease = (
+                cap.aimd_rate is None
+                or (retry_rate is not None and b * retry_rate < cap.aimd_rate)
+                or (lam > 0.0 and lam <= cap.aimd_rate)
+                or (t - cap.aimd_congestion_at >= self.tau_wake_rate)
+            )
+            if should_decrease:
+                cap.aimd_rate = max(MIN_CAPACITY_RATE, b * min(candidates))
+                cap.aimd_congestion_at = t
+            cap.aimd_updated_at = t
+            cap.congestion_count += 1
+            congestion_step = min(0.25, max(0.05, 2.0 * self.threshold_gain))
+            self._eq.threshold = _clamp(
+                max(gam, self.threshold_min) + congestion_step,
+                self.threshold_min,
+                self.threshold_max,
+            )
+            if persist:
+                self.persist(now=t)
+            return self.equilibrium_state(t)
 
     def _free_threshold(self, gamma_s: float, lam_s: float, dt: float) -> float:
         """Unconstrained `gamma` after `dt` seconds from `(gamma_s, lam_s)` with no wake in between."""
         tau = self.tau_wake_rate
+        cap_rate = max(MIN_CAPACITY_RATE, self._effective_capacity_unlocked()[0])
         return (
             gamma_s
             + self.threshold_gain * tau * lam_s * (1.0 - math.exp(-dt / tau))
-            - self.threshold_gain * self.target_wake_rate * dt
+            - self.threshold_gain * cap_rate * dt
         )
 
     def _threshold_segments(
@@ -903,12 +1235,12 @@ class CognitiveDynamics:
         - `"free"`: `gamma(x) = _free_threshold(gamma_at_start, lambda_at_start, x - start)`
         - `"hold"`: `gamma` rests on a bound (`gamma_at_start`).
 
-        `lambda` only decays, so the drift `kappa * (lambda - lambda*)` changes sign at most once
-        (at `t1 = tau * ln(lambda0 / lambda*)`): `gamma` rises, may rest on `gamma_max` until `t1`,
-        then falls and may come to rest on `gamma_min` for good."""
+        `lambda` only decays, so the drift `kappa * (lambda - lambda_cap)` changes sign at most once
+        (at `t1 = tau * ln(lambda0 / lambda_cap)`): `gamma` rises, may rest on `gamma_max` until `t1`,
+        then falls and comes to rest on `gamma_0` (`mu = 0`) for good."""
         tau = self.tau_wake_rate
         kap = self.threshold_gain
-        ls = self.target_wake_rate
+        ls = max(MIN_CAPACITY_RATE, self._effective_capacity_unlocked()[0])
         lo, hi = self.threshold_min, self.threshold_max
         horizon = max(0.0, float(horizon))
         g = _clamp(gamma0, lo, hi)
@@ -991,30 +1323,47 @@ class CognitiveDynamics:
         return lam, self._segment_threshold(segs[-1], dt)
 
     def wake_threshold(self, now: float) -> float:
-        """`gamma(now)`: the drive a self-paced wake branch has to reach right now."""
+        """`gamma(now) = gamma_0 + mu(now)`: the drive a self-paced wake branch must reach right now."""
         with self._lock:
             return self._eq_values_unlocked(now)[1]
 
-    def marginal_cost(self, now: float) -> float:
-        """`c(lambda(now))`, strictly increasing in the current wake rate, inside `(0, 1)`."""
+    def shadow_price(self, now: float) -> float:
+        """`mu(now) = max(0, gamma(now) - gamma_0)`: KKT capacity shadow price at `now`."""
         with self._lock:
-            lam = self._eq_values_unlocked(now)[0]
-        return wake_cost(lam, target=self.target_wake_rate, cost_min=self.cost_min, cost_max=self.cost_max)
+            return max(0.0, self._eq_values_unlocked(now)[1] - self.threshold_min)
+
+    def marginal_cost(self, now: float) -> float:
+        """`c(lambda(now), mu(now))`, strictly increasing in load and shadow price, inside `(0, 1)`."""
+        return float(self.equilibrium_state(now)["cost"])
 
     def net_reward(self, y_k: int, *, now: float) -> float:
-        """The single reward of a settled wake: `r_k = y_k - c(lambda(now))`.
+        """The single reward of a settled wake: `r_k = y_k - c(lambda(now), mu(now))`.
         `y_k = 0` is always negative and `y_k = 1` always positive because `c` lies in `(0, 1)`."""
         return float(bool(y_k)) - self.marginal_cost(now)
 
-    def equilibrium_state(self, now: float) -> dict[str, float]:
-        """`{'lambda', 'gamma', 'lambda_star', 'cost'}` at `now` (read-only, closed form)."""
+    def equilibrium_state(self, now: float) -> dict[str, Any]:
+        """Read-only closed-form KKT state at `now`."""
         with self._lock:
             lam, gam = self._eq_values_unlocked(now)
+            cap_rate, binding_source = self._effective_capacity_unlocked()
+        mu = max(0.0, gam - self.threshold_min)
+        cost = wake_cost(
+            lam,
+            capacity=cap_rate,
+            shadow_price=mu,
+            shadow_scale=self.shadow_price_scale,
+            cost_min=self.cost_min,
+            cost_max=self.cost_max,
+        )
         return {
             "lambda": lam,
             "gamma": gam,
-            "lambda_star": self.target_wake_rate,
-            "cost": wake_cost(lam, target=self.target_wake_rate, cost_min=self.cost_min, cost_max=self.cost_max),
+            "mu": mu,
+            "lambda_cap": cap_rate,
+            "lambda_star": cap_rate,
+            "cost": cost,
+            "regime": "resource_bound" if mu > 1e-9 else "opportunity_bound",
+            "binding_source": binding_source,
         }
 
     def record_wake(
@@ -1024,7 +1373,7 @@ class CognitiveDynamics:
         woke: bool,
         node_name: str | None = None,
         persist: bool = True,
-    ) -> dict[str, float]:
+    ) -> dict[str, Any]:
         """Advance `(lambda, gamma)` exactly to `now` (the left limit), then, if a wake happened,
         apply the jump `lambda += 1 / tau_lambda`. `node_name` is the branch that woke (kept for
         callers' bookkeeping; the homeostat is global). Returns `equilibrium_state(now)`."""
@@ -1431,6 +1780,7 @@ class CognitiveDynamics:
             return None
         with self._lock:
             lam0, gam0 = self._eq_values_unlocked(now)
+            cap_rate = max(MIN_CAPACITY_RATE, self._effective_capacity_unlocked()[0])
         segs = self._threshold_segments(lam0, gam0, horizon)
 
         def gamma_at(x: float) -> float:
@@ -1461,11 +1811,11 @@ class CognitiveDynamics:
             if kind == "hold":
                 roots = _all_positive_roots_exp_poly(shifted, g_s - const_offset, max_tau=width) if shifted else []
             else:
-                # D(x) - gamma(x) = sum c e^{-mu x} + kappa*tau*lam_s e^{-x/tau} + kappa*lambda* x
+                # D(x) - gamma(x) = sum c e^{-mu x} + kappa*tau*lam_s e^{-x/tau} + kappa*lambda_cap x
                 #                   - (g_s + kappa*tau*lam_s - const_offset)
                 roots = _all_positive_roots_exp_poly_linear(
                     shifted + [(kap * tau * lam_s, 1.0 / tau)],
-                    kap * self.target_wake_rate,
+                    kap * cap_rate,
                     g_s + kap * tau * lam_s - const_offset,
                     max_tau=width,
                 )

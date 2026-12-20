@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timezone
+from datetime import date as Date, datetime, timezone
 import fnmatch
 import json
 from pathlib import Path
+import re
 import threading
 import traceback
 
@@ -317,6 +318,190 @@ class _LifeTreeMixin:
         """Earliest strictly-future instant any time-driven clock comes due, or `None`."""
         due = [t for t in self._loop_wake_clocks(now).values() if t is not None and t > now]
         return min(due) if due else None
+
+    @staticmethod
+    def _extract_retry_after_seconds(error: BaseException | str | None) -> float | None:
+        """Extract an explicit provider retry/reset interval (seconds) when present."""
+        if isinstance(error, BaseException):
+            raw_attr = getattr(error, "retry_after", None)
+            if isinstance(raw_attr, (int, float)) and float(raw_attr) > 0.0:
+                return float(raw_attr)
+        text = str(error or "")
+        if not text:
+            return None
+        m = re.search(r"retry[-_ ]?after\s*[:=]\s*(\d+(?:\.\d+)?)", text, re.IGNORECASE)
+        if m:
+            val = float(m.group(1))
+            return val if val > 0.0 else None
+        m = re.search(
+            r"(?:try again|retry|wait|reset)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds|m|min|mins|minutes|h|hr|hrs|hours)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m:
+            val = float(m.group(1))
+            unit = m.group(2).lower()
+            mult = 3600.0 if unit.startswith("h") else (60.0 if unit.startswith("m") else 1.0)
+            return val * mult if val > 0.0 else None
+        return None
+
+    def _budget_snapshot(
+        self,
+        now: float | None = None,
+        *,
+        settings: dict | None = None,
+        read_only: bool = False,
+    ) -> dict:
+        """Compute pure objective budget & pacing telemetry in a single account read so the
+        Behavior Tree can govern pacing directly from Blackboard measurements."""
+        empty = {
+            "pace_ok": True,
+            "daily_budget": 0.0,
+            "own_left_usd": None,
+            "own_budget_ratio": None,
+            "own_spent_1h_usd": 0.0,
+            "own_hourly_allowance_usd": None,
+            "own_calls_1h": 0,
+            "own_hourly_calls_allowance": None,
+        }
+        budget_ok = self.identity.budget_available() if read_only else self._budget_available()
+        try:
+            if settings is not None or read_only:
+                from harness.sdk import spending
+                if settings is None:
+                    settings = self.identity.settings()
+                account = spending.Account(self.identity.directory / "usage")
+                account.set_limits(
+                    settings.get("daily_budget", spending.DAILY_BUDGET),
+                    settings.get("daily_calls", spending.DAILY_CALLS),
+                    settings.get("reserve", 0.0),
+                    persist=not read_only,
+                )
+            else:
+                account = self.identity.account()
+            spent = account.day()
+        except (ValueError, OSError):
+            return empty
+        t = self.clock() if now is None else float(now)
+        midnight = datetime.combine(Date.fromtimestamp(t), datetime.min.time()).timestamp() + 86400
+        hours_left = max(1.0, (midnight - t) / 3600.0)
+        pace_ok = True
+        daily_budget = float(spent.get("daily_budget") or 0.0) if budget_ok else 0.0
+        own_left: float | None = None
+        ratio: float | None = None
+        own_hourly_allowance: float | None = None
+        own_hourly_calls_allowance: float | None = None
+        calls_cache = account.calls()
+        cutoff_1h = t - 3600
+        own_rows_1h = [
+            row for row in calls_cache
+            if row.get("time", 0) >= cutoff_1h and (row.get("source") or {}).get("whose") == "own"
+        ]
+        own_calls_1h = len(own_rows_1h)
+        own_unpriced_calls_1h = sum(1 for row in own_rows_1h if not row.get("priced"))
+        own_spent_1h = round(sum(float(row.get("cost_usd") or 0) for row in own_rows_1h), 6)
+        if budget_ok and daily_budget > 0:
+            left = daily_budget - float(spent.get("reserve") or 0.0) - float(spent.get("cost_usd") or 0.0)
+            own_left = round(max(0.0, left), 6)
+            ratio = round(own_left / daily_budget, 4)
+            own_hourly_allowance = round(max(0.0, left) / hours_left, 6)
+            if left <= 0 or own_spent_1h >= own_hourly_allowance:
+                pace_ok = False
+        daily_calls = int(spent.get("daily_calls") or 0)
+        if daily_calls > 0:
+            calls_left = daily_calls - int(spent.get("unpriced_calls") or 0)
+            own_hourly_calls_allowance = round(max(0.0, calls_left / hours_left), 4)
+            if calls_left <= 0:
+                pace_ok = False
+            else:
+                calls_pace = max(1.0, calls_left / hours_left)
+                if own_unpriced_calls_1h >= calls_pace:
+                    pace_ok = False
+        if not read_only:
+            self._sync_dynamics_capacity(
+                t,
+                spent,
+                calls_cache,
+                daily_budget=daily_budget,
+                daily_calls=daily_calls,
+                seconds_left_today=max(3600.0, midnight - t),
+            )
+        return {
+            "pace_ok": pace_ok,
+            "daily_budget": daily_budget,
+            "own_left_usd": own_left,
+            "own_budget_ratio": ratio,
+            "own_spent_1h_usd": own_spent_1h,
+            "own_hourly_allowance_usd": own_hourly_allowance,
+            "own_calls_1h": own_calls_1h,
+            "own_hourly_calls_allowance": own_hourly_calls_allowance,
+        }
+
+    def _sync_dynamics_capacity(
+        self,
+        now: float,
+        spent: dict,
+        calls_cache: list,
+        *,
+        daily_budget: float,
+        daily_calls: int,
+        seconds_left_today: float,
+    ) -> None:
+        dynamics = getattr(getattr(self, "tree", None), "dynamics", None)
+        sync_fn = getattr(dynamics, "sync_capacity", None)
+        if not callable(sync_fn):
+            return
+        recent_costs = [
+            float(row.get("cost_usd") or 0.0)
+            for row in calls_cache
+            if row.get("priced") and float(row.get("cost_usd") or 0.0) > 0.0
+        ]
+        recent_turns = [
+            float(row.get("seconds") or 0.0)
+            for row in calls_cache
+            if float(row.get("seconds") or 0.0) > 0.0
+        ]
+        try:
+            sync_fn(
+                now,
+                daily_budget=daily_budget,
+                reserve=float(spent.get("reserve") or 0.0),
+                spent_usd=float(spent.get("cost_usd") or 0.0),
+                daily_calls=daily_calls,
+                unpriced_calls=int(spent.get("unpriced_calls") or 0),
+                seconds_left_today=seconds_left_today,
+                recent_costs_usd=recent_costs,
+                recent_turn_seconds=recent_turns,
+                persist=False,
+            )
+        except Exception:
+            pass
+
+    def _record_capacity_turn_metrics(self, started: float, res_dict: dict) -> None:
+        dynamics = getattr(getattr(self, "tree", None), "dynamics", None)
+        fn = getattr(dynamics, "record_turn_metrics", None)
+        if not callable(fn):
+            return
+        now_ts = float(self.clock())
+        duration_s = max(1.0, now_ts - float(started))
+        usage = res_dict.get("usage") if isinstance(res_dict.get("usage"), dict) else {}
+        raw_cost = usage.get("cost_usd") if usage.get("cost_usd") is not None else res_dict.get("cost_usd")
+        cost_usd = float(raw_cost) if isinstance(raw_cost, (int, float)) and float(raw_cost) > 0.0 else None
+        try:
+            fn(now_ts, duration_seconds=duration_s, cost_usd=cost_usd, persist=True)
+        except Exception:
+            pass
+
+    def _record_capacity_congestion(self, error: BaseException | str | None, *, now: float | None = None) -> None:
+        dynamics = getattr(getattr(self, "tree", None), "dynamics", None)
+        fn = getattr(dynamics, "record_congestion", None)
+        if not callable(fn):
+            return
+        ts = float(self.clock()) if now is None else float(now)
+        try:
+            fn(ts, retry_after=self._extract_retry_after_seconds(error), persist=True)
+        except Exception:
+            pass
 
     def _loop_wake_clocks(self, now: float) -> dict[str, float | None]:
         """Every time-driven clock of the life loop at `now` (strictly-future instants only)."""
