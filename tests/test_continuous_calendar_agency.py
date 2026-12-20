@@ -422,9 +422,11 @@ class TestContinuousCalendarAgency(unittest.TestCase):
             lf.close()
 
     def test_wake_prompts_decouple_silence_from_inaction_without_guidance(self):
-        for blob in (WAKE, WAKE_NATIVE):
+        for blob, send in ((WAKE, "life.send("), (WAKE_NATIVE, "life__send(")):
             self.assertNotIn("not a mandatory command", blob)
-            self.assertIn("without messaging this conversation", blob)
+            self.assertIn("sends nothing to this conversation", blob)
+            self.assertIn("end_turn_silent", blob)
+            self.assertIn(send, blob)
         for blob in (CALENDAR, CALENDAR_NATIVE):
             self.assertIn('op="update"', blob)
             self.assertIn("outcome", blob)

@@ -243,7 +243,12 @@ class CalendarTests(TestCase):
                 release.wait(5)
                 return super().complete(system, messages, **options)
 
-        life = self.life(BlockingChat(["finished autonomous run"]), lambda: now[0])
+        # A plain-text wrap-up is private and would leave no completed calendar entry.
+        chat = BlockingChat([
+            '<python>\nlife.send(text="Finished the folder check.")\n</python>',
+            "finished autonomous run",
+        ])
+        life = self.life(chat, lambda: now[0])
         try:
             chat_id = "place-sihan-machine"
             life.chats.ensure(chat_id, kind="place", title="sihan-machine", place="sihan-machine")
@@ -274,6 +279,8 @@ class CalendarTests(TestCase):
             # Release the turn: once finished, the live entry is replaced by the completed log entry.
             release.set()
             wait_for(lambda: job.done.is_set())
+            replies = [row["text"] for row in life.chats.read(chat_id) if row["event"] == "reply"]
+            self.assertEqual(replies, ["Finished the folder check."])
             after = life.calendar.week()
             self.assertFalse(any(e.get("live") for e in after["entries"]))
             completed = [e for e in after["entries"] if e["kind"] == "turn" and e["chat"] == chat_id]
