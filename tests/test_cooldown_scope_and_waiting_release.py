@@ -113,6 +113,9 @@ class CooldownScopeAndWaitingReleaseTests(unittest.TestCase):
                 commons_space=commons,
             )
         )
+        # Keep event-driven blank maintenance off the chat stub so `model.calls`
+        # measures only room/chat wakes under test.
+        life.blank_llm_fn = lambda *_a, **_kw: ""
         life.attach_commons(commons)
         return life
 

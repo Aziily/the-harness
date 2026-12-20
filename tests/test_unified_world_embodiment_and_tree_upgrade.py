@@ -154,14 +154,14 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
             {"chat": chat, "frame": dict(frame), "node": taken.get("node")}
         )
 
-        # At resting baseline drive (1.0 < 1.15), `body_idle_settle` must NOT preempt normal world.idle.
+        # An idle event can now select a resting posture at baseline drive.
         idle_ev = {"kind": "world.idle", "scope": "internal", "time": clock(), "data": {}}
         resting_view = life._view(idle_ev, chat=MAIN, now=clock())
         resting_res = life.tree.judge_tick(resting_view, record_use=False)
         resting_nodes = [t["node"] for t in resting_res.taken]
-        self.assertNotIn("body_idle_settle", resting_nodes)
+        self.assertIn("body_idle_settle", resting_nodes)
 
-        # Boost drive of `body_idle_settle` above threshold so the modulated cognitive_branches leaf fires.
+        # A higher drive still routes the posture through the same runtime hook.
         life.tree.dynamics.set_slow_weight("body_idle_settle", 1.35, now=clock())
         driven_view = life._view(idle_ev, chat=MAIN, now=clock())
         driven_res = life.tree.judge_tick(driven_view, record_use=True)
@@ -534,7 +534,13 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
 
         bis = upgraded.node("body_idle_settle")
         self.assertIsNotNone(bis)
-        self.assertEqual(bis["parent"], "cognitive_branches")
+        idle = upgraded.node("idle_fallback")
+        self.assertEqual(idle["parent"], "dispatch")
+        self.assertEqual(idle["selection"], "modulated")
+        self.assertLess(cb["order"], upgraded.node("awake_own")["order"])
+        self.assertGreater(idle["order"], upgraded.node("awake_own")["order"])
+        self.assertEqual(bis["parent"], idle["name"])
+        self.assertEqual(upgraded.node("cognitive_world_probe")["parent"], idle["name"])
         self.assertEqual(bis["invariant"], "soft")
 
         ebm = upgraded.node("evolution_blank_maintenance")
@@ -550,7 +556,7 @@ class TestUnifiedWorldEmbodimentAndTreeUpgrade(unittest.TestCase):
             )
             self.assertIn("evolution_blank_maintenance", [t["node"] for t in ev_res.taken])
 
-        # Verify body_idle_settle fires under modulated cognitive_branches when driven
+        # Verify body_idle_settle fires under the modulated idle fallback when driven
         upgraded.dynamics.set_slow_weight("body_idle_settle", 1.35, now=1000.0)
         idle_res = upgraded.judge_tick(
             {"event": {"kind": "world.idle", "scope": "internal", "data": {}}, "facts": {"asleep": False}, "now": 1000.0},

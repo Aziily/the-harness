@@ -59,6 +59,8 @@ class CalendarTests(TestCase):
 
             with mock.patch.object(life, "wake", wraps=life.wake) as wake:
                 now[0] = resume
+                # The loop sleeps until its next due instant; a jumped test clock has to say so.
+                life.inbox.put(("tick",))
                 wait_for(lambda: entry.get("completed_at"))
                 # Poll again for the same occurrence, including dispatches coalesced in the queue.
                 life._calendar_due(resume)

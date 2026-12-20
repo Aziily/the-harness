@@ -769,6 +769,9 @@ class ModulatedTreeDispatcherTests(unittest.TestCase):
         # + explicit `drive_gte = 1.15`) where dynamic `D_b(t*) = gamma(t*) > 1.15` governs after refractory.
         ident = Identity("m1-crit4a")
         tree = Tree(ident)
+        # Exercise an explicit custom gate independently of the dynamic seed.
+        tree.edit("cognitive_world_probe", when={"all": [{"event": "world.idle"}, {"drive_gte": 1.15}]},
+                  decorator={"refractory": 180.0}, authority="owner")
         dyn = ReferenceEquilibriumDynamics(
             path=ident.directory / DYNAMICS_FILENAME,
             tau_lambda=240.0,
@@ -846,7 +849,8 @@ class ModulatedTreeDispatcherTests(unittest.TestCase):
         self.assertEqual(answered, [])
         early_idle_ev = {"kind": "world.idle", "scope": "internal", "place": "main", "time": t_early, "data": {}}
         res_early = tree.clone_memory().judge_tick(_view(t_early, early_idle_ev, loops=loops, idle_settled=True))
-        self.assertEqual(res_early.taken, [], "direct world.idle at t* - 1e-3 must not wake early")
+        self.assertEqual([t["node"] for t in res_early.taken], ["body_idle_settle"])
+        self.assertNotIn("wake", res_early.primary["answer"])
 
         # At `t* + 1e-6` on an independent clone, `world.idle` wakes in 1 shot; and on `life` at exact `t*`,
         # `_tick_drive_flip` wakes in 1 shot!
@@ -876,14 +880,15 @@ class ModulatedTreeDispatcherTests(unittest.TestCase):
         )
         disp_b = ModulatedTreeDispatcher(tree_b, dyn_b)
         dyn_b.set_slow_weight("cognitive_world_probe", 1.45, now=8000.0, persist=False)
-        # Long refractory (3600s) outlasts both `gamma(t)` decay and `drive_gte=1.15`
+        # Long refractory (3600s) outlasts the decay of `gamma(t)`
         tree_b.edit("cognitive_world_probe", decorator={"refractory": 3600.0}, authority="owner")
         dyn_b.record_activation("cognitive_world_probe", now=8000.0, refractory=3600.0, persist=False)
         t_star_b = disp_b.next_flip_time(now=8010.0, for_world_idle=True)
         self.assertIsNotNone(t_star_b)
         self.assertAlmostEqual(t_star_b - 8000.0, 3600.0, delta=0.5)
         idle_b = {"kind": "world.idle", "scope": "internal", "place": "main", "data": {}}
-        self.assertEqual(tree_b.clone_memory().judge_tick(_view(t_star_b - 1e-3, idle_b, idle_settled=True)).taken, [])
+        early = tree_b.clone_memory().judge_tick(_view(t_star_b - 1e-3, idle_b, idle_settled=True))
+        self.assertEqual([t["node"] for t in early.taken], ["body_idle_settle"])
         self.assertEqual(
             [t["node"] for t in disp_b.dispatch(_view(t_star_b, idle_b, idle_settled=True)).taken],
             ["cognitive_world_probe"],
@@ -1120,7 +1125,8 @@ class ModulatedTreeDispatcherTests(unittest.TestCase):
         self.assertLess(abs(d_star - max(g_star, 1.30)), 1e-7)
 
         idle_ev = {"kind": "world.idle", "scope": "internal", "place": "main", "data": {}}
-        self.assertEqual(tree.clone_memory().judge_tick(_view(t_star - 1e-3, idle_ev, idle_settled=True)).taken, [])
+        early = tree.clone_memory().judge_tick(_view(t_star - 1e-3, idle_ev, idle_settled=True))
+        self.assertEqual([t["node"] for t in early.taken], ["body_idle_settle"])
         self.assertEqual(
             [t["node"] for t in dispatcher.dispatch(_view(t_star, idle_ev, idle_settled=True)).taken],
             ["cognitive_world_probe"],

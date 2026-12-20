@@ -1917,6 +1917,8 @@ def audit_nodes_topology(
             continue
         if _infer_kind(p_node, True) != "selector":
             continue
+        if str(p_node.get("selection") or "").strip().lower() == "modulated":
+            continue
         active_kids = [
             c for c in kids
             if c.get("enabled", True)
@@ -2922,6 +2924,12 @@ class ModulatedTreeDispatcher:
     ) -> None:
         self.tree = tree
         self.eps = max(0.0, float(eps))
+        # Zero-cost competition leaves (a posture) applied on an idle dispatch and not yet
+        # re-armed: excluded from the next selection until their gate drive drops below the
+        # wake boundary, so one crossing applies them once and an eligible sibling can win.
+        self._applied_postures: set[str] = set()
+        # One idle probe at a time: a second caller sees what the first one applied.
+        self._idle_probe_lock = threading.RLock()
         if dynamics is not None and tree.dynamics is not dynamics:
             tree.dynamics = dynamics
             if hasattr(tree, "_signal_index") and hasattr(dynamics, "passive_nodes"):
@@ -3528,8 +3536,37 @@ class ModulatedTreeDispatcher:
             str(sel.get("name") or "")
             for sel in (getattr(index, "modulated_selectors", None) or ())
         } or {"cognitive_branches"}
+        with self._idle_probe_lock:
+            return self._tick_drive_flip_locked(
+                life, sit_view, now=now, default_chat=default_chat, loops=loops, competitions=competitions,
+            )
+
+    def _rearm_applied_postures(self, *, now: float, loops: tuple) -> None:
+        """Re-arm each applied posture whose gate drive has dropped below the wake boundary
+        (gamma(t); the refractory threshold without an equilibrium)."""
+        gamma = self.current_gamma(now) if self.has_equilibrium() else None
+        threshold = REFRACTORY_THRESHOLD if gamma is None else gamma
+        for name in list(self._applied_postures):
+            node = self.tree._by_name.get(name)
+            if node is None or not node.get("enabled", True):
+                self._applied_postures.discard(name)
+                continue
+            if self.gate_drive(node, now=now, loops=loops) < threshold - self.eps:
+                self._applied_postures.discard(name)
+
+    def _tick_drive_flip_locked(
+        self,
+        life: Any,
+        sit_view: dict[str, Any],
+        *,
+        now: float,
+        default_chat: str,
+        loops: tuple,
+        competitions: set[str],
+    ) -> dict[str, Any] | None:
         next_at = getattr(life, "_next_world_flip_at", None)
         matched_taken: dict[str, Any] | None = None
+        self._rearm_applied_postures(now=now, loops=loops)
         if self.should_probe_idle(sit_view, now=now, next_flip_at=next_at):
             facts = sit_view.get("facts") if isinstance(sit_view.get("facts"), dict) else {}
             idle_ev = {
@@ -3543,7 +3580,10 @@ class ModulatedTreeDispatcher:
                 },
             }
             idle_view = {**sit_view, "event": idle_ev, "now": float(now)}
-            res = self.dispatch(idle_view, judge_event=True, record_use=True)
+            res = self.dispatch(
+                idle_view, judge_event=True, record_use=True,
+                exclude_nodes=frozenset(self._applied_postures),
+            )
             for taken in res.taken:
                 path = taken.get("path") or ()
                 if competitions.intersection(path):
@@ -3551,6 +3591,9 @@ class ModulatedTreeDispatcher:
                     answer_fn = getattr(life, "_answer", None)
                     if callable(answer_fn):
                         answer_fn(default_chat, taken, idle_ev, view=idle_view)
+                        answer = taken.get("answer") if isinstance(taken.get("answer"), dict) else {}
+                        if taken.get("node") and "wake" not in answer:
+                            self._applied_postures.add(str(taken["node"]))
                     break
         try:
             life._next_world_flip_at = self.next_flip_time(

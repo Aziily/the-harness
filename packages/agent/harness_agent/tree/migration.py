@@ -21,6 +21,13 @@ Guarantees (v2.1 Spec Section 5 & G7):
    - Cleans up upgrade-created sidecars (e.g. `.experience.lock`, new `experience-meta.json`).
    - Detects any post-upgrade tree edits/additions (e.g. `c_later`), saves a pre-rollback
      safety snapshot + Git tag first, and refuses to discard later edits unless `--force` is passed.
+6. Contract-driven builtin sync (no version fingerprints): the target of a required plane node is
+   its current seed definition in `tree_git`. What the platform last wrote for that node (`base`)
+   is read from the tree's own Git history, so `doctor` / `upgrade` tell an untouched builtin
+   (replaced by the target) from one the agent or the owner edited (three-way merged field by
+   field, condition clause by clause; their edits win where both sides changed). Every change is
+   listed per node with its source and a field diff. Custom nodes are rewritten only by an
+   explicit adapter, and only if dispatch stays identical on replayed history and boundary probes.
 """
 from __future__ import annotations
 
@@ -34,11 +41,18 @@ import shutil
 import stat
 import tempfile
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 from harness.sdk import atomic_write
 from harness_agent.memory.experience import ExperienceStream
-from harness_agent.tree.reactions import PRIVATE_CONTEXT_PROVIDERS, Tree, audit_nodes_topology
+from harness_agent.tree.reactions import (
+    PRIVATE_CONTEXT_PROVIDERS,
+    Tree,
+    _IDLE_PROBE_EVENT,
+    audit_nodes_topology,
+    check_condition,
+    holds,
+)
 from harness_agent.tree.tree_git import (
     ACTION_BEFORE_REPLY_NODE,
     COMMONS_ETIQUETTE_NODE,
@@ -113,12 +127,9 @@ _CANONICAL_ALL_BY_NAME: dict[str, dict[str, Any]] = {
     for n in group
 }
 
-_NEXTGEN_REQUIRED_NODES: tuple[str, ...] = (
-    "cognitive_branches",
-    "body_idle_settle",
-    "cognitive_world_probe",
-    "evolution_blank_maintenance",
-)
+# Every node the seed declares in this group, in seed order (a parent before its children): a
+# selector the seed adds later is created on old trees before the leaves that move under it.
+_NEXTGEN_REQUIRED_NODES: tuple[str, ...] = tuple(str(n["name"]) for n in EXT_NEXTGEN_NODES)
 
 _FOUR_PLANE_REQUIRED_NODES: tuple[str, ...] = (
     "context_assembly",
@@ -769,43 +780,494 @@ def pending_upgrade_remediation(
     return steps
 
 
-def _is_upgradable_builtin_placeholder(name: str, node: dict[str, Any]) -> bool:
-    """Return True when `node` is a legacy builtin placeholder or superseded default node eligible for
-    lossless in-place upgrade (e.g. `evolution_blank_maintenance` carrying the old placeholder `do.wake`
-    or the earlier 60s quiet / 120s cooldown default, or `body_idle_settle` /
-    `cognitive_world_probe` missing canonical drive tags)."""
-    if not isinstance(node, dict):
-        return False
-    if node.get("invariant") != "soft":
-        return False
-    if (node.get("origin") or {}).get("by") == "owner":
-        return False
-    if name == "body_idle_settle" and node.get("kind") == "leaf":
-        ex_do = node.get("do") if isinstance(node.get("do"), dict) else {}
-        return "body" in ex_do and not node.get("tags")
-    if name == "cognitive_world_probe" and node.get("kind") == "leaf":
-        ex_do = node.get("do") if isinstance(node.get("do"), dict) else {}
-        return "wake" in ex_do and not node.get("tags")
-    if name != "evolution_blank_maintenance" or node.get("kind") != "leaf":
-        return False
-    ex_do = node.get("do") if isinstance(node.get("do"), dict) else {}
-    if "wake" in ex_do and "skill" not in ex_do:
-        return True
-    if ex_do.get("skill") == "builtin.evolve_blank":
+# Commit subjects this module writes itself; used to read its own earlier work back from history.
+_UPGRADE_COMMIT_PREFIX = "upgrade:"
+_PLATFORM_AUTHOR = "Harness System"
+_OWNER_AUTHOR = "Owner"
+_CONTRACT_FIELDS: tuple[str, ...] = (
+    "parent", "order", "kind", "about", "when", "do", "policy", "selection", "tags", "decorator",
+)
+
+
+def _node_provenance(tree_dir: Path, name: str) -> dict[str, Any]:
+    """Who last defined node `name`, read from the tree's Git history.
+
+    A platform write is the commit that introduced the node file, any commit by the system
+    author, and any commit this module made (`upgrade:` subject). `base` is the node as of the
+    latest platform write; `touched_by` is `"owner"` / `"agent"` when a later commit edited the
+    file, else `None`. Without history nothing is known and callers must not assume "untouched"."""
+    out: dict[str, Any] = {"known": False, "base": None, "touched_by": None}
+    rel = f"nodes/{_node_filename(name)}"
+    try:
+        log = _run_git(
+            tree_dir, "log", "--format=%H%x1f%an%x1f%s", "--", rel,
+            check=False, timeout=_BACKUP_VERIFY_GIT_TIMEOUT,
+        )
+    except Exception:
+        return out
+    rows = [ln.split("\x1f", 2) for ln in (log.stdout or "").splitlines() if ln.count("\x1f") >= 2]
+    if log.returncode != 0 or not rows:
+        return out
+    later_authors: list[str] = []
+    base_sha = rows[-1][0]
+    for idx, (sha, author, subject) in enumerate(rows):
+        if idx == len(rows) - 1 or author == _PLATFORM_AUTHOR or subject.startswith(_UPGRADE_COMMIT_PREFIX):
+            base_sha = sha
+            break
+        later_authors.append(author)
+    try:
+        shown = _run_git(tree_dir, "show", f"{base_sha}:{rel}", check=False, timeout=_BACKUP_VERIFY_GIT_TIMEOUT)
+        base = _canonical_node_payload(json.loads(shown.stdout)) if shown.returncode == 0 else None
+    except Exception:
+        base = None
+    if base is None:
+        return out
+    out.update({
+        "known": True,
+        "base": base,
+        "touched_by": ("owner" if _OWNER_AUTHOR in later_authors else "agent") if later_authors else None,
+    })
+    return out
+
+
+_NO_MERGE: Any = object()
+
+
+def _substitute_subtree(cond: Any, old: Any, new: Any) -> tuple[Any, int]:
+    """Replace every occurrence of sub-condition `old` inside `cond` by `new`."""
+    if cond == old:
+        return deepcopy(new), 1
+    if isinstance(cond, dict):
+        hits = 0
+        out: dict[str, Any] = {}
+        for key, val in cond.items():
+            if key in ("all", "any") and isinstance(val, list):
+                items = []
+                for item in val:
+                    sub, n = _substitute_subtree(item, old, new)
+                    items.append(sub)
+                    hits += n
+                out[key] = items
+            elif key == "not" and isinstance(val, dict):
+                out[key], n = _substitute_subtree(val, old, new)
+                hits += n
+            else:
+                out[key] = deepcopy(val)
+        return out, hits
+    return deepcopy(cond), 0
+
+
+def _combinator(cond: Any) -> str:
+    if isinstance(cond, dict) and len(cond) == 1:
+        key = next(iter(cond))
+        if key in ("all", "any") and isinstance(cond[key], list):
+            return key
+    return ""
+
+
+def _merge_condition(current: Any, base: Any, target: Any) -> Any:
+    """Three-way merge of a `when` condition: apply the contract's change (`base -> target`) to
+    `current`, keeping every clause the agent or owner added or removed. Returns `_NO_MERGE` when
+    the two sides cannot be told apart structurally (the caller then keeps `current`)."""
+    if current == base:
+        return deepcopy(target)
+    if target == base:
+        return deepcopy(current)
+    # The edit wrapped or embedded the platform's condition unchanged: swap that part.
+    swapped, hits = _substitute_subtree(current, base, target)
+    if hits:
+        return swapped
+    key = _combinator(base)
+    if not key or _combinator(current) != key or _combinator(target) != key:
+        return _NO_MERGE
+    cur, bas, tgt = list(current[key]), list(base[key]), list(target[key])
+    dropped = [c for c in bas if c not in tgt]
+    added = [c for c in tgt if c not in bas]
+    merged = list(cur)
+    for old in dropped:
+        if old in merged:
+            merged.remove(old)
+            continue
+        # Both sides changed this clause. Only a nested all/any can be merged further.
+        kind = _combinator(old)
+        mine = [c for c in merged if _combinator(c) == kind and c not in bas] if kind else []
+        theirs = [c for c in added if _combinator(c) == kind] if kind else []
+        if len(mine) != 1 or len(theirs) != 1:
+            return _NO_MERGE
+        inner = _merge_condition(mine[0], old, theirs[0])
+        if inner is _NO_MERGE:
+            return _NO_MERGE
+        merged[merged.index(mine[0])] = inner
+        added.remove(theirs[0])
+    merged.extend(c for c in added if c not in merged)
+    return {key: merged} if merged else _NO_MERGE
+
+
+def _merge_mapping(current: Any, base: Any, target: Any) -> Any | None:
+    """Key-level three-way merge for a `decorator`; a key both sides changed stays as edited."""
+    cur = dict(current) if isinstance(current, dict) else {}
+    bas = dict(base) if isinstance(base, dict) else {}
+    tgt = dict(target) if isinstance(target, dict) else {}
+    merged = dict(cur)
+    for key in set(bas) | set(tgt):
+        if cur.get(key) == bas.get(key) and bas.get(key) != tgt.get(key):
+            if key in tgt:
+                merged[key] = deepcopy(tgt[key])
+            else:
+                merged.pop(key, None)
+    return merged or None
+
+
+def _merge_tags(current: Any, base: Any, target: Any) -> Any | None:
+    cur, bas, tgt = (list(x) if isinstance(x, (list, tuple)) else [] for x in (current, base, target))
+    merged = [t for t in cur if not (t in bas and t not in tgt)]
+    merged.extend(t for t in tgt if t not in bas and t not in merged)
+    return merged or None
+
+
+def _three_way_node(
+    current: dict[str, Any], base: dict[str, Any], target: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[str]]:
+    """Field-wise three-way merge of one builtin node. Returns `(merged, changed_fields, kept)`:
+    `changed_fields[f] = {before, after}` for fields the contract moved, `kept` the fields where
+    the agent's or owner's own edit stands (including those both sides changed)."""
+    merged = deepcopy(current)
+    changed: dict[str, dict[str, Any]] = {}
+    kept: list[str] = []
+    for field in _CONTRACT_FIELDS:
+        cur, bas, tgt = current.get(field), base.get(field), target.get(field)
+        if cur == tgt:
+            continue
+        if bas == tgt:
+            kept.append(field)  # the contract did not move this field; the edit stands
+            continue
+        if cur == bas:
+            new = deepcopy(tgt)
+        else:
+            kept.append(field)  # both moved it: merge what can be merged, the edit wins the rest
+            if field == "when":
+                new = _merge_condition(cur, bas, tgt)
+            elif field == "decorator":
+                new = _merge_mapping(cur, bas, tgt)
+            elif field == "tags":
+                new = _merge_tags(cur, bas, tgt)
+            else:
+                new = _NO_MERGE
+        if new is _NO_MERGE or new == cur:
+            continue
+        if new is None:
+            merged.pop(field, None)
+        else:
+            merged[field] = new
+        changed[field] = {"before": deepcopy(cur), "after": deepcopy(new)}
+    return _canonical_node_payload(merged), changed, kept
+
+
+def _field_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        f: {"before": deepcopy(before.get(f)), "after": deepcopy(after.get(f))}
+        for f in (*_CONTRACT_FIELDS, "enabled")
+        if before.get(f) != after.get(f)
+    }
+
+
+def _owner_authored(node: dict[str, Any]) -> bool:
+    return (node.get("origin") or {}).get("by") == "owner"
+
+
+def _role_mismatch(existing: dict[str, Any], canonical: dict[str, Any]) -> bool:
+    """A required plane leaf whose action is not the one its plane role runs."""
+    ex_do = existing.get("do") if isinstance(existing.get("do"), dict) else {}
+    ca_do = canonical.get("do") if isinstance(canonical.get("do"), dict) else {}
+    return canonical.get("kind") == "leaf" and "skill" in ca_do and ex_do.get("skill") != ca_do.get("skill")
+
+
+def _scan_builtin_contract(
+    nodes: dict[str, dict[str, Any]],
+    tree_dir: Path | None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Compare every required plane node with its target seed definition.
+
+    Returns `(replacements, findings)`. `replacements[name]` is the node to write (target for an
+    untouched builtin, three-way merge for an edited one). Each finding carries `node`, `source`
+    (`builtin` / `agent` / `owner`), `action` (`replace` / `merge` / `keep`), `reason`, and the
+    field diff. Nothing here knows any past seed value: the only inputs are the target seed, the
+    live node, and what the tree's history says the platform last wrote. Merge findings carry
+    the platform's last write under `_base` for `_plan_contract` to verify against."""
+    replacements: dict[str, dict[str, Any]] = {}
+    findings: list[dict[str, Any]] = []
+    for name in _FOUR_PLANE_REQUIRED_NODES:
+        if name not in nodes or name not in _CANONICAL_ALL_BY_NAME:
+            continue
+        current = _canonical_node_payload(nodes[name])
+        target = deepcopy(_CANONICAL_ALL_BY_NAME[name])
+        target["enabled"] = bool(current.get("enabled", True))
+        if current.get("invariant") != "soft" or current.get("kind") != target.get("kind"):
+            continue
+        if all(current.get(f) == target.get(f) for f in _CONTRACT_FIELDS):
+            continue
+        prov = _node_provenance(tree_dir, name) if tree_dir is not None else {"known": False}
+        by_owner = _owner_authored(current) or prov.get("touched_by") == "owner"
+        source = "owner" if by_owner else ("agent" if prov.get("touched_by") else "builtin")
+        if _role_mismatch(current, target):
+            # The slot does not run its plane's action. An owner's node is reported as a
+            # collision by `_detect_plane_conflicts`; anyone else's is a stale placeholder.
+            if by_owner:
+                continue
+            replacements[name] = target
+            findings.append({
+                "node": name, "source": source, "action": "replace", "reason": "plane_role_action",
+                "fields": _field_diff(current, target),
+            })
+            continue
+        if not prov.get("known"):
+            findings.append({
+                "node": name, "source": "unknown", "action": "keep", "reason": "no_history",
+                "fields": _field_diff(current, target),
+            })
+            continue
+        base = prov["base"]
+        if source == "builtin" and all(current.get(f) == base.get(f) for f in _CONTRACT_FIELDS):
+            replacements[name] = target
+            findings.append({
+                "node": name, "source": "builtin", "action": "replace", "reason": "seed_contract",
+                "fields": _field_diff(current, target),
+            })
+            continue
+        if source == "builtin":
+            source = "agent"  # differs from the last platform write without a commit: an uncommitted edit
+        merged, changed, kept = _three_way_node(current, base, target)
+        if changed:
+            replacements[name] = merged
+        findings.append({
+            "node": name, "source": source, "action": "merge" if changed else "keep",
+            "reason": "seed_contract", "fields": changed, "kept_fields": kept, "_base": base,
+        })
+    return replacements, findings
+
+
+def _static_gate_findings(nodes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Custom or owner nodes inside a modulated competition that carry their own static pacing
+    (`drive_gte`, `refractory`, `cooldown`). The dispatcher still honours these next to the
+    moving threshold, so they are the author's setting: reported, never rewritten here."""
+    out: list[dict[str, Any]] = []
+    for name in sorted(nodes):
+        node = nodes[name]
+        parent = nodes.get(str(node.get("parent") or ""))
+        if not isinstance(parent, dict) or str(parent.get("selection") or "").lower() != "modulated":
+            continue
+        if name in SEED_NODE_NAMES and not _owner_authored(node):
+            continue
+        gates: list[str] = []
+        if "drive_gte" in json.dumps(node.get("when") or {}):
+            gates.append("drive_gte")
         dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
-        when = node.get("when") if isinstance(node.get("when"), dict) else {}
-        any_branches = when.get("any") if isinstance(when.get("any"), list) else []
-        if dec.get("cooldown") == 120.0 and len(any_branches) == 2 and isinstance(any_branches[1], dict):
-            all_clauses = any_branches[1].get("all")
-            if isinstance(all_clauses, list) and {"fact": "chat_quiet_seconds", "gte": 60} in all_clauses:
-                return True
-    return False
+        gates.extend(k for k in ("refractory", "cooldown") if dec.get(k))
+        if gates:
+            out.append({
+                "node": name, "source": "owner" if _owner_authored(node) else "agent",
+                "action": "keep", "reason": "static_gate_in_competition", "gates": gates,
+            })
+    return out
 
 
-def _detect_plane_conflicts(nodes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+class UpgradeRefused(ValueError):
+    """The behaviour gate turned the upgrade down before anything was written. `violations`
+    lists, per leaf and event kind, which nodes took over what that leaf used to catch."""
+
+    def __init__(self, message: str, violations: Iterable[dict[str, Any]] = ()) -> None:
+        super().__init__(message)
+        self.violations = [dict(v) for v in violations]
+
+
+def _probe_event(kind: str) -> dict[str, Any]:
+    """A synthesized event of `kind`. The idle tick takes the shape the runtime itself emits (it
+    is not a world-scoped observation, so the generic world fallback does not see it)."""
+    if kind == _IDLE_PROBE_EVENT["kind"]:
+        return {**deepcopy(_IDLE_PROBE_EVENT), "addressed": False, "own": False}
+    return {"kind": kind, "scope": "world", "data": {}, "addressed": False, "own": False}
+
+
+def _clause_probe_values(cond: Any, out: list[tuple[str, Any, Any]], negated: bool = False) -> None:
+    """Collect `(fact, satisfying value, violating value)` for every fact clause in `cond`; a
+    clause under `not` is satisfied by the value that violates it."""
+    if not isinstance(cond, dict):
+        return
+    if isinstance(cond.get("fact"), str):
+        key = cond["fact"].strip()
+        pair: tuple[Any, Any] | None = None
+        if "is" in cond:
+            val = cond["is"]
+            pair = (val, (not val) if isinstance(val, bool) else None)
+        elif isinstance(cond.get("in"), list) and cond["in"]:
+            pair = (cond["in"][0], None)
+        elif isinstance(cond.get("gte"), (int, float)):
+            pair = (cond["gte"], cond["gte"] - 1)
+        elif isinstance(cond.get("above"), (int, float)):
+            pair = (cond["above"] + 1, cond["above"])
+        elif isinstance(cond.get("lte"), (int, float)):
+            pair = (cond["lte"], cond["lte"] + 1)
+        elif isinstance(cond.get("below"), (int, float)):
+            pair = (cond["below"] - 1, cond["below"])
+        if pair is not None:
+            out.append((key, pair[1], pair[0]) if negated else (key, pair[0], pair[1]))
+    for key in ("all", "any"):
+        if isinstance(cond.get(key), list):
+            for child in cond[key]:
+                _clause_probe_values(child, out, negated)
+    if isinstance(cond.get("not"), dict):
+        _clause_probe_values(cond["not"], out, not negated)
+
+
+def _boundary_views(conditions: Iterable[Any], base_facts: dict[str, Any], now_ts: float) -> list[dict[str, Any]]:
+    """Views that sit on each condition's edges: everything satisfied, then one fact clause at a
+    time pushed just outside, for every event kind the conditions mention."""
+    events: set[str] = set()
+    clauses: list[tuple[str, Any, Any]] = []
+    for cond in conditions:
+        _extract_probe_inputs(cond, events, {})
+        _clause_probe_values(cond, clauses)
+    facts_ok = dict(base_facts)
+    for key, good, _bad in clauses:
+        facts_ok[key] = good
+    variants = [facts_ok]
+    for key, _good, bad in clauses:
+        flipped = dict(facts_ok)
+        flipped[key] = bad
+        if flipped not in variants:
+            variants.append(flipped)
+    return [
+        {"event": _probe_event(ev), "facts": dict(facts), "now": now_ts}
+        for ev in sorted(events) or [""]
+        for facts in variants
+    ]
+
+
+def _node_views(
+    name: str, node_maps: Iterable[dict[str, dict[str, Any]]], base_facts: dict[str, Any], now_ts: float,
+) -> list[dict[str, Any]]:
+    """Boundary views for one node in which it can actually be reached: its own guard together
+    with the guards of its ancestors, as each given node map has them."""
+    conditions: list[Any] = []
+    for nodes in node_maps:
+        chain: list[Any] = []
+        cur, seen = name, set()
+        while cur in nodes and cur not in seen:
+            seen.add(cur)
+            chain.append(nodes[cur].get("when"))
+            cur = str(nodes[cur].get("parent") or "")
+        conditions.extend(reversed(chain))
+    return _boundary_views(conditions, base_facts, now_ts)
+
+
+def _trace_views(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rebuild dispatch views from recorded `decision-trace.jsonl` rows (event + facts as logged)."""
+    views: list[dict[str, Any]] = []
+    for row in rows:
+        kind = str(row.get("event_kind") or "")
+        facts = row.get("facts")
+        if not kind or not isinstance(facts, dict):
+            continue
+        event = {
+            "kind": kind,
+            "scope": row.get("scope") or "world",
+            "place": row.get("place"),
+            "addressed": bool(row.get("addressed")),
+            "data": deepcopy(row.get("data")) if isinstance(row.get("data"), dict) else {},
+            "own": False,
+        }
+        if "from_owner" in row:
+            event["from_owner"] = bool(row.get("from_owner"))
+        try:
+            now_ts = float(row.get("time") or 0.0)
+        except (TypeError, ValueError):
+            now_ts = 0.0
+        views.append({"event": event, "facts": dict(facts), "now": now_ts or time.time()})
+    return views
+
+
+def _edit_preserved(
+    name: str, current: dict[str, Any], base: dict[str, Any], merged: dict[str, Any],
+    views: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Check on concrete views that a merged builtin still carries the agent's / owner's edit of
+    its condition: where the edit had switched the node off it stays off, where the edit had
+    switched it on it stays on. Other edited fields are compared directly."""
+    issues: list[str] = []
+    try:
+        w_cur, w_base, w_new = (check_condition(n.get("when") or {"always": True}) for n in (current, base, merged))
+    except ValueError as exc:
+        return [f"{name}: merged condition invalid: {exc}"]
+    if w_cur != w_base:
+        for view in views:
+            cur_on, base_on, new_on = holds(w_cur, view), holds(w_base, view), holds(w_new, view)
+            if base_on and not cur_on and new_on:
+                issues.append(f"{name}: merged condition fires where the edit had switched it off")
+                break
+            if cur_on and not base_on and not new_on:
+                issues.append(f"{name}: merged condition lost a case the edit had added")
+                break
+    return issues
+
+
+_PROBE_BASE_FACTS: dict[str, Any] = {
+    "asleep": False,
+    "paused": False,
+    "busy": False,
+    "chat_busy": False,
+    "place_thread_busy": False,
+    "proactive_mode": "on",
+    "pace_ok": True,
+    "learning_mode": "on",
+    "chat_others": False,
+    "has_pending_work": False,
+    "owner_active": False,
+    "desktop_input_active": False,
+}
+
+
+def _plan_contract(
+    nodes: dict[str, dict[str, Any]],
+    tree_dir: Path | None,
+    identity_dir: Path | None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Contract scan plus a check of every merge on replayed history and boundary views. A merge
+    that would drop part of the agent's / owner's edit is not applied: the node stays as it is
+    and the finding says why. The third value maps each edited builtin to what the platform last
+    wrote for it."""
+    replacements, findings = _scan_builtin_contract(nodes, tree_dir)
+    bases: dict[str, dict[str, Any]] = {}
+    trace: list[dict[str, Any]] | None = None
+    for finding in findings:
+        base = finding.pop("_base", None)
+        name = finding["node"]
+        if base is not None:
+            bases[name] = base
+        if finding["action"] != "merge" or base is None:
+            continue
+        if trace is None:
+            trace = _trace_views(_read_trace_rows_readonly(identity_dir)) if identity_dir is not None else []
+        current = _canonical_node_payload(nodes[name])
+        merged = replacements[name]
+        views = _boundary_views(
+            [current.get("when"), base.get("when"), merged.get("when")], _PROBE_BASE_FACTS, time.time(),
+        ) + trace
+        issues = _edit_preserved(name, current, base, merged, views)
+        if issues:
+            replacements.pop(name, None)
+            finding.update({"action": "keep", "reason": "merge_not_verified", "issues": issues})
+    return replacements, findings, bases
+
+
+def _detect_plane_conflicts(
+    nodes: dict[str, dict[str, Any]],
+    *,
+    replaceable: Iterable[str] = (),
+) -> list[dict[str, Any]]:
     """Detect collisions where a pre-existing node shares a required 4-plane name with a
     conflicting kind/action, or where a required plane node is disabled (Astra #1)."""
     conflicts: list[dict[str, Any]] = []
+    replaceable_set = set(replaceable)
     for req_name in (*REQUIRED_PLANES, *_FOUR_PLANE_REQUIRED_NODES):
         if req_name not in nodes or req_name not in _CANONICAL_ALL_BY_NAME:
             continue
@@ -825,7 +1287,7 @@ def _detect_plane_conflicts(nodes: dict[str, dict[str, Any]]) -> list[dict[str, 
             ex_do = existing.get("do") if isinstance(existing.get("do"), dict) else {}
             ca_do = canonical.get("do") if isinstance(canonical.get("do"), dict) else {}
             if "skill" in ca_do and ex_do.get("skill") != ca_do.get("skill"):
-                if not _is_upgradable_builtin_placeholder(req_name, existing):
+                if req_name not in replaceable_set:
                     conflicts.append({
                         "node": req_name,
                         "reason": "name_collision",
@@ -907,12 +1369,31 @@ def _check_selector_equivalence(
     after_tree: Tree | None = None,
     upgraded_builtin_nodes: set[str] | frozenset[str] | None = None,
     modulated_selectors: set[str] | frozenset[str] | None = None,
+    adapted_nodes: set[str] | frozenset[str] | None = None,
+    trace_rows: Iterable[dict[str, Any]] | None = None,
+    observed: dict[str, dict[str, int]] | None = None,
+    consequences: dict[str, int] | None = None,
+    probe_every_condition: bool = False,
+    edited_builtins: dict[str, str] | None = None,
+    violations: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify every pre-existing `Selector` preserves exact child membership & priority order
     AND run a real zero-side-effect dry-run dispatch recorder over `before_tree` vs `after_tree`
-    to confirm identical first-action name, args, order, and count on colliding probes (G7 / Astra #3)."""
+    to confirm identical first-action name, args, order, and count on colliding probes (G7 / Astra #3).
+
+    A dispatch that differs is judged by who lost the event:
+    - a custom, learned or owner leaf (or a builtin kept as its agent / owner edit left it, named
+      in `edited_builtins`) that caught it before and no longer does: refused, whoever took it;
+    - an untouched builtin leaf: it may hand an idle tick to a node the contract changed; any
+      other event it loses, or a loss no contract change explains, is refused;
+    - a node the contract changed, or nobody: the contract's own effect, counted in `observed`
+      and `consequences`.
+    Refusals are tallied per leaf, event kind and taker into `violations`."""
     issues: list[str] = []
     upgraded_set = set(upgraded_builtin_nodes or ())
+    # A node rewritten by an adapter may read differently but has to dispatch identically, so its
+    # text is not compared and it is never filtered out of the dry-run comparison below.
+    adapted_set = set(adapted_nodes or ())
     # Children of a selector switched to modulated competition intentionally stop following a
     # fixed first-match order; membership, declared order, `when` and `do` of every custom child
     # are still checked strictly below, only the dry-run winner comparison skips them.
@@ -931,22 +1412,25 @@ def _check_selector_equivalence(
         if sname not in after_nodes or after_nodes[sname].get("kind") != "selector":
             issues.append(f"selector {sname!r} missing or kind changed")
             continue
-        if after_nodes[sname].get("when") != snode.get("when"):
+        if after_nodes[sname].get("when") != snode.get("when") and sname not in upgraded_set:
             issues.append(f"selector {sname!r} parent guard changed")
+        # Where the contract puts its own nodes is the declared change; what that does to
+        # everything else is judged on the replay below. The other children keep their order.
         before_kids = sorted(
-            (n for n in before_nodes.values() if n.get("parent") == sname),
+            (n for n in before_nodes.values() if n.get("parent") == sname and n["name"] not in upgraded_set),
             key=lambda n: (float(n.get("order") or 100.0), str(n["name"])),
         )
         before_names = [n["name"] for n in before_kids]
         after_kids = sorted(
-            (n for n in after_nodes.values() if n.get("parent") == sname and n["name"] in before_nodes),
+            (n for n in after_nodes.values()
+             if n.get("parent") == sname and n["name"] in before_nodes and n["name"] not in upgraded_set),
             key=lambda n: (float(n.get("order") or 100.0), str(n["name"])),
         )
         after_names = [n["name"] for n in after_kids]
         if before_names != after_names:
             issues.append(f"selector {sname!r} child order changed: {before_names} -> {after_names}")
         for cname in before_names:
-            if cname in upgraded_set:
+            if cname in upgraded_set or cname in adapted_set:
                 continue
             if after_nodes[cname].get("when") != before_nodes[cname].get("when"):
                 issues.append(f"selector child {cname!r} condition changed")
@@ -955,41 +1439,127 @@ def _check_selector_equivalence(
 
     # Real dry-run full-tree dispatch comparison across synthesized colliding probes (Astra #3).
     if before_tree is not None and after_tree is not None:
-        base_facts: dict[str, Any] = {
-            "asleep": False,
-            "paused": False,
-            "busy": False,
-            "chat_busy": False,
-            "place_thread_busy": False,
-            "proactive_mode": "on",
-            "pace_ok": True,
-            "learning_mode": "on",
-            "chat_others": False,
-            "has_pending_work": False,
-            "owner_active": False,
-            "desktop_input_active": False,
-        }
         probe_events: set[str] = {"owner.message", "intention.due", "skill.escalated"}
-        probe_facts = dict(base_facts)
+        probe_facts = dict(_PROBE_BASE_FACTS)
         for node in before_nodes.values():
             _extract_probe_inputs(node.get("when"), probe_events, probe_facts)
         now_ts = time.time()
-        for ev_kind in sorted(probe_events):
-            view = {
-                "event": {"kind": ev_kind, "scope": "world", "data": {}, "addressed": False},
-                "facts": dict(probe_facts),
-                "now": now_ts,
+        views = [
+            {"event": _probe_event(ev_kind), "facts": dict(probe_facts), "now": now_ts}
+            for ev_kind in sorted(probe_events)
+        ]
+        # Leaves nobody may take an event from: custom and learned leaves, owner nodes, and
+        # builtins kept the way an agent / owner edit left them.
+        protected: dict[str, str] = {}
+        for name, node in before_nodes.items():
+            if _owner_authored(node):
+                protected[name] = "owner"
+            elif name not in SEED_NODE_NAMES:
+                protected[name] = "agent"
+        for name, source in (edited_builtins or {}).items():
+            protected.setdefault(name, source)
+        # Edges of every condition this upgrade rewrites, on both sides of the rewrite, and the
+        # events this identity actually saw.
+        # `probe_every_condition` walks the edges of every guard in the tree, which is what shows
+        # a rewritten leaf catching an event its siblings' guards used to leave alone.
+        rewritten = sorted(
+            n for n in (set(before_nodes) if probe_every_condition else (upgraded_set | adapted_set))
+            if n in before_nodes and n in after_nodes
+        )
+        views.extend(_boundary_views(
+            [nodes[n].get("when") for n in rewritten for nodes in (before_nodes, after_nodes)],
+            probe_facts, now_ts,
+        ) if rewritten else [])
+        # Every rewritten node, and every leaf when the contract changes something, on the edges
+        # of its own guard with its ancestors' guards open: views in which that node is the one
+        # that catches the event.
+        reachable = set(rewritten)
+        if upgraded_set:
+            reachable |= {
+                n for n, node in before_nodes.items()
+                if n not in competing and node.get("kind") not in ("selector", "parallel")
             }
+        for name in sorted(reachable):
+            views.extend(_node_views(name, (before_nodes, after_nodes), _PROBE_BASE_FACTS, now_ts))
+        views.extend(_trace_views(trace_rows or ()))
+        seen_views: set[str] = set()
+        idle_kind = _IDLE_PROBE_EVENT["kind"]
+        lost: dict[tuple[str, str, str, tuple[str, ...]], int] = {}
+        unexplained = 0
+        for view in views:
+            view_key = json.dumps(view, sort_keys=True, ensure_ascii=False, default=str)
+            if view_key in seen_views:
+                continue
+            seen_views.add(view_key)
             rec_before = _record_dry_run_dispatch(before_tree, view)
             rec_after = _record_dry_run_dispatch(after_tree, view)
+            declared_before = [item for item in rec_before if item[0] in upgraded_set]
+            declared_after = [item for item in rec_after if item[0] in upgraded_set]
+            if observed is not None:
+                fired_before = {item[0] for item in declared_before}
+                fired_after = {item[0] for item in declared_after}
+                for name in fired_after - fired_before:
+                    observed.setdefault(name, {"newly_fires": 0, "no_longer_fires": 0})["newly_fires"] += 1
+                for name in fired_before - fired_after:
+                    observed.setdefault(name, {"newly_fires": 0, "no_longer_fires": 0})["no_longer_fires"] += 1
+            if rec_before == rec_after:
+                continue
+            ev_kind = str((view.get("event") or {}).get("kind") or "")
+            contract_moved = declared_before != declared_after
+            takers = tuple(sorted({n for n, _ in rec_after if (n, _) not in rec_before}))
+            refused = False
+            for item in rec_before:
+                name = item[0]
+                if item in rec_after or name in competing:
+                    continue
+                # `name` caught this event before and does not after (or answers it differently).
+                if name in upgraded_set:
+                    continue  # the contract changed this node itself: declared
+                source = protected.get(name)
+                if source is None:
+                    if ev_kind == idle_kind and any(t in upgraded_set for t in takers):
+                        continue  # an idle tick moving from a builtin to a contract-changed node
+                    if not contract_moved:
+                        refused = True
+                        if unexplained < 20:
+                            issues.append(
+                                f"dry-run dispatch mismatch on event={ev_kind!r}: "
+                                f"before={rec_before} after={rec_after}"
+                            )
+                        unexplained += 1
+                        continue
+                    source = "builtin"
+                refused = True
+                key = (name, source, ev_kind, takers)
+                lost[key] = lost.get(key, 0) + 1
             skip = upgraded_set | competing
-            if skip:
-                rec_before = [item for item in rec_before if item[0] not in skip]
-                rec_after = [item for item in rec_after if item[0] not in skip]
-            if rec_before != rec_after:
-                issues.append(
-                    f"dry-run dispatch mismatch on event={ev_kind!r}: before={rec_before} after={rec_after}"
+            if not refused and not contract_moved and (
+                [item for item in rec_before if item[0] not in skip]
+                != [item for item in rec_after if item[0] not in skip]
+            ):
+                # something newly answers, or the order changed, with no contract change on this
+                # view to explain it
+                refused = True
+                if unexplained < 20:
+                    issues.append(
+                        f"dry-run dispatch mismatch on event={ev_kind!r}: before={rec_before} after={rec_after}"
+                    )
+                unexplained += 1
+            if not refused and consequences is not None:
+                moved_names = (
+                    {n for n, _ in rec_before if n not in upgraded_set}
+                    ^ {n for n, _ in rec_after if n not in upgraded_set}
                 )
+                for name in moved_names:
+                    consequences[name] = consequences.get(name, 0) + 1
+        for (name, source, ev_kind, takers), count in sorted(lost.items()):
+            entry = {"leaf": name, "source": source, "event": ev_kind, "taken_by": list(takers), "views": count}
+            if violations is not None:
+                violations.append(entry)
+            issues.append(
+                f"{source} leaf {name!r} no longer catches event={ev_kind!r} on {count} view(s); "
+                f"taken by {list(takers) or 'nobody'}"
+            )
 
     return len(issues) == 0, issues
 
@@ -1124,20 +1694,23 @@ def doctor(identity) -> dict[str, Any]:
                 )
         backups = _list_backups(identity.directory, git_timeout_cache=git_timeout_cache)
         exp_epoch = ExperienceStream(identity.directory).epoch()
+        contract_replacements, contract_findings, _bases = _plan_contract(
+            nodes,
+            tree_dir if (tree_dir.is_dir() and not git_timeout_cache) else None,
+            identity.directory,
+        )
 
     planes = {p: (p in nodes) for p in REQUIRED_PLANES}
     missing_planes = [p for p in REQUIRED_PLANES if p not in nodes]
     missing_nodes = [n for n in _FOUR_PLANE_REQUIRED_NODES if n not in nodes]
-    outdated_nodes = [
-        n for n in _FOUR_PLANE_REQUIRED_NODES
-        if n in nodes and _is_upgradable_builtin_placeholder(n, nodes[n])
-    ]
+    outdated_nodes = [n for n in _FOUR_PLANE_REQUIRED_NODES if n in contract_replacements]
+    contract_findings = [*contract_findings, *_static_gate_findings(nodes)]
     misplaced_context = sorted(
         name for name in _BUILTIN_CONTEXT_LEAVES
         if name in nodes and nodes[name].get("parent") == "root"
     )
     modulated_pending = bool(nodes) and needs_modulated_dispatch_layout(nodes)
-    plane_conflicts = _detect_plane_conflicts(nodes)
+    plane_conflicts = _detect_plane_conflicts(nodes, replaceable=contract_replacements)
     custom_names, ambiguous_selectors = _analyze_selector_customs(nodes, identity.directory)
     legacy_learning = sorted(n for n in ("learning_evolution", "dreaming", "quiet_review") if n in nodes)
     topology_audit = audit_nodes_topology(
@@ -1164,7 +1737,7 @@ def doctor(identity) -> dict[str, Any]:
     if missing_nodes:
         issues.append("Missing 4-plane node(s): " + ", ".join(missing_nodes))
     if outdated_nodes:
-        issues.append("Outdated placeholder node(s): " + ", ".join(outdated_nodes))
+        issues.append("Builtin node(s) behind the current seed contract: " + ", ".join(outdated_nodes))
     if misplaced_context:
         issues.append("Builtin context leaf(ves) still directly under root: " + ", ".join(misplaced_context))
     if modulated_pending:
@@ -1208,6 +1781,7 @@ def doctor(identity) -> dict[str, Any]:
         "missing_planes": missing_planes,
         "missing_nodes": missing_nodes,
         "outdated_nodes": outdated_nodes,
+        "contract_findings": contract_findings,
         "misplaced_context_nodes": misplaced_context,
         "modulated_dispatch_pending": modulated_pending,
         "plane_conflicts": plane_conflicts,
@@ -1231,6 +1805,7 @@ def doctor(identity) -> dict[str, Any]:
 
 def _plan_upgrade_nodes(
     before_nodes: dict[str, dict[str, Any]],
+    replacements: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str], list[str], list[str]]:
     """Compute upgraded node map purely in memory, preserving 100% of custom nodes and
     existing Selector sibling membership and declared order (`paced_own` switches once to
@@ -1244,11 +1819,19 @@ def _plan_upgrade_nodes(
         if req_name not in after and req_name in _CANONICAL_ALL_BY_NAME:
             after[req_name] = deepcopy(_CANONICAL_ALL_BY_NAME[req_name])
             added.append(req_name)
-        elif req_name in after and req_name in _CANONICAL_ALL_BY_NAME and _is_upgradable_builtin_placeholder(req_name, after[req_name]):
-            upgraded_node = deepcopy(_CANONICAL_ALL_BY_NAME[req_name])
-            upgraded_node["enabled"] = bool(after[req_name].get("enabled", True))
-            after[req_name] = upgraded_node
+        elif req_name in after and replacements and req_name in replacements:
+            after[req_name] = deepcopy(replacements[req_name])
             updated.append(req_name)
+
+    # A node the contract placed under a parent this tree does not have yet: the parent comes
+    # from the seed too, before anything is moved under it.
+    pending = [*added, *updated]
+    while pending:
+        parent = str(after[pending.pop()].get("parent") or "")
+        if parent and parent not in after and parent in _CANONICAL_ALL_BY_NAME:
+            after[parent] = deepcopy(_CANONICAL_ALL_BY_NAME[parent])
+            added.append(parent)
+            pending.append(parent)
 
     if "context_assembly" in after:
         for ctx_name in sorted(_BUILTIN_CONTEXT_LEAVES):
@@ -1714,8 +2297,14 @@ def upgrade(
     *,
     dry_run: bool = True,
     verify_render_parity: bool = True,
+    adapters: Sequence[Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any] | None]] = (),
 ) -> dict[str, Any]:
     """Lossless upgrade of a legacy identity to the 4-plane Behavior Tree topology (G7).
+
+    Builtin plane nodes follow the current seed contract (`_plan_contract`). `adapters` are the
+    hook for custom and owner nodes: each is called as `adapter(name, node, {"nodes": ...})` and
+    may return a rewritten node. A rewrite is accepted only if the whole tree dispatches exactly
+    as before on replayed history and boundary probes; otherwise the upgrade aborts unchanged.
 
     - Holds persistent external `tree_migration_lock` across the entire operation so concurrent
       `Tree` readers/writers can never observe a torn half-swapped tree (zero TOCTOU).
@@ -1737,7 +2326,8 @@ def upgrade(
         }
         _, before_nodes = load_nodes_from_dir(tree_dir)
 
-        plane_conflicts = _detect_plane_conflicts(before_nodes)
+        replacements, contract_findings, edit_bases = _plan_contract(before_nodes, tree_dir, identity.directory)
+        plane_conflicts = _detect_plane_conflicts(before_nodes, replaceable=replacements)
         name_collisions = [c for c in plane_conflicts if c.get("reason") == "name_collision"]
         if name_collisions:
             raise ValueError(
@@ -1746,19 +2336,79 @@ def upgrade(
             )
 
         custom_names, ambiguous_selectors = _analyze_selector_customs(before_nodes, identity.directory)
-        after_nodes, added, moved, updated = _plan_upgrade_nodes(before_nodes)
+        after_nodes, added, moved, updated = _plan_upgrade_nodes(before_nodes, replacements)
+        contract_updated = set(updated)
+
+        # Adapter hook: minimal rewrites of custom / owner nodes, each recorded with its source.
+        adapted: dict[str, dict[str, Any]] = {}
+        for adapter in adapters:
+            for name in sorted(before_nodes):
+                node = after_nodes.get(name)
+                if node is None or name in contract_updated or name in added:
+                    continue
+                if name in SEED_NODE_NAMES and not _owner_authored(node):
+                    continue
+                if node.get("invariant") == "hard":
+                    continue
+                proposal = adapter(name, deepcopy(node), {"nodes": deepcopy(after_nodes)})
+                if not isinstance(proposal, dict):
+                    continue
+                if proposal.get("name") != name:
+                    raise ValueError(f"upgrade aborted — adapter renamed node {name!r}")
+                clean = _canonical_node_payload(proposal)
+                if clean == _canonical_node_payload(node):
+                    continue
+                after_nodes[name] = clean
+                adapted[name] = {
+                    "node": name,
+                    "source": "owner" if _owner_authored(node) else "agent",
+                    "action": "adapt",
+                    "reason": "adapter",
+                    "fields": _field_diff(_canonical_node_payload(before_nodes[name]), clean),
+                }
+        for name in adapted:
+            if name not in updated and name not in moved:
+                updated.append(name)
 
         # Validate upgraded tree structure via Invariant Gate + build real in-memory candidate trees.
         tree._validate_loaded_nodes(after_nodes)
         before_tree = _build_candidate_tree(tree, before_nodes)
         after_tree = _build_candidate_tree(tree, after_nodes)
 
+        if adapted:
+            # Adapters are judged alone first: the old tree with only their rewrites applied has
+            # to dispatch exactly like the old tree, on every probe and every replayed event.
+            adapt_only = {**before_nodes, **{n: after_nodes[n] for n in adapted}}
+            adapt_ok, adapt_issues = _check_selector_equivalence(
+                before_nodes,
+                adapt_only,
+                before_tree=before_tree,
+                after_tree=_build_candidate_tree(tree, adapt_only),
+                adapted_nodes=set(adapted),
+                trace_rows=_read_trace_rows_readonly(identity.directory),
+                probe_every_condition=True,
+            )
+            if not adapt_ok:
+                raise ValueError("upgrade aborted — adapter rewrite changes dispatch: " + "; ".join(adapt_issues))
+
+        behavior_changes: dict[str, dict[str, int]] = {}
+        behavior_consequences: dict[str, int] = {}
+        behavior_violations: list[dict[str, Any]] = []
         selector_ok, selector_issues = _check_selector_equivalence(
             before_nodes,
             after_nodes,
             before_tree=before_tree,
             after_tree=after_tree,
-            upgraded_builtin_nodes=set(updated),
+            upgraded_builtin_nodes=(set(updated) | set(added)) - set(adapted),
+            adapted_nodes=set(adapted),
+            trace_rows=_read_trace_rows_readonly(identity.directory),
+            observed=behavior_changes,
+            consequences=behavior_consequences,
+            edited_builtins={
+                f["node"]: f["source"] for f in contract_findings
+                if f.get("source") in ("agent", "owner") and f.get("action") == "keep"
+            },
+            violations=behavior_violations,
             modulated_selectors={
                 n for n in after_nodes
                 if str(after_nodes[n].get("selection") or "ordered") == "modulated"
@@ -1766,7 +2416,10 @@ def upgrade(
             },
         )
         if not selector_ok:
-            raise ValueError("upgrade aborted — Selector equivalence violated: " + "; ".join(selector_issues))
+            raise UpgradeRefused(
+                "upgrade aborted — Selector equivalence violated: " + "; ".join(selector_issues),
+                behavior_violations,
+            )
 
         render_ok, render_issues = (
             _check_render_parity(identity, after_tree) if verify_render_parity else (True, [])
@@ -1789,6 +2442,14 @@ def upgrade(
             "plane_conflicts": plane_conflicts,
             "selector_equivalent": selector_ok,
             "render_parity_ok": render_ok,
+            "contract_findings": [*contract_findings, *_static_gate_findings(before_nodes)],
+            "node_diffs": [
+                *(f for f in contract_findings if f.get("action") in ("replace", "merge")),
+                *adapted.values(),
+            ],
+            "adapted_nodes": sorted(adapted),
+            "behavior_changes": behavior_changes,
+            "behavior_consequences": behavior_consequences,
         }
         if dry_run or not needs_change:
             return report
@@ -1901,17 +2562,58 @@ def upgrade(
 
         # Swap staged node files into live `tree/nodes/` with automatic crash-recovery rollback.
         changed_paths: list[str] = []
+        # A builtin that carries an agent's / owner's edit and is rewritten here goes in as two
+        # commits: the platform's part first (the target when the contract moved it, otherwise
+        # what the platform had last written), then the node as it now stands under the editor's
+        # name. History keeps saying what it said before the upgrade (platform wrote X, someone
+        # edited it), which is what the next scan reads; without this the upgrade commit itself
+        # would make the edit look like the platform's own text and the next boot would drop it.
+        reapplied: dict[str, str] = {}
+        base_dir = backup_dir / "staging-base"
+        for f in contract_findings:
+            name = f["node"]
+            if f.get("source") not in ("agent", "owner") or name not in updated:
+                continue
+            if f.get("action") == "merge" and name in replacements:
+                pure = deepcopy(_CANONICAL_ALL_BY_NAME[name])
+            elif name in edit_bases:
+                pure = deepcopy(edit_bases[name])
+            else:
+                continue
+            pure["enabled"] = bool(after_nodes[name].get("enabled", True))
+            write_node_file(base_dir, pure)
+            reapplied[name] = str(f["source"])
         try:
             for name in [*added, *moved, *updated]:
                 fname = _node_filename(name)
-                shutil.copy2(staging_dir / "nodes" / fname, tree_dir / "nodes" / fname)
+                src_dir = base_dir if name in reapplied else staging_dir
+                shutil.copy2(src_dir / "nodes" / fname, tree_dir / "nodes" / fname)
                 changed_paths.append(f"nodes/{fname}")
             if git_repo.is_repo():
                 git_repo.commit_all(
-                    f"upgrade: lossless 4-plane migration (backup {backup_id})",
+                    f"{_UPGRADE_COMMIT_PREFIX} lossless 4-plane migration (backup {backup_id})",
                     author="agent",
                     paths=changed_paths or None,
                 )
+            for source in sorted(set(reapplied.values())):
+                names = sorted(n for n, src in reapplied.items() if src == source)
+                paths = []
+                for name in names:
+                    fname = _node_filename(name)
+                    shutil.copy2(staging_dir / "nodes" / fname, tree_dir / "nodes" / fname)
+                    paths.append(f"nodes/{fname}")
+                if git_repo.is_repo():
+                    git_repo.commit_all(
+                        f"reapply {source} edit after upgrade: {', '.join(names)}",
+                        author="owner" if source == "owner" else "agent",
+                        paths=paths,
+                    )
+            # The live tree must be exactly the candidate that passed the gates above.
+            _, live_nodes = load_nodes_from_dir(tree_dir)
+            if {k: _canonical_node_payload(v) for k, v in live_nodes.items()} != {
+                k: _canonical_node_payload(v) for k, v in after_nodes.items()
+            }:
+                raise RuntimeError("upgrade aborted — live tree differs from the verified candidate")
         except Exception:
             # Z5: verify worktree & all restore ancestors are confined BEFORE `git reset` or restore.
             _assert_worktree_confined(identity.directory, file_hashes)
@@ -2275,5 +2977,7 @@ def auto_upgrade_if_eligible(identity) -> dict[str, Any] | None:
         return None
     try:
         return upgrade(identity, dry_run=False)
+    except UpgradeRefused as exc:
+        return {"ok": False, "skipped": False, "error": str(exc), "behavior_violations": exc.violations}
     except Exception as exc:
         return {"ok": False, "skipped": False, "error": str(exc)}

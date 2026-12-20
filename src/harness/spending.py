@@ -45,6 +45,20 @@ RANGES = {"today": 1, "week": 7, "month": 30}
 # only when it changed.
 _CALLS: dict = {}
 _CALLS_LOCK = threading.Lock()
+# Called with an account's directory after each call is kept in its ledger, so a process that
+# sleeps until its next due instant hears about spending made elsewhere in the process.
+_CHARGE_LISTENERS: list = []
+
+
+def add_charge_listener(listener) -> None:
+    """Call `listener(directory)` after every charge kept in this process."""
+    if listener not in _CHARGE_LISTENERS:
+        _CHARGE_LISTENERS.append(listener)
+
+
+def remove_charge_listener(listener) -> None:
+    if listener in _CHARGE_LISTENERS:
+        _CHARGE_LISTENERS.remove(listener)
 
 
 class SpendingLimit(RuntimeError):
@@ -342,6 +356,11 @@ class Account:
         with file_lock(self.directory / ".ledger.lock"):
             with path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        for listener in list(_CHARGE_LISTENERS):
+            try:
+                listener(self.directory)
+            except Exception:
+                pass
         return row
 
 

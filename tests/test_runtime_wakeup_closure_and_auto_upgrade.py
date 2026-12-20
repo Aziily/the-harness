@@ -213,14 +213,8 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         )
         self.assertEqual(life._view(chat=MAIN, now=clock())["facts"]["settled_unmaintained_episodes"], 1)
 
-        # Regression guard: at t=120s (< 300s quiet threshold), evolution_blank_maintenance must NOT fire spuriously
-        clock.advance(120.0)
+        # Local actions are terminal on completion, without a quiet-time gate.
         life.paused = False
-        life._tick()
-        self.assertEqual(len(stub.calls), 0, "120s quiet must not trigger 300s-gated blank maintenance")
-
-        # Advance past chat_quiet_seconds >= 300 and run the real Life._tick() main loop
-        clock.advance(185.0)
         life._tick()
         self.assertEqual(len(stub.calls), 1)
         # Strict zero-context isolation: persona/owner secrets never leak into blank prompt
@@ -249,9 +243,7 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
             has_substantive_work=False,
             ended_silently=True,
         )
-        # Advance past evolution_blank_maintenance cooldown (300s) + quiet window (>= 300s)
-        clock.advance(305.0)
-        life.held.clear()
+        # No false tick between these completions. The first pass must rearm the situation.
         life._tick()
         self.assertEqual(len(stub.calls), 2)
 
@@ -283,8 +275,6 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
             has_substantive_work=True,
             ended_silently=False,
         )
-        clock.advance(305.0)
-        life.held.clear()
         life._tick()
         self.assertEqual(len(stub.calls), 3)
         st3 = life.state_snapshot(MAIN)
@@ -329,8 +319,10 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         self.assertIsNotNone(life.tree.node("cognitive_world_probe"))
 
         # Boost `cognitive_world_probe` above `body_idle_settle` -> probe wins world.idle
-        life.tree.dynamics.set_slow_weight("cognitive_world_probe", 1.45, now=clock())
+        life.tree.dynamics.set_slow_weight("cognitive_world_probe", 1.25, now=clock())
         life.tree.dynamics.set_slow_weight("body_idle_settle", 1.20, now=clock())
+        # The paced idle wake has just fired, so the next idle signal reaches the pair.
+        life.tree.dynamics.record_activation("active_idle", now=clock())
         life._idle_settled = False
         idle_ev = {"kind": "world.idle", "scope": "internal", "time": clock(), "data": {}}
         v1 = life._view(idle_ev, chat=MAIN, now=clock())
@@ -338,7 +330,7 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         self.assertEqual(r1.primary["node"], "cognitive_world_probe")
         self.assertIn("wake", r1.primary["answer"])
 
-        # After `cognitive_world_probe` fires (cooldown + fatigue), `body_idle_settle` wins next world.idle
+        # After `cognitive_world_probe` fires, fatigue alone lets `body_idle_settle` win next world.idle
         clock.advance(5.0)
         v2 = life._view(idle_ev, chat=MAIN, now=clock())
         r2 = life.tree.judge_tick(v2, record_use=True)
@@ -682,10 +674,7 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         )
         self.assertEqual(life._view(chat=MAIN, now=clock())["facts"]["settled_unmaintained_episodes"], 2)
 
-        # Advance 305s and tick with no ACP blank_complete hook installed: must NOT raise ValueError
-        # from AgentChoice.complete(), must advance cursor and deterministically update verdicts.
-        clock.advance(305.0)
-        life.held.clear()
+        # No ACP blank_complete hook: advance the cursor and book verdicts immediately.
         with mock.patch("harness.sdk.first", return_value=None):
             life._tick()
 
@@ -700,16 +689,14 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         self.assertLess(life.tree.dynamics.state_of("unhandled_world").slow_weight, w_unhandled_before)
         self.assertEqual(acp_close_calls, 0, "Shared MAIN model handle must never be closed by blank maintenance")
 
-        # Advance another 305s and tick again: blank_maintenance_runs MUST NOT spin!
-        clock.advance(305.0)
-        life.held.clear()
+        # A tick at the same time must not repeat completed work.
         life._tick()
         st2 = life.state_snapshot(MAIN)["maintenance"]
         self.assertEqual(st2["blank_maintenance_runs"], 1)
         self.assertEqual(st2["settled_unmaintained_episodes"], 0)
 
         # Verify borrowed shared MAIN API model handle is also never closed on normal blank runs
-        life_api, _ident_api, clock_api, stub_api = self._make_life(
+        life_api, _ident_api, _clock_api, stub_api = self._make_life(
             "p5b-borrowed-handle",
             replies=[json.dumps({"wake_verdict": "valuable", "action": "none", "reason": "ok"})],
         )
@@ -728,9 +715,7 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
             has_substantive_work=True,
             ended_silently=False,
         )
-        clock_api.advance(305.0)
         life_api.paused = False
-        life_api.held.clear()
         life_api._tick()
         self.assertEqual(len(stub_api.calls), 1)
         self.assertEqual(api_close_calls, 0, "Borrowed MAIN ChatModel must not be closed in _invoke_blank_model")
@@ -748,8 +733,6 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
             has_substantive_work=True,
             ended_silently=False,
         )
-        clock.advance(305.0)
-        life.held.clear()
         life._tick()
         self.assertEqual(len(review_stub.calls), 1)
         self.assertEqual(life.state_snapshot(MAIN)["maintenance"]["valuable_wakes"], 2)
@@ -775,6 +758,11 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
             life.learning.state["unconsolidated_turns"] = 3
             life.learning._save()
         self.assertEqual(life._view(chat=MAIN, now=clock())["facts"]["unconsolidated_turns"], 3)
+
+        # The immediate evolution pass cannot consume the separate memory quiet clock.
+        life._tick()
+        self.assertEqual(life.maintenance.snapshot()["settled_unmaintained_episodes"], 0)
+        self.assertEqual(life.learning.state["unconsolidated_turns"], 3)
 
         # Advance past chat_quiet_seconds >= 300 -> memory_consolidation fires builtin.update_memory once
         clock.advance(305.0)

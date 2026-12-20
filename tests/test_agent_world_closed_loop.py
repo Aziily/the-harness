@@ -1,7 +1,7 @@
 """End-to-end contract tests for the coupled Agent x World closed loop:
   1. ACP `blank_complete` extension hook parity (zero-context, zero-tool, fail-closed permissions).
   2. Causal precursor credit propagation (`reinforce_chain`) + novelty/crowding net-value accounting.
-  3. Analytic flip-clock (`next_flip_time`) -> reachable `drive_gte` -> 0-LLM `body_idle_settle`
+  3. Analytic flip-clock (`next_flip_time`) and 0-LLM `body_idle_settle`
      and modulated `cognitive_world_probe` without polling loops.
   4. Multi-space `WorldEngine` local collisions (`shared_file_to_artifact`, `feed_to_topic`,
      `room_activity_to_presence`, `peer_co_observation`) preserving private-place L4 authority.
@@ -273,7 +273,7 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         wake(["world_digest_skill"])
         world.record_room_activity("lounge", seq=1, sender="peer", members=["peer", ident.id],
                                    message_id="m2", reply_to="m1", reply_to_actor=ident.id)
-        clock.advance(maint.SETTLEMENT_DELAY_S + 1.0)
+        self.assertTrue(maint.has_due_settlement(clock()))
         (s1,) = maint.settle_due_wakes(**no_model)
         self.assertEqual((s1["gain"], s1["coverable"], s1["y_k"]), (1, False, 1))
         self.assertGreater(s1["net_reward"], 0.0)
@@ -295,7 +295,7 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
 
         # 3) No consequence by the deadline: r_k = -c(lambda) in (-1, 0), both nodes weaken.
         wake(["world_digest_skill"])
-        clock.advance(maint.SETTLEMENT_DELAY_S + 1.0)
+        clock.advance(maint.next_settlement_deadline() - clock())
         (s2,) = maint.settle_due_wakes(**no_model)
         self.assertEqual((s2["gain"], s2["y_k"]), (0, 0))
         self.assertLess(s2["net_reward"], 0.0)
@@ -306,14 +306,13 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         # 4) A zero-cost posture precursor is not blamed by association.
         w_body = dyn.ensure_node("body_idle_settle", now=clock()).slow_weight
         wake(["body_idle_settle"])
-        clock.advance(maint.SETTLEMENT_DELAY_S + 1.0)
+        clock.advance(maint.next_settlement_deadline() - clock())
         maint.settle_due_wakes(**no_model)
         self.assertEqual(dyn.state_of("body_idle_settle").slow_weight, w_body)
 
     def test_03_analytic_flip_clock_and_reachable_drive_triggers_body_and_world_probe(self) -> None:
-        """Quiet time naturally pushes `body_idle_settle` over `drive_gte=1.12` at 0 LLM cost via
-        analytic flip clock (with post-fire fatigue preventing spin), and unread world changes push
-        `cognitive_world_probe` over `drive_gte=1.15` to wake the agent."""
+        """The flip clock follows the dynamic wake boundary. An idle event can select a
+        zero-cost posture while the probe is below it, and world tension lifts probe drive."""
         ident = state.create("flip-clock-bot")
         clock = _ManualClock()
         stub = _StubModel()
@@ -322,25 +321,28 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         life.paused = False
         self._closables.append(life)
 
-        # Right after start (idle_seconds == 0): drive is 1.0 < 1.12 -> zero fires
         life._last_activity_at = clock()
+        life._idle_settled = False
+        dyn = life.tree.dynamics
+        dyn.record_activation("active_idle", now=clock())
+        dyn.set_slow_weight("cognitive_world_probe", 0.5, now=clock())
         life._tick()
-        self.assertEqual(life.tree.dynamics.state_of("body_idle_settle"), None)
-        self.assertIsNotNone(life._next_world_flip_at, "Analytic flip clock must schedule next crossing")
-
-        # Advance 350s of real quiet time -> ambient quiet tension pushes body_idle_settle >= 1.12!
-        clock.advance(350.0)
+        self.assertIsNone(dyn.state_of("body_idle_settle"))
+        crossing = life._next_world_flip_at
+        self.assertIsNotNone(crossing)
+        self.assertGreater(crossing, clock())
+        clock.advance(crossing - clock())
         life._tick()
-        st_body = life.tree.dynamics.state_of("body_idle_settle")
-        self.assertIsNotNone(st_body)
-        self.assertEqual(st_body.fire_count, 1, "body_idle_settle must fire once at 0 LLM cost")
-        self.assertGreater(st_body.fatigue, 0.3, "Post-fire fatigue must rise to prevent immediate re-fire")
-        self.assertEqual(len(stub.calls), 0, "body_idle_settle must consume 0 LLM calls")
-
-        # Immediate next tick must NOT re-fire body_idle_settle while fatigued
+        st_body = dyn.state_of("body_idle_settle")
+        self.assertEqual(st_body.fire_count, 1)
+        self.assertGreater(st_body.fatigue, 0.3)
+        self.assertEqual(len(stub.calls), 0)
+        self.assertNotIn("body_idle_settle", life._recent_precursors_for(MAIN, now=clock()))
+        # An adjacent tick must not repeat the posture that just fired.
         clock.advance(10.0)
         life._tick()
-        self.assertEqual(life.tree.dynamics.state_of("body_idle_settle").fire_count, 1)
+        self.assertEqual(dyn.state_of("body_idle_settle").fire_count, 1)
+        self.assertEqual(len(stub.calls), 0)
 
         # Now inject real unread world changes so `world_unread_changes` loop lifts cognitive_world_probe!
         commons = CommonsSpace(self.root / "commons-flip")
@@ -356,11 +358,8 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         probe_node = life.tree.node("cognitive_world_probe")
         self.assertIsNotNone(probe_node)
         probe_drive = life.tree.dynamics.effective_drive(probe_node, now=clock(), loops=view["loops"])
-        self.assertGreaterEqual(
-            probe_drive,
-            1.15,
-            f"Unread world changes + quiet tension must lift cognitive_world_probe >= 1.15 (got {probe_drive})",
-        )
+        self.assertGreater(probe_drive, dyn.effective_drive(probe_node, now=clock(), loops=[]))
+        self.assertGreaterEqual(probe_drive, dyn.wake_threshold(clock()))
 
     def test_04_multi_space_world_engine_collisions_shared_files_feeds_and_rooms(self) -> None:
         """WorldEngine fires local collision rules across shared files, external feeds, and rooms
@@ -443,7 +442,7 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
                 "-C",
                 tree_dir,
                 "-c",
-                "user.name=Test",
+                "user.name=Harness System",
                 "-c",
                 "user.email=test@example.com",
                 "commit",
@@ -461,14 +460,15 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         upgraded = Tree(ident)
         self.assertIsNotNone(upgraded.node("custom_owner_rule"), "Custom soft node must survive upgrade")
         self.assertEqual(upgraded.node("cognitive_branches")["order"], 650.0)
+        self.assertEqual(upgraded.node("idle_fallback")["order"], 750.0)
         self.assertEqual(upgraded.node("body_idle_settle").get("tags"), ["idle", "body", "rest"])
-        self.assertEqual(upgraded.node("body_idle_settle")["when"]["all"][1]["drive_gte"], 1.12)
+        self.assertEqual(upgraded.node("body_idle_settle")["when"], {"event": "world.idle"})
         self.assertEqual(upgraded.node("cognitive_world_probe").get("tags"), ["world", "explore", "probe", "novelty"])
 
     def test_06_full_agent_x_world_closed_loop_with_precursor_chain_and_zero_llm_takeover(self) -> None:
         """Two real Life residents sharing a live CommonsSpace + WorldEngine close the full loop:
         (1) Multi-space collision (`shared_file_to_artifact` + `feed_to_topic` + `peer_co_observation`),
-        (2) Analytic flip-clock fires zero-LLM `body_idle_settle` and records it as a causal precursor,
+        (2) An idle event fires zero-LLM `body_idle_settle` without adding a passive precursor,
         (3) Subsequent wake settles, blank ACP verdict propagates credit back to the precursor and
             1-shot solidifies a deterministic repeat pattern into native Git BT,
         (4) Repeating the solidified world event executes at 0 LLM cost."""
@@ -502,13 +502,14 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         )
         self.assertTrue(any(ev["kind"] == "world.rule.world_signal" for ev in feed_res["events"]))
 
-        # (2) Bob sits quiet until analytic flip-clock crosses body_idle_settle (0 LLM). A posture
-        # change acts on nothing outside, so it is not recorded as a causal precursor.
-        life_b._last_activity_at = clock()
-        life_b._tick()
-        self.assertIsNotNone(life_b._next_world_flip_at)
-        clock.advance(350.0)
-        life_b._tick()
+        # (2) A resting posture can win an idle event without a timer or a model.
+        life_b._idle_settled = True
+        life_b.tree.dynamics.set_slow_weight("body_idle_settle", 1.8, now=clock())
+        idle = {"kind": "world.idle", "scope": "internal", "time": clock(), "data": {}}
+        view = life_b._view(idle, chat=MAIN, now=clock())
+        taken = life_b.tree.judge_tick(view).primary
+        self.assertEqual(taken["node"], "body_idle_settle")
+        life_b._answer(MAIN, taken, idle, view=view)
         self.assertEqual(life_b.tree.dynamics.state_of("body_idle_settle").fire_count, 1)
         self.assertNotIn("body_idle_settle", life_b._recent_precursors_for(MAIN, now=clock()))
         life_b._record_precursor("world_digest_skill", "world.rule.world_signal", MAIN, clock())
@@ -734,6 +735,107 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         self.assertEqual([e["actor"] for e in fresh.world_consequences()["events"]], ["erin"])
         self.assertEqual(fresh.world_consequences()["events"], [])
         self.assertFalse(_Reader(d, SimpleNamespace(version=0)).world_consequences()["available"])
+
+
+class TestIdlePostureAppliedOnce(unittest.TestCase):
+    """A zero-cost posture applied on an idle dispatch is excluded from selection until its
+    gate drive drops below the wake boundary: a sustained crossing applies it once, an eligible
+    sibling (the world probe) can win the next selection, and a fresh crossing re-arms it."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {"HARNESS_HOME": self._tmp.name, "HARNESS_DATA": self._tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _life(self, name: str, *, active_idle_weight: float | None):
+        clock = _ManualClock()
+        stub = _StubModel()
+        life = Life(state.create(name), model=lambda *_a, **_k: stub, clock=clock, orient_on_start=False)
+        with mock.patch.object(life, "_loop", return_value=None):   # ticks only from this test
+            life.start()
+        self.addCleanup(life.close)
+        life.paused = False
+        life._last_activity_at = clock()
+        life._idle_settled = False
+        dyn = life.tree.dynamics
+        dyn.record_activation("active_idle", now=clock())
+        if active_idle_weight is not None:
+            dyn.set_slow_weight("active_idle", active_idle_weight, now=clock())
+        dyn.set_slow_weight("cognitive_world_probe", 0.5, now=clock())
+        taken: list[str] = []
+        answer = life._answer
+
+        def record(chat, item, *a, **k):
+            taken.append(str((item or {}).get("node") or ""))
+            return answer(chat, item, *a, **k)
+
+        life._answer = record
+        return life, clock, dyn, taken
+
+    def _to_crossing(self, life, clock) -> None:
+        life._tick()
+        crossing = life._next_world_flip_at
+        self.assertIsNotNone(crossing)
+        clock.advance(crossing - clock())
+
+    def test_sustained_crossing_applies_the_posture_once_and_the_probe_wins_next(self) -> None:
+        life, clock, dyn, taken = self._life("posture-once", active_idle_weight=0.1)
+        self._to_crossing(life, clock)
+        life._tick()
+        self.assertEqual(dyn.state_of("body_idle_settle").fire_count, 1)
+        disp = life.tree.dispatcher
+        body = life.tree.node("body_idle_settle")
+        view = life._view(now=clock())
+        # Precondition: the posture is still above the boundary (no re-arm by itself).
+        self.assertGreaterEqual(disp.gate_drive(body, now=clock(), loops=tuple(view["loops"])),
+                                disp.current_gamma(clock()))
+        clock.advance(10.0)
+        life._tick()
+        self.assertEqual(dyn.state_of("body_idle_settle").fire_count, 1, "the posture applied twice")
+        self.assertEqual(taken.count("body_idle_settle"), 1)
+        self.assertIn("cognitive_world_probe", taken, "the eligible probe did not win once the posture was applied")
+
+    def test_posture_re_arms_after_its_drive_drops_below_the_boundary(self) -> None:
+        life, clock, dyn, taken = self._life("posture-rearm", active_idle_weight=0.1)
+        self._to_crossing(life, clock)
+        life._tick()
+        disp = life.tree.dispatcher
+        self.assertIn("body_idle_settle", disp._applied_postures)
+        dyn.set_slow_weight("body_idle_settle", 0.01, now=clock())   # its drive falls below
+        disp._rearm_applied_postures(now=clock(), loops=tuple(life._view(now=clock())["loops"]))
+        self.assertNotIn("body_idle_settle", disp._applied_postures)
+        dyn.set_slow_weight("body_idle_settle", 1.0, now=clock())    # and crosses again
+        dyn.set_slow_weight("cognitive_world_probe", 0.01, now=clock())
+        with mock.patch.object(type(disp), "should_probe_idle", return_value=True):
+            life._tick()
+        self.assertEqual(dyn.state_of("body_idle_settle").fire_count, 2)
+        self.assertEqual(taken.count("body_idle_settle"), 2)
+
+    def test_concurrent_ticks_at_one_crossing_apply_the_posture_once(self) -> None:
+        life, clock, dyn, taken = self._life("posture-race", active_idle_weight=None)
+        self._to_crossing(life, clock)
+        barrier = threading.Barrier(2)
+        disp = life.tree.dispatcher
+        real = type(disp).should_probe_idle
+
+        def gate(self_, *a, **k):
+            out = real(self_, *a, **k)
+            try:
+                barrier.wait(timeout=0.5)   # both callers pass the readiness check together
+            except threading.BrokenBarrierError:
+                pass
+            return out
+
+        with mock.patch.object(type(disp), "should_probe_idle", gate):
+            threads = [threading.Thread(target=life._tick) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+        self.assertEqual(dyn.state_of("body_idle_settle").fire_count, 1)
+        self.assertEqual(taken.count("body_idle_settle"), 1)
 
 
 if __name__ == "__main__":

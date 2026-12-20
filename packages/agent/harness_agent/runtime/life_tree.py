@@ -6,6 +6,9 @@ import copy
 from datetime import datetime, timezone
 import fnmatch
 import json
+from pathlib import Path
+import threading
+import traceback
 
 from harness_agent.memory.state import read, save
 from harness_agent.places import places as places_module
@@ -208,6 +211,376 @@ class _LifeTreeMixin:
             return
         disp.tick_drive_flip(self, sit_view, now=now, default_chat=MAIN)
 
+    # ── Zero-polling loop wake clock ──
+    #
+    # `Life._loop()` sleeps until the earliest instant at which some piece of state can change
+    # by the passage of time alone. Everything else (a new event, a settled turn, a tool call that
+    # adds an intention or edits the tree) arrives through the inbox and makes the loop re-plan.
+
+    # Probe offsets (seconds) for the situation-condition clock; a change between two adjacent
+    # probes is bisected down to `_SITUATION_CLOCK_RESOLUTION`.
+    _SITUATION_CLOCK_PROBES = (1.0, 10.0, 60.0, 600.0, 3600.0, 14400.0, 43200.0, 86400.0)
+    # Asleep on budget, the loop re-reads the budget this often: a raise written by another
+    # process (`the-harness usage --raise-today`) or a clock that slept with the machine has no
+    # in-process write to hear. Awake, nothing is re-read on a timer.
+    _BUDGET_SLEEP_RECHECK_SECONDS = 60.0
+    _SITUATION_CLOCK_RESOLUTION = 0.05
+
+    def _loop_look(self) -> None:
+        """One look at time: settle wakes already answered or past deadline, then `_tick`."""
+        self._loop_external_pending.clear()
+        if self._has_due_settlement(self.clock()):
+            self._settle_due_now()
+        self._tick()
+
+    def _watch_external_writes(self) -> None:
+        """Hear this identity's settings writes and spending charges made elsewhere in the
+        process (a settings page, a turn's model call): each one queues a single look."""
+        if getattr(self, "_external_watchers", None):
+            return
+        import weakref
+
+        from harness.sdk import spending
+        from harness_agent.memory import state as state_module
+
+        me = weakref.ref(self)
+        home = Path(self.identity.directory).resolve()
+        targets = {home, (home / "usage").resolve()}
+
+        def heard(directory, unsubscribe):
+            life = me()
+            if life is None or life.closing.is_set():
+                unsubscribe()
+                return
+            try:
+                if Path(directory).resolve() in targets:
+                    life._external_look()
+            except Exception:
+                pass
+
+        def on_settings(directory):
+            heard(directory, lambda: state_module.remove_settings_listener(on_settings))
+
+        def on_charge(directory):
+            heard(directory, lambda: spending.remove_charge_listener(on_charge))
+
+        state_module.add_settings_listener(on_settings)
+        spending.add_charge_listener(on_charge)
+        self._external_watchers = (on_settings, on_charge)
+
+    def _external_look(self) -> None:
+        """One coalesced look after state changed outside the loop (budget, modes, spending)."""
+        if self.closing.is_set() or self._loop_external_pending.is_set():
+            return
+        self._loop_external_pending.set()
+        self.inbox.put(("tick",))
+
+    def _plan_loop_wake(self) -> float | None:
+        self._watch_external_writes()
+        try:
+            planned = self._next_loop_wake_time(self.clock())
+        except Exception:
+            traceback.print_exc()
+            planned = None
+        self._loop_planned_wake = planned
+        return planned
+
+    def _rearm_loop(self) -> None:
+        """Re-plan the sleeping loop after state changed off the loop thread (a tool call that
+        added an intention or a calendar block, edited the tree, a wake queued for settlement, a
+        world event from another actor). One pending signal covers a burst."""
+        if self.closing.is_set() or threading.get_ident() == self._loop_thread_ident:
+            return
+        if self._loop_rearm_pending.is_set():
+            return
+        self._loop_rearm_pending.set()
+        self.inbox.put(("rearm",))
+
+    def _rearming(self, fn):
+        def call(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._rearm_loop()
+        return call
+
+    def _settle_due_now(self) -> None:
+        """Settle queued wakes whose consequence already arrived instead of waiting for their deadline.
+        Paused or asleep on budget, nothing runs on its own (settling may ask the model)."""
+        if getattr(self, "paused", False) or getattr(self, "asleep_since", None):
+            return
+        settle = getattr(getattr(self, "maintenance", None), "settle_due_wakes", None)
+        if callable(settle):
+            settle(now=self.clock())
+
+    def _next_loop_wake_time(self, now: float) -> float | None:
+        """Earliest strictly-future instant any time-driven clock comes due, or `None`."""
+        due = [t for t in self._loop_wake_clocks(now).values() if t is not None and t > now]
+        return min(due) if due else None
+
+    def _loop_wake_clocks(self, now: float) -> dict[str, float | None]:
+        """Every time-driven clock of the life loop at `now` (strictly-future instants only)."""
+        now = float(now)
+        clocks: dict[str, float | None] = {}
+        view = None
+        try:
+            view = self._view(now=now, read_only=True, probe=True)
+        except Exception:
+            view = None
+        sources = (
+            ("flip", lambda: self._next_flip_due(now, view)),
+            ("settlement", lambda: self._next_settlement_due(now)),
+            ("intention", lambda: self._next_intention_due(now)),
+            ("calendar", lambda: self._next_calendar_due(now)),
+            ("cooldown", lambda: self._next_cooldown_due(now)),
+            ("day_rollover", lambda: self._next_day_rollover(now)),
+            ("feeds", lambda: self._next_feed_due(now)),
+            ("situation", lambda: self._next_situation_change(now, view)),
+            ("budget_sleep", lambda: self._next_budget_sleep_recheck(now)),
+        )
+        for name, fn in sources:
+            try:
+                t = fn()
+            except Exception:
+                t = None
+            clocks[name] = float(t) if t is not None and float(t) > now else None
+        return clocks
+
+    def _next_budget_sleep_recheck(self, now: float) -> float | None:
+        """While asleep on budget only: the next re-read of the budget."""
+        if not getattr(self, "asleep_since", None):
+            return None
+        return float(now) + self._BUDGET_SLEEP_RECHECK_SECONDS
+
+    def _next_flip_due(self, now: float, view: dict | None) -> float | None:
+        """The analytic flip clock: cached world-idle crossing plus a fresh full scan."""
+        found: list[float] = []
+        cached = getattr(self, "_next_world_flip_at", None)
+        if cached is not None:
+            found.append(float(cached))
+        disp = _dispatcher_of(getattr(self, "tree", None))
+        if disp is not None:
+            loops = tuple((view or {}).get("loops") or ())
+            for for_world_idle in (True, False):
+                t = disp.next_flip_time(now=now, loops=loops, view=view, for_world_idle=for_world_idle)
+                if t is not None:
+                    found.append(float(t))
+        future = [t for t in found if t > now]
+        return min(future) if future else None
+
+    def _next_settlement_due(self, now: float) -> float | None:
+        """Earliest settlement deadline (`maintenance.next_settlement_deadline`, when present)."""
+        fn = getattr(getattr(self, "maintenance", None), "next_settlement_deadline", None)
+        if not callable(fn):
+            return None
+        t = fn()
+        return float(t) if t is not None else None
+
+    def _has_due_settlement(self, now: float) -> bool:
+        """Read-only: a queued wake already has its consequence or passed its deadline."""
+        fn = getattr(getattr(self, "maintenance", None), "has_due_settlement", None)
+        return bool(fn(float(now))) if callable(fn) else False
+
+    def _next_intention_due(self, now: float) -> float | None:
+        ats = []
+        for row in list(getattr(self, "intentions", None) or ()):
+            at = row.get("at") if isinstance(row, dict) else None
+            if at is None:
+                continue
+            try:
+                at = float(at)
+            except (TypeError, ValueError):
+                continue
+            if at > now:
+                ats.append(at)
+        return min(ats) if ats else None
+
+    def _next_calendar_due(self, now: float) -> float | None:
+        """Next planned-entry start (repeats included) after `now`."""
+        from harness_agent.places import calendar as calendar_module
+
+        cal = getattr(self, "calendar", None)
+        if cal is None:
+            return None
+        lock = getattr(cal, "_lock", None)
+        if lock is not None:
+            with lock:
+                entries = [dict(r) for r in getattr(cal, "entries", ()) or ()]
+        else:
+            entries = [dict(r) for r in getattr(cal, "entries", ()) or ()]
+        found: list[float] = []
+        for row in entries:
+            try:
+                at = float(row["at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            step = calendar_module._REPEAT_SECONDS.get(row.get("repeat"))
+            if not step:
+                if at > now and not row.get("done"):
+                    found.append(at)
+                continue
+            for _k, occ in calendar_module._occurrences(row, now, now + 2 * step + 86400.0):
+                if occ > now:
+                    found.append(float(occ))
+                    break
+        return min(found) if found else None
+
+    def _next_cooldown_due(self, now: float) -> float | None:
+        """BT-cooldown releases of suppressed waiting events and tree decorator cooldown expiries."""
+        found: list[float] = []
+        for t in list((getattr(self, "_cooldown_recheck_at", None) or {}).values()):
+            if t is not None and float(t) > now:
+                found.append(float(t))
+        tree = getattr(self, "tree", None)
+        by_name = getattr(tree, "_by_name", None) or {}
+        for (nname, _scope), last_at in list((getattr(tree, "_cooldowns", None) or {}).items()):
+            node = by_name.get(nname)
+            if not isinstance(node, dict) or not node.get("enabled", True):
+                continue
+            dec = node.get("decorator") if isinstance(node.get("decorator"), dict) else {}
+            cd = dec.get("cooldown")
+            if not cd:
+                continue
+            exp = float(last_at) + float(cd)
+            if exp > now:
+                found.append(exp)
+        return min(found) if found else None
+
+    @staticmethod
+    def _next_day_rollover(now: float) -> float:
+        """Next local midnight (the day-accounting reset in `_tick`)."""
+        base = datetime.fromtimestamp(float(now)).replace(hour=0, minute=0, second=0, microsecond=0)
+        from datetime import timedelta
+
+        return (base + timedelta(days=1)).timestamp()
+
+    def _next_feed_due(self, now: float) -> float | None:
+        """Next subscription check of this life's feeds and of the shared Commons feeds."""
+        found: list[float] = []
+        stores = [getattr(self, "feeds", None)]
+        space = getattr(self, "commons_space", None)
+        if space is not None:
+            stores.append(getattr(space, "feeds", None))
+        for store in stores:
+            data = getattr(store, "_data", None)
+            if not isinstance(data, dict):
+                continue
+            lock = getattr(store, "_lock", None)
+            if lock is not None:
+                with lock:
+                    feeds = [dict(f) for f in data.get("feeds") or ()]
+            else:
+                feeds = [dict(f) for f in data.get("feeds") or ()]
+            from harness_agent.places.feeds import DEFAULT_INTERVAL_SECONDS
+
+            for f in feeds:
+                last = f.get("last_checked")
+                if last is None:
+                    continue   # due now: polled by the tick that follows; never a past instant
+                iv = float(f.get("interval_seconds") or DEFAULT_INTERVAL_SECONDS)
+                found.append(float(last) + iv)
+        future = [t for t in found if t > now]
+        return min(future) if future else None
+
+    def _situation_conditions(self) -> list[tuple[str, dict]]:
+        """(leaf, combined `when`) of every enabled event-free situation leaf.
+
+        These are the leaves `judge_situations` evaluates on the bare Blackboard; their truth can
+        change with time alone (an idle counter crossing a threshold, a backoff expiring)."""
+        tree = getattr(self, "tree", None)
+        by_name = getattr(tree, "_by_name", None)
+        if not isinstance(by_name, dict):
+            return []
+        lock = getattr(tree, "_lock", None)
+
+        def _has_trigger(cond) -> bool:
+            if isinstance(cond, dict):
+                if "event" in cond or "action" in cond:
+                    return True
+                return any(_has_trigger(v) for v in cond.values())
+            if isinstance(cond, list):
+                return any(_has_trigger(v) for v in cond)
+            return False
+
+        def _collect() -> list[tuple[str, dict]]:
+            out: list[tuple[str, dict]] = []
+            for name, node in list(by_name.items()):
+                if not isinstance(node, dict) or node.get("kind") not in (None, "leaf"):
+                    continue
+                if node.get("kind") is None and node.get("do") is None:
+                    continue
+                do = node.get("do")
+                if isinstance(do, dict) and "inject" in do:
+                    continue
+                parts: list[dict] = []
+                usable = True
+                for anc_name in tree.path_of(name) or (name,):
+                    anc = by_name.get(anc_name)
+                    if not isinstance(anc, dict):
+                        continue
+                    if not anc.get("enabled", True):
+                        usable = False
+                        break
+                    if (
+                        anc.get("invariant") != "hard"
+                        and str(anc.get("stage") or "active").strip().lower() in ("proposed", "shadow")
+                    ):
+                        usable = False
+                        break
+                    when = anc.get("when")
+                    if isinstance(when, dict) and when:
+                        if _has_trigger(when):
+                            usable = False
+                            break
+                        parts.append(when)
+                if usable and parts:
+                    out.append((str(name), {"all": parts}))
+            return out
+
+        if lock is not None:
+            with lock:
+                return _collect()
+        return _collect()
+
+    def _situation_truths(self, conds: list[tuple[str, dict]], at: float) -> tuple[bool, ...]:
+        from harness_agent.tree.reactions import holds
+
+        view = self._view(now=float(at), read_only=True, probe=True)
+        view = {**view, "event": None}
+        out = []
+        for _name, cond in conds:
+            try:
+                out.append(bool(holds(cond, view)))
+            except Exception:
+                out.append(False)
+        return tuple(out)
+
+    def _next_situation_change(self, now: float, view: dict | None = None) -> float | None:
+        """First instant after `now` at which some event-free situation condition changes truth
+        by time alone (either edge: a rising edge fires, a falling edge re-arms a held leaf).
+
+        Generic over facts: the Blackboard itself is evaluated at probe offsets and a change is
+        bisected, so no fact name or threshold is known here."""
+        conds = self._situation_conditions()
+        if not conds:
+            return None
+        base = self._situation_truths(conds, now)
+        prev_t, prev = float(now), base
+        for off in self._SITUATION_CLOCK_PROBES:
+            t = float(now) + off
+            cur = self._situation_truths(conds, t)
+            if cur != prev:
+                lo, hi = prev_t, t
+                while hi - lo > self._SITUATION_CLOCK_RESOLUTION:
+                    mid = (lo + hi) / 2.0
+                    if self._situation_truths(conds, mid) != prev:
+                        hi = mid
+                    else:
+                        lo = mid
+                return hi
+            prev_t, prev = t, cur
+        return None
+
     def _record_settled_turn_episode(
         self,
         chat: str,
@@ -217,14 +590,17 @@ class _LifeTreeMixin:
         *,
         has_substantive_work: bool,
         ended_silently: bool,
+        status: str = "completed",
     ) -> None:
-        """Record an objective settled non-maintenance episode for zero-context blank evaluation."""
+        """Record an objective settled non-maintenance episode for zero-context blank evaluation.
+        `status="failed"` registers a wake whose turn raised; a job is registered at most once."""
         if chat == MAINTENANCE or not hasattr(self, "maintenance"):
             return
         if isinstance(getattr(job, "data", None), dict) and (
             job.data.get("review_only") or job.data.get("dream_only")
         ):
             return
+        is_wake = getattr(job, "kind", "wake") == "wake"
         try:
             primary_ev = next(
                 (e for e in reversed(events or ()) if isinstance(e, dict) and e.get("kind")),
@@ -252,7 +628,6 @@ class _LifeTreeMixin:
             started = getattr(job, "started", None)
             wake_ts = float(started) if isinstance(started, (int, float)) and started <= now_ts else now_ts
             jdata = job.data if isinstance(getattr(job, "data", None), dict) else {}
-            is_wake = getattr(job, "kind", "wake") == "wake"
             wake_version = jdata.get("world_version") if is_wake else None
             if is_wake and not isinstance(wake_version, int):
                 # Stamp lost (turn resumed after a restart): the version committed at the start
@@ -277,14 +652,20 @@ class _LifeTreeMixin:
                 context_nodes=ctx_nodes,
                 precursor_nodes=precursors,
                 crowding_cost=crowding_cost,
-                status="completed",
+                status=status,
                 now=now_ts,
                 world_version=wake_version,
                 wake_ts=wake_ts,
                 wake_tree=wake_tree,
             )
+            job._settlement_registered = True
         except Exception:
             pass
+        if is_wake:
+            # A settlement deadline may now exist (from any chat, not only MAIN): re-plan the loop.
+            rearm = getattr(self, "_rearm_loop", None)
+            if callable(rearm):
+                rearm()
 
     def _stamp_wake_dispatch(self, job) -> None:
         """Called the instant a job is taken to run: record the world version and the tree as
@@ -1851,6 +2232,13 @@ class _LifeTreeMixin:
         """Deliver objective world-rule collisions and peer co-observations into this Life's event stream."""
         if not isinstance(ev, dict) or self.closing.is_set() or not self.alive:
             return
+        other_actor = str(ev.get("actor") or "").strip()
+        if other_actor and other_actor != self.identity.id:
+            # Possibly a queued wake's consequence, even when filtered out below: the loop only
+            # re-checks settlement readiness and deadlines (no turn is dispatched from here).
+            rearm = getattr(self, "_rearm_loop", None)
+            if callable(rearm):
+                rearm()
         kind = str(ev.get("kind") or "")
         if not (kind.startswith("world.rule.") or kind in ("world.peer_observed", "world.boundary_refused")):
             return

@@ -97,6 +97,7 @@ class CommonsRoomReadPositionTests(unittest.TestCase):
 
     def _life(self, name: str, commons: CommonsSpace, stub: _StubChat) -> Life:
         life = self._track(Life(Identity(name), model=lambda *a, **k: stub, orient_on_start=False))
+        life.blank_llm_fn = lambda *_a, **_k: ""
         life.attach_commons(commons)
         life.start()
         _wait_for(lambda: life.places["commons"].online)

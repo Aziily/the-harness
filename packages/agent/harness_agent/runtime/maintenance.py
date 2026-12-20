@@ -28,6 +28,7 @@ from harness.sdk import atomic_read_text, atomic_write, file_lock, sha256
 from harness_agent.places.chats import MAIN, MAINTENANCE
 from harness_agent.memory.experience import classify_action_signal
 from harness_agent.memory.state import read as read_json_file, save as save_json_file
+from harness_agent.tree.dynamics import DEFAULT_TARGET_WAKE_RATE
 from harness_agent.tree.evolution import (
     SolidifyResult,
     SplitResult,
@@ -651,7 +652,7 @@ class MaintenanceEngine:
         for k in evo_stats:
             evo_stats[k] = int(raw_evo_stats.get(k) or 0)
         raw_settled = raw.get("settled_episodes") if isinstance(raw.get("settled_episodes"), list) else []
-        settled_eps = [dict(ep) for ep in raw_settled[-32:] if isinstance(ep, dict)]
+        settled_eps = [dict(ep) for ep in raw_settled if isinstance(ep, dict)]
         max_ep_id = max((int(ep.get("episode_id") or 0) for ep in settled_eps), default=0)
         next_ep_id = max(int(raw.get("next_episode_id") or 1), max_ep_id + 1)
         last_blank_id = max(0, int(raw.get("last_blank_episode_id") or 0))
@@ -902,10 +903,7 @@ class MaintenanceEngine:
         judged_wakes = valuable_wakes + wasted_wakes + context_gap_wakes
         wake_value_ratio = round(float(valuable_wakes) / float(judged_wakes), 4) if judged_wakes > 0 else 1.0
         last_blank_id = int(st.get("last_blank_episode_id") or 0)
-        unmaintained_eps = sum(
-            1 for ep in (st.get("settled_episodes") or ())
-            if isinstance(ep, dict) and int(ep.get("episode_id") or 0) > last_blank_id
-        )
+        unmaintained_eps = self._maintenance_ready_count(st, self.life.clock())
         return {
             "cursors": dict(st.get("cursors") or {}),
             "shadow_candidates": len(st.get("shadow_candidates") or ()),
@@ -1011,12 +1009,7 @@ class MaintenanceEngine:
         fill_ratio, fill_source = self._context_fill_measurement(chat)
         slot = _compaction_slot_for(comp, chat)
         backoff_until = float(slot.get("backoff_until") or 0.0)
-        last_blank_id = int(st.get("last_blank_episode_id") or 0)
-        unmaintained_list = [
-            ep for ep in (st.get("settled_episodes") or ())
-            if isinstance(ep, dict) and int(ep.get("episode_id") or 0) > last_blank_id
-        ]
-        unmaintained_eps = len(unmaintained_list)
+        unmaintained_eps = self._maintenance_ready_count(st, now)
         out = {
             "context_fill_ratio": fill_ratio,
             "context_fill_source": fill_source,
@@ -1026,14 +1019,14 @@ class MaintenanceEngine:
             "habit_evidence_ready": bool(self._has_habit_evidence(int(cursors.get("evolve_tree") or 0))),
             "settled_unmaintained_episodes": int(unmaintained_eps),
         }
-        # When unmaintained settled episodes exist and no pending learning review is tracking
-        # `chat_quiet_seconds`, expose objective quiet elapsed time since the latest settled episode.
+        # Memory consolidation still needs elapsed quiet time after immediate
+        # evolution consumes a batch. A pending learning review owns its own clock.
         learning_obj = getattr(self.life, "learning", None)
         has_reviews = bool(getattr(learning_obj, "reviews", None)) if learning_obj is not None else False
-        if unmaintained_eps > 0 and not has_reviews and not getattr(self.life, "busy", None):
-            latest_ep_ts = max((float(ep.get("ts") or 0.0) for ep in unmaintained_list), default=0.0)
-            if latest_ep_ts > 0.0:
-                out["chat_quiet_seconds"] = round(max(0.0, float(now) - latest_ep_ts), 2)
+        episodes = st.get("settled_episodes") or ()
+        if episodes and not has_reviews and not getattr(self.life, "busy", None):
+            latest_ep_ts = max(float(ep.get("ts") or 0.0) for ep in episodes)
+            out["chat_quiet_seconds"] = round(max(0.0, float(now) - latest_ep_ts), 2)
         return out
 
     def shadow_habits_context(self) -> str:
@@ -4433,7 +4426,9 @@ class MaintenanceEngine:
         exactly `trajectory_since(world_version)` from there on. `wake_tree` is the tree the
         wake faced, persisted so coverability is judged against it even after a restart."""
         clean_status = str(status or "completed").strip().lower()
-        if clean_status in ("failed", "refused", "cancelled", "interrupted", "error"):
+        if clean_status in ("refused", "cancelled", "interrupted", "pending", "unachieved"):
+            return None
+        if clean_status in ("error", "failed") and not isinstance(world_version, int):
             return None
         ev = trigger_event if isinstance(trigger_event, dict) else {}
         ev_data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
@@ -4458,6 +4453,7 @@ class MaintenanceEngine:
                 if len(clean_precursors) >= 6:
                     break
         clean_crowd = round(max(0.0, min(0.75, float(crowding_cost or 0.0))), 4)
+        actions = [str(v).strip() for v in (verbs or ()) if str(v).strip()]
         ts = float(self.life.clock() if now is None else now)
         with self._lock, file_lock(self._lock_path):
             st = self._read_state_unlocked()
@@ -4479,7 +4475,7 @@ class MaintenanceEngine:
                     for k, v in ev_data.items()
                     if isinstance(v, (str, int, float, bool, list)) and len(str(v)) <= 200
                 },
-                "verbs": [str(v).strip() for v in (verbs or ()) if str(v).strip()][:16],
+                "verbs": actions[:16],
                 "was_silent": bool(was_silent),
                 "has_substantive_work": bool(has_substantive_work),
                 "context_nodes": [str(n).strip() for n in (context_nodes or ()) if str(n).strip()][:16],
@@ -4493,10 +4489,19 @@ class MaintenanceEngine:
             }
             eps = list(st.get("settled_episodes") or ())
             eps.append(row)
-            st["settled_episodes"] = eps[-32:]
+            # Only completed growth history is expendable. A slow answer can
+            # outlive arbitrarily many fast local actions.
+            cursor = int(st.get("last_blank_episode_id") or 0)
+            st["settled_episodes"] = [
+                ep for ep in eps[:-32] if int(ep["episode_id"]) > cursor and not ep.get("blank_done")
+            ] + eps[-32:]
             st["next_episode_id"] = ep_id + 1
             if isinstance(world_version, int):
-                self._enqueue_settlement_unlocked(st, row, trigger_event=ev, wake_tree=wake_tree, now=ts)
+                # Determine external effects before truncating the prompt's action summary.
+                self._enqueue_settlement_unlocked(
+                    st, row, trigger_event=ev, wake_tree=wake_tree, now=ts,
+                    terminal=self._terminal_wake(row, actions),
+                )
             self._write_state_unlocked(st)
             return copy.deepcopy(row)
 
@@ -4576,33 +4581,39 @@ class MaintenanceEngine:
             with self._lock:
                 self._splitting_leaves.discard(clean_leaf)
 
+    @staticmethod
+    def _unmaintained(st: dict[str, Any]) -> list[dict[str, Any]]:
+        cursor = int(st.get("last_blank_episode_id") or 0)
+        return [
+            ep for ep in st.get("settled_episodes") or ()
+            if int(ep.get("episode_id") or 0) > cursor and not ep.get("blank_done")
+        ]
+
     def _collect_settled_episodes(
         self,
         *,
         settled_episodes: list[dict[str, Any]] | None = None,
         since_ts: float = -1.0,
         limit: int = 8,
-    ) -> tuple[list[dict[str, Any]], int]:
-        """Collect objective, successfully settled episodes (excluding failed/refused/unsettled).
-        Returns `(episodes_newest_first, max_consumed_recorded_episode_id)`."""
+        all_recorded: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Collect successful episodes newest first, after any pending credit is settled."""
         raw_items: list[dict[str, Any]] = []
-        max_ep_id = 0
         if settled_episodes is not None:
             for item in settled_episodes:
                 if isinstance(item, dict):
                     raw_items.append(dict(item))
         else:
             st = self._state_readonly()
-            last_blank_id = int(st.get("last_blank_episode_id") or 0)
+            waiting = {p["episode_id"] for p in (st.get("settler") or {}).get("pending", ())}
             recorded = [
-                dict(ep)
-                for ep in reversed(st.get("settled_episodes") or ())
-                if isinstance(ep, dict) and int(ep.get("episode_id") or 0) > last_blank_id
+                ep for ep in reversed(self._unmaintained(st)) if ep["episode_id"] not in waiting
             ]
             if recorded:
                 raw_items.extend(recorded)
-                max_ep_id = max(int(ep.get("episode_id") or 0) for ep in recorded)
-            elif hasattr(self.life, "experience"):
+                if all_recorded:
+                    limit = len(recorded)
+            elif not waiting and not st.get("settled_episodes") and hasattr(self.life, "experience"):
                 for row in reversed(self.life.experience.entries()):
                     if not isinstance(row, dict):
                         continue
@@ -4663,16 +4674,22 @@ class MaintenanceEngine:
             })
             if len(out) >= max(1, int(limit)):
                 break
-        return out, max_ep_id
+        return out
 
-    def _advance_blank_cursor(self, episode_id: int) -> None:
-        if episode_id <= 0:
+    def _advance_blank_cursor(self, consumed: set[int]) -> None:
+        """A later terminal wake can finish before an earlier unanswered one."""
+        if not consumed:
             return
         with self._lock, file_lock(self._lock_path):
             st = self._read_state_unlocked()
-            if int(episode_id) > int(st.get("last_blank_episode_id") or 0):
-                st["last_blank_episode_id"] = int(episode_id)
-                self._write_state_unlocked(st)
+            for ep in st["settled_episodes"]:
+                if ep["episode_id"] in consumed:
+                    ep["blank_done"] = True
+            first_open = min(
+                (ep["episode_id"] for ep in self._unmaintained(st)), default=st["next_episode_id"]
+            )
+            st["last_blank_episode_id"] = first_open - 1
+            self._write_state_unlocked(st)
 
     _OPEN_SOCIAL_TRIGGERS = frozenset({
         "owner.message",
@@ -4756,9 +4773,66 @@ class MaintenanceEngine:
                     self._write_state_unlocked(st)
         return {"verdict": clean_verdict, "target_branch": clean_branch, "dynamics_updated": False}
 
-    # Seconds after a wake settles before its consequences are judged when nothing arrives.
-    SETTLEMENT_DELAY_S = 30.0
-    _SETTLEMENT_TREES_MAX = 64
+    def _settler(self, st: dict[str, Any], *, pending_only: bool = False) -> EvolutionSettler:
+        data = st.get("settler") or {}
+        if pending_only:
+            data = {"pending": data.get("pending", ())}
+        dynamics = getattr(getattr(self.life, "tree", None), "dynamics", None)
+        return EvolutionSettler.from_state(
+            data, target_wake_rate=getattr(dynamics, "target_wake_rate", DEFAULT_TARGET_WAKE_RATE),
+        )
+
+    def next_settlement_deadline(self) -> float | None:
+        """Earliest absolute deadline, including terminal wakes due at completion."""
+        queue = self._settler(self._state_readonly(), pending_only=True)
+        return min((p.deadline_ts for p in queue.pending()), default=None)
+
+    def _arrival_reader(self, now: float):
+        me = self.identity.id
+
+        def read(version: int, _chat: str) -> dict[str, Any]:
+            # A post and its actorless derivatives cannot answer themselves.
+            traj = self._read_wake_consequences(version, until_ts=now)
+            events = [
+                ev for ev in traj.get("events") or ()
+                if isinstance(ev, dict) and ev.get("actor") and ev["actor"] != me
+            ]
+            return {**traj, "events": events}
+        return read
+
+    def has_due_settlement(self, now: float) -> bool:
+        """Peek without changing queue claims, credit, or world observation cursors."""
+        queue = self._settler(self._state_readonly(), pending_only=True)
+        return any(queue.due(now, read_consequences=self._arrival_reader(now)))
+
+    def _maintenance_ready_count(self, st: dict[str, Any], now: float) -> int:
+        # A wake needs both credit and growth, but it can only trigger once.
+        # Non-wake records (no dispatch version) are ready for growth directly.
+        waiting = {p["episode_id"] for p in (st.get("settler") or {}).get("pending", ())}
+        ready = sum(ep["episode_id"] not in waiting for ep in self._unmaintained(st))
+        if not waiting:
+            return ready
+        queue = self._settler(st, pending_only=True)
+        return ready + sum(1 for _ in queue.due(now, read_consequences=self._arrival_reader(now)))
+
+    def _terminal_wake(self, row: dict[str, Any], verbs: list[str]) -> bool:
+        """Only actions known to finish locally can dispense with a response.
+        An unknown or mixed set of effects keeps the external window open.
+        """
+        if row["status"] in ("failed", "error") or (row["was_silent"] and not row["has_substantive_work"]):
+            return True
+        if not verbs:
+            return not row["has_substantive_work"]
+        for raw in verbs:
+            verb = raw.lower().removeprefix("life__")
+            if verb in {
+                "memory", "remember", "forget", "calendar", "intention", "intend", "norm",
+                "learn_skill", "forget_skill", "tree_evolve", "edit_file", "write_file",
+            }:
+                continue
+            if not self.life._is_readonly_quiet_action({"verb": verb}):
+                return False
+        return True
 
     @staticmethod
     def _json_safe(value: Any) -> Any:
@@ -4772,10 +4846,11 @@ class MaintenanceEngine:
         trigger_event: dict[str, Any],
         wake_tree: list[dict[str, Any]] | None,
         now: float,
+        terminal: bool,
     ) -> None:
-        """Queue a settled wake for delayed credit, with the tree it faced."""
+        """Freeze the response deadline and tree at enqueue, even across restarts."""
         ep_id = int(row["episode_id"])
-        settler = EvolutionSettler.from_state(st.get("settler") or {}, default_delay_s=self.SETTLEMENT_DELAY_S)
+        settler = self._settler(st)
         settler.enqueue(PendingWake(
             episode_id=ep_id,
             chat=str(row.get("chat") or MAIN),
@@ -4784,8 +4859,9 @@ class MaintenanceEngine:
             verbs=tuple(row.get("verbs") or ()),
             precursor_nodes=tuple(row.get("precursor_nodes") or ()),
             world_version=int(row["world_version"]),
-            wake_ts=float(row.get("wake_ts") or now),
-            deadline_ts=float(now) + self.SETTLEMENT_DELAY_S,
+            wake_ts=float(row["wake_ts"]),
+            deadline_ts=now if terminal else now + settler.default_delay_s,
+            terminal=terminal,
             has_substantive_work=bool(row.get("has_substantive_work")),
             was_silent=bool(row.get("was_silent")),
             context_nodes=tuple(row.get("context_nodes") or ()),
@@ -4794,8 +4870,6 @@ class MaintenanceEngine:
         if isinstance(wake_tree, list):
             trees = dict(st.get("settlement_trees") or {})
             trees[str(ep_id)] = self._json_safe(wake_tree)
-            for old in sorted(trees, key=int)[: max(0, len(trees) - self._SETTLEMENT_TREES_MAX)]:
-                trees.pop(old, None)
             st["settlement_trees"] = trees
 
     def _read_wake_consequences(self, world_version: int, until_ts: float | None = None) -> dict[str, Any]:
@@ -4814,7 +4888,7 @@ class MaintenanceEngine:
         """Model-free gain: another party answered this agent inside the consequence window."""
         me = str(getattr(getattr(self.life, "identity", None), "id", "") or "")
         for ev in consequences.get("events") or ():
-            if isinstance(ev, dict) and me and ev.get("reply_to_actor") == me and ev.get("actor") != me:
+            if isinstance(ev, dict) and me and ev.get("reply_to_actor") == me and ev.get("actor") and ev["actor"] != me:
                 return 1
         return 0
 
@@ -4832,6 +4906,7 @@ class MaintenanceEngine:
         asking = [(p, t) for p, t in items if t.get("events")]
         if not asking:
             return verdicts
+        asked_ids = {p.episode_id for p, _ in asking}
         for p, t in asking:
             verdicts[p.episode_id]["gain"] = self._objective_gain(t)
         existing_soft = [
@@ -4852,17 +4927,21 @@ class MaintenanceEngine:
                 blank_runner=blank_runner,
                 llm_fn=llm_fn,
             )
+            parsed = extract_json_object(reply or "") or {}
         except Exception:
-            reply = ""
-        parsed = extract_json_object(reply or "") or {}
-        for row in parsed.get("settlements") or ():
+            return verdicts
+        rows = parsed.get("settlements")
+        if not isinstance(rows, list):
+            return verdicts
+        for row in rows:
             if not isinstance(row, dict):
                 continue
-            try:
-                ep_id = int(row.get("episode_id"))
-            except (TypeError, ValueError):
+            # Only an echoed JSON integer can replace the objective verdict.
+            # Coercion would alias true and fractional IDs to unrelated wakes.
+            ep_id = row.get("episode_id")
+            if type(ep_id) is not int or ep_id not in asked_ids:
                 continue
-            if ep_id in verdicts and row.get("gain") in (0, 1, True, False):
+            if row.get("gain") in (0, 1, True, False):
                 verdicts[ep_id] = {
                     "gain": int(bool(row["gain"])),
                     "absorb": row.get("absorb") if isinstance(row.get("absorb"), dict) else None,
@@ -4886,27 +4965,12 @@ class MaintenanceEngine:
         `nothing` plan for a gain-0 wake, grows a leaf through the gated one-shot solidifier after
         a duplicate check against the current tree; neither adds a second reward."""
         t = float(self.life.clock() if now is None else now)
-        with self._lock, file_lock(self._lock_path):
-            st = self._read_state_unlocked()
-            settler = EvolutionSettler.from_state(st.get("settler") or {}, default_delay_s=self.SETTLEMENT_DELAY_S)
-        me = str(getattr(getattr(self.life, "identity", None), "id", "") or "")
-
-        def arrival_view(version: int, _chat: str) -> dict[str, Any]:
-            # A wake's own posts are its action a_k, not its consequence tau_k: only an event
-            # with an actor other than this agent means the world answered. Derived events
-            # without an actor do not count either.
-            traj = self._read_wake_consequences(version)
-            external = [
-                ev for ev in traj.get("events") or ()
-                if isinstance(ev, dict) and ev.get("actor") and ev.get("actor") != me
-            ]
-            return {**traj, "events": external}
-
-        due = settler.collect_due(t, read_consequences=arrival_view)
+        settler = self._settler(self._state_readonly(), pending_only=True)
+        due = settler.collect_due(t, read_consequences=self._arrival_reader(t))
         if not due:
             return []
         items = [
-            (p, self._read_wake_consequences(p.world_version, p.deadline_ts if t > p.deadline_ts else None))
+            (p, {} if p.terminal else self._read_wake_consequences(p.world_version, min(t, p.deadline_ts)))
             for p, _view in due
         ]
         verdicts = self._judge_settlements(items, blank_runner=blank_runner, llm_fn=llm_fn)
@@ -4914,15 +4978,16 @@ class MaintenanceEngine:
         outcomes: list[tuple[PendingWake, Any, dict[str, Any]]] = []
         with self._lock, file_lock(self._lock_path):
             st = self._read_state_unlocked()
-            fresh = EvolutionSettler.from_state(st.get("settler") or {}, default_delay_s=self.SETTLEMENT_DELAY_S)
+            fresh = self._settler(st)
+            pending_ids = {q.episode_id for q in fresh.pending()}
             trees = dict(st.get("settlement_trees") or {})
             current = list(self.life.tree.data.get("nodes") or ())
             for p, traj in items:
-                if dynamics is None or p.episode_id not in {q.episode_id for q in fresh.pending()}:
+                if dynamics is None or p.episode_id not in pending_ids:
                     continue
                 outcome = fresh.settle(
                     p,
-                    tree_nodes=trees.get(str(p.episode_id)) or current,
+                    tree_nodes=trees.get(str(p.episode_id), current),
                     dynamics=dynamics,
                     consequences=traj,
                     gain=verdicts[p.episode_id]["gain"],
@@ -4930,6 +4995,11 @@ class MaintenanceEngine:
                 )
                 trees.pop(str(p.episode_id), None)
                 outcomes.append((p, outcome, verdicts[p.episode_id]))
+            # Failed turns pay the wake cost, but cannot teach a successful action.
+            completed = {p.episode_id for p, _, _ in outcomes}
+            for ep in st["settled_episodes"]:
+                if ep["episode_id"] in completed and self._action_outcome_failed(ep):
+                    ep["blank_done"] = True
             st["settler"] = fresh.to_state()
             st["settlement_trees"] = trees
             self._write_state_unlocked(st)
@@ -5150,6 +5220,10 @@ class MaintenanceEngine:
             chat=chat,
             authority=str(kw.get("authority") or "own"),
         )
+        # The next completion can arrive before an intervening false tick.
+        # Rearm only the situation that just consumed its readiness.
+        if res.get("settlements") or res.get("reason") != "no_settled_episodes":
+            self.life.held.discard(branch or "evolution_blank_maintenance")
         verdict = str(res.get("wake_verdict") or "")
         self._record_maintenance_ledger(
             chat=chat,
@@ -5181,16 +5255,36 @@ class MaintenanceEngine:
             llm_fn=llm_fn if llm_fn is not None else blank_llm_fn,
             chat=chat,
         )
-        res = self._grow_from_settled_episodes(
-            settled_episodes=settled_episodes,
-            since_ts=since_ts,
-            limit=limit,
-            blank_runner=blank_runner,
-            llm_fn=llm_fn,
-            blank_llm_fn=blank_llm_fn,
-            chat=chat,
-            authority=authority,
+        # Settlement removes the last wake deadline. Drain the finite snapshot of
+        # ready records now, in bounded prompts, without waiting for another tick
+        # or chasing new arrivals. Explicit inputs and legacy replay stay capped.
+        size = max(1, int(limit))
+        ready = self._collect_settled_episodes(
+            settled_episodes=settled_episodes, since_ts=since_ts, limit=size,
+            all_recorded=settled_episodes is None,
         )
+        batches = [
+            self._grow_from_settled_episodes(
+                ready[start:start + size],
+                advance_cursor=settled_episodes is None,
+                blank_runner=blank_runner,
+                llm_fn=llm_fn,
+                blank_llm_fn=blank_llm_fn,
+                chat=chat,
+                authority=authority,
+            )
+            for start in range(0, len(ready), size)
+        ]
+        res = batches[0] if batches else {
+            "solidified": False,
+            "action": "none",
+            "reason": "no_settled_episodes",
+            "has_cognitive_context": False,
+        }
+        if len(batches) > 1:
+            # Keep the ledger's action, reason and commit from the same success.
+            summary = next((batch for batch in batches if batch["solidified"]), res)
+            res = {**summary, "growth_batches": batches}
         pruned = self.prune_dead_soft_leaves(authority=authority, chat=chat)
         if settlements:
             res = {**res, "settlements": settlements}
@@ -5254,10 +5348,9 @@ class MaintenanceEngine:
 
     def _grow_from_settled_episodes(
         self,
+        settled: list[dict[str, Any]],
         *,
-        settled_episodes: list[dict[str, Any]] | None = None,
-        since_ts: float = -1.0,
-        limit: int = 8,
+        advance_cursor: bool,
         blank_runner=None,
         llm_fn=None,
         blank_llm_fn=None,
@@ -5280,19 +5373,6 @@ class MaintenanceEngine:
           4. Position-based preemption sentinel gate (any leaf mounted in a preemptive dispatch slot
              must never swallow direct owner messages, owner room speech, `evolution.*`, or protected events).
           5. Native Git Invariant Gate + deduplication & atomic commit via `Tree.add`."""
-        settled, max_ep_id = self._collect_settled_episodes(
-            settled_episodes=settled_episodes,
-            since_ts=since_ts,
-            limit=limit,
-        )
-        if not settled:
-            return {
-                "solidified": False,
-                "action": "none",
-                "reason": "no_settled_episodes",
-                "has_cognitive_context": False,
-            }
-
         nodes = list(self.life.tree.data.get("nodes") or ())
         existing_soft = [
             {
@@ -5410,8 +5490,8 @@ class MaintenanceEngine:
         except Exception:
             reply_text = ""
         finally:
-            if max_ep_id > 0:
-                self._advance_blank_cursor(max_ep_id)
+            if advance_cursor:
+                self._advance_blank_cursor({ep["episode_id"] for ep in settled if ep["episode_id"]})
 
         if not (reply_text or "").strip():
             now = float(self.life.clock())

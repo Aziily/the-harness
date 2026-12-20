@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from threading import RLock
 from typing import Any
 
+from harness_agent.tree.dynamics import DEFAULT_TARGET_WAKE_RATE
 from harness_agent.tree.evolution import normalize_do_for_tree, normalize_event_view
 from harness_agent.tree.reactions import (
     _infer_kind,
@@ -33,6 +34,7 @@ class PendingWake:
     has_substantive_work: bool = False
     was_silent: bool = False
     context_nodes: tuple[str, ...] = ()
+    terminal: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,8 +57,13 @@ class SettlementOutcome:
 class EvolutionSettler:
     """Track outstanding episodes and one-shot credit independently of delivery cursors."""
 
-    def __init__(self, *, default_delay_s: float = 30.0) -> None:
-        self.default_delay_s = default_delay_s
+    def __init__(
+        self, *, target_wake_rate: float = DEFAULT_TARGET_WAKE_RATE, default_delay_s: float | None = None
+    ) -> None:
+        # lambda* is measured in wakes per second. Tests may override the period.
+        self.default_delay_s = (
+            1.0 / max(target_wake_rate, 1e-6) if default_delay_s is None else default_delay_s
+        )
         self._lock = RLock()
         self._pending: dict[int, PendingWake] = {}
         self._claimed: set[int] = set()
@@ -73,9 +80,10 @@ class EvolutionSettler:
 
     @classmethod
     def from_state(
-        cls, data: dict[str, Any], *, default_delay_s: float = 30.0
+        cls, data: dict[str, Any], *, target_wake_rate: float = DEFAULT_TARGET_WAKE_RATE,
+        default_delay_s: float | None = None,
     ) -> EvolutionSettler:
-        queue = cls(default_delay_s=default_delay_s)
+        queue = cls(target_wake_rate=target_wake_rate, default_delay_s=default_delay_s)
         for row in data.get("settled", ()):
             receipt = SettlementOutcome(
                 **{**row, "precursor_nodes": tuple(row["precursor_nodes"])}
@@ -85,7 +93,7 @@ class EvolutionSettler:
             fields = dict(row)
             for key in ("verbs", "precursor_nodes", "context_nodes"):
                 fields[key] = tuple(fields.get(key, ()))
-            fields.setdefault("deadline_ts", fields["wake_ts"] + default_delay_s)
+            fields.setdefault("deadline_ts", fields["wake_ts"] + queue.default_delay_s)
             queue.enqueue(PendingWake(**fields))
         return queue
 
@@ -181,6 +189,21 @@ class EvolutionSettler:
         result = scan(children.get(None, ()), not view["event"].get("kind"), False)
         return (True, result[1]) if result[0] == cover else (False, "")
 
+    def due(
+        self,
+        now: float,
+        *,
+        read_consequences: Callable[[int, str], dict[str, Any]] | None = None,
+    ) -> Iterator[tuple[PendingWake, dict[str, Any]]]:
+        """Readiness without a claim. Terminal actions have no external consequence window."""
+        for p in self.pending():
+            if p.terminal:
+                yield p, {}
+                continue
+            trajectory = read_consequences(p.world_version, p.chat) if read_consequences else {}
+            if trajectory.get("events") or now >= p.deadline_ts:
+                yield p, trajectory
+
     def collect_due(
         self,
         now: float,
@@ -195,13 +218,7 @@ class EvolutionSettler:
         """
         # Never call into Life while holding the queue lock. Stage the reads
         # before claiming so a failed lookup cannot strand a partial batch.
-        ready = []
-        for p in self.pending():
-            trajectory = (
-                read_consequences(p.world_version, p.chat) if read_consequences else {}
-            )
-            if trajectory.get("events") or now >= p.deadline_ts:
-                ready.append((p, trajectory))
+        ready = list(self.due(now, read_consequences=read_consequences))
         with self._lock:
             batch = [
                 (p, t)

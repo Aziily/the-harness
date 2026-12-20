@@ -163,6 +163,10 @@ class BtSkillWaitingProtocolTests(unittest.TestCase):
                 orient_on_start=False,
             )
         )
+        life.blank_llm_fn = lambda *_a, **_kw: ""
+        for _idle_node in ("active_idle", "idle_fallback"):
+            if life.tree.node(_idle_node) is not None:
+                life.tree.evolve(authority="owner", op="disable", name=_idle_node)
         life.places["chan"] = _StubChannelPlace("chan", proactive=proactive, folder=place_folder)
         chat = "place-chan"
         life.chats.ensure(chat, kind="place", title="Channel", place="chan")

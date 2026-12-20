@@ -116,7 +116,7 @@ class ModulatedAutonomousDispatchTests(TestCase):
             if n.get("parent") == COMPETITION_SELECTOR:
                 self.assertNotIn("cooldown", n.get("decorator") or {}, n["name"])
         self.assertEqual(nodes["active_idle"]["decorator"], {"refractory": 1200.0})
-        self.assertEqual(nodes["cognitive_world_probe"]["decorator"], {"refractory": 180.0})
+        self.assertNotIn("refractory", nodes["cognitive_world_probe"].get("decorator", {}))
         # Owner-direct and hard safety stay outside the competition, ahead of the budget gate.
         self.assertEqual(nodes["owner_message"]["parent"], "dispatch")
         self.assertLess(nodes["owner_message"]["order"], nodes["awake_own"]["order"])
@@ -306,7 +306,8 @@ class ModulatedAutonomousDispatchTests(TestCase):
         for name in ("paced_own", *COMPETITION_MEMBERS):
             write_node_file(tree_dir, legacy[name])
         probe = self._nodes(tree)["cognitive_world_probe"]
-        write_node_file(tree_dir, {**probe, "decorator": {"cooldown": 180.0}})
+        # The legacy probe belonged to cognitive_branches, before idle_fallback existed.
+        write_node_file(tree_dir, {**probe, "parent": "cognitive_branches", "decorator": {"cooldown": 180.0}})
         customs = {
             "project_room_message": {
                 "name": "project_room_message", "parent": "paced_own", "order": 260.0, "kind": "leaf",

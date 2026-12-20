@@ -524,6 +524,8 @@ class TestCommonsWriteFileCasLockAndStaleCursor(unittest.TestCase):
 
         life = self._track(Life(ident, model=_model_factory, orient_on_start=False))
         life.attach_commons(commons)
+        # Open-slot exploration may wake the agent as soon as a turn ends; it is not under test.
+        life.tree.evolve(authority="owner", op="disable", name="active_idle")
         life.start()
         self.assertTrue(_wait_for(lambda: life.places["commons"].online, timeout=4.0))
 

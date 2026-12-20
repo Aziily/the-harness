@@ -106,7 +106,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
         self.clock.advance(5.0)
         self.commons.post_message("lounge", "looks good", sender_id="bob", sender_name="Bob", reply_to=on_time["id"])
         late = self._wake(life, ev, post="second draft is up")
-        delay = life.maintenance.SETTLEMENT_DELAY_S
+        delay = 1 / life.tree.dynamics.target_wake_rate
         self.clock.advance(delay + 5.0)  # past the second wake's deadline, then the answer arrives
         self.commons.post_message("lounge", "too late", sender_id="bob", sender_name="Bob", reply_to=late["id"])
         pending = life.maintenance._read_state_unlocked()["settler"]["pending"]
@@ -134,7 +134,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
         ev = {"kind": "world.changed", "place": "commons", "scope": "world", "own": False, "data": {"topic": "routine"}}
         msg = self._wake(life, ev, post="handled the routine change")
         self.commons.post_message("lounge", "thanks", sender_id="bob", sender_name="Bob", reply_to=msg["id"])
-        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        self.clock.advance(life.maintenance.next_settlement_deadline() - self.clock() + 1.0)
         (out,) = life.maintenance.settle_due_wakes(blank_runner=_no_model)
         self.assertEqual((out["gain"], out["coverable"], out["cover_leaf"], out["y_k"]),
                          (1, True, "absorb_routine_plan_change", 0))
@@ -155,7 +155,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
             ep = json.loads(req["prompt"].split("Settled wakes: ", 1)[1].split("\n", 1)[0])[0]["episode_id"]
             return json.dumps({"settlements": [{"episode_id": ep, "gain": 0, "absorb": quiet_plan}]})
 
-        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        self.clock.advance(life.maintenance.next_settlement_deadline() - self.clock() + 1.0)
         (out,) = life.maintenance.settle_due_wakes(blank_runner=settlement_reply)
         self.assertEqual((out["y_k"], out["absorbed"]), (0, "solidified"))
         view = life._view(hb, chat=MAIN, now=self.clock())
@@ -165,7 +165,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
 
         # Same class again: the absorbed leaf already covers it, so no duplicate grows and y_k = 0.
         self._wake(life, hb, branch="unhandled_world", post="heartbeat looks routine again")
-        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        self.clock.advance(life.maintenance.next_settlement_deadline() - self.clock() + 1.0)
         (dup,) = life.maintenance.settle_due_wakes(blank_runner=settlement_reply)
         self.assertTrue(dup["coverable"])
         self.assertTrue(dup["absorbed"].startswith("skipped") or dup["absorbed"].startswith("duplicate"))
@@ -182,7 +182,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
             ep = json.loads(req["prompt"].split("Settled wakes: ", 1)[1].split("\n", 1)[0])[0]["episode_id"]
             return json.dumps({"settlements": [{"episode_id": ep, "gain": 1, "absorb": send_plan}]})
 
-        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        self.clock.advance(life.maintenance.next_settlement_deadline() - self.clock() + 1.0)
         (irr,) = life.maintenance.settle_due_wakes(blank_runner=send_reply)
         self.assertEqual(irr["y_k"], 1)
         self.assertTrue(irr["absorbed"].startswith("rejected: gate0"), irr["absorbed"])
@@ -249,7 +249,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
                 "about": "digest changes need no model"}
         ev = {"kind": "world.changed", "place": "commons", "scope": "world", "own": False, "data": {"topic": "digest"}}
         self._wake(life, ev, branch="unhandled_world", post="digest changed, nothing to do")
-        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        self.clock.advance(life.maintenance.next_settlement_deadline() - self.clock() + 1.0)
         (out,) = life.maintenance.settle_due_wakes(blank_runner=lambda req: json.dumps({"settlements": [
             {"episode_id": json.loads(req["prompt"].split("Settled wakes: ", 1)[1].split("\n", 1)[0])[0]["episode_id"],
              "gain": 0, "absorb": plan}]}))
@@ -309,7 +309,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
         self._wake(life, ev, branch="active_idle", post="looked around")
         plan = {"node_name": "quiet_active_idle", "parent": "paced_own",
                 "when": {"event": "world.changed", "match": {"topic": "x"}}, "do": {"nothing": True}, "about": "x"}
-        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        self.clock.advance(life.maintenance.next_settlement_deadline() - self.clock() + 1.0)
         (out,) = life.maintenance.settle_due_wakes(blank_runner=lambda req: json.dumps({"settlements": [
             {"episode_id": json.loads(req["prompt"].split("Settled wakes: ", 1)[1].split("\n", 1)[0])[0]["episode_id"],
              "gain": 0, "absorb": plan}]}))
@@ -393,7 +393,7 @@ class TestEvolutionClosureInvariants(unittest.TestCase):
         )
         ev = {"kind": "world.changed", "place": "commons", "scope": "world", "own": False, "data": {"topic": "digest"}}
         self._wake(life, ev, branch="watch_digest_wake", post="checked digest")
-        self.clock.advance(life.maintenance.SETTLEMENT_DELAY_S + 1.0)
+        self.clock.advance(life.maintenance.next_settlement_deadline() - self.clock() + 1.0)
         plan = {
             "node_name": "absorb_digest_change",
             "parent": "awake_own",

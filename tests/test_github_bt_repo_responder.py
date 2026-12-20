@@ -145,6 +145,12 @@ class GitHubBtRepoResponderTests(TestCase):
             clock=clock,
             orient_on_start=False,
         )
+        life.blank_llm_fn = lambda *_a, **_k: ""
+        for node_name in ("active_idle", "idle_fallback"):
+            try:
+                life.tree.evolve(authority="owner", op="disable", name=node_name)
+            except Exception:
+                pass
         life.start()
         self.closables.append(life)
         return life
@@ -478,7 +484,7 @@ class GitHubBtRepoResponderTests(TestCase):
             "acme/app", 77, kind="Issue", title="Local-only issue",
             updated="2026-12-01T10:00:00Z", author="alice",
         )
-        _wait_for(lambda: "reply" in observed)
+        _wait_for(lambda: "comment" in observed)
         self.assertEqual(observed["level"], "other")
         self.assertEqual(observed["reply"]["end"], "refused")
         self.assertEqual(observed["comment"]["end"], "refused")

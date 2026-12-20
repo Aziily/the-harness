@@ -107,6 +107,8 @@ class SkillAndPolicyCompilerTests(unittest.TestCase):
             self.assertIn("read-only", refused_ro["reason"])
 
             # 3. Read-only skill executes in `learn` folder and promotes on verified use (Axiom F7)
+            # (open-slot exploration may wake the agent as soon as it is idle; it is not under test)
+            life.tree.evolve(authority="owner", op="disable", name="active_idle")
             woken = []
             life.wake = lambda c, why, **kw: woken.append((c, why, kw.get("node")))
             for _ in range(5):

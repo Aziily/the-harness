@@ -340,7 +340,7 @@ class TestContinuousCalendarAgency(unittest.TestCase):
 
         chat = LateReply([])
         # Only advance the calendar when this test explicitly ticks it.
-        with patch("harness_agent.runtime.life.TICK_SECONDS", 3600):
+        with patch("harness_agent.runtime.life.Life._loop_look", lambda self: None):
             life = self._make_life(chat, now_ref=now)
             try:
                 row = life.calendar.add("Weekly report", start, until=start + 1800, repeat="weekly", by="agent")

@@ -546,6 +546,23 @@ def classify_memory_provenance(
     return {"why_loaded": f"always_hot:{public_scope}", "mounted_by": mounts}
 
 
+
+# Called with an identity's directory after one of its settings is written in this process, so a
+# life that sleeps until its next due instant re-reads its budget and modes at once.
+_SETTINGS_LISTENERS: list = []
+
+
+def add_settings_listener(listener) -> None:
+    """Call `listener(identity_directory)` after every `Identity.set_setting` in this process."""
+    if listener not in _SETTINGS_LISTENERS:
+        _SETTINGS_LISTENERS.append(listener)
+
+
+def remove_settings_listener(listener) -> None:
+    if listener in _SETTINGS_LISTENERS:
+        _SETTINGS_LISTENERS.remove(listener)
+
+
 class IdentityError(ValueError):
     """An identity that cannot be used as asked: missing, several to choose from, alive
     elsewhere."""
@@ -4626,6 +4643,11 @@ class Identity:
         atomic_write(self.directory / "settings.toml", toml_dumps(own))
         if (section_name, key) in (("agent", "workspace_path"), ("agent", "workspace_quota_mb")):
             self.invalidate_workspace_usage()
+        for listener in list(_SETTINGS_LISTENERS):
+            try:
+                listener(self.directory)
+            except Exception:
+                pass
         return self.settings()
 
     def own(self) -> dict:

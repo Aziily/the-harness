@@ -181,6 +181,7 @@ class CommonsErgonomicsAndSafetyTests(unittest.TestCase):
         stub = _StubChat(["<done>should never run</done>"])
         ident = Identity("neon-muted")
         life = self._track(Life(ident, model=lambda *a, **k: stub, orient_on_start=False))
+        life.blank_llm_fn = lambda *_a, **_k: ""
         life.attach_commons(commons)
         life.start()
         _wait_for(lambda: life.places["commons"].online)
@@ -200,6 +201,7 @@ class CommonsErgonomicsAndSafetyTests(unittest.TestCase):
         stub = _StubChat(["<done>noted</done>"])
         ident = Identity("neon-sync")
         life = self._track(Life(ident, model=lambda *a, **k: stub, orient_on_start=False))
+        life.blank_llm_fn = lambda *_a, **_k: ""
         life.attach_commons(commons)
         life.start()
         _wait_for(lambda: life.places["commons"].online)
@@ -298,6 +300,7 @@ class CommonsErgonomicsAndSafetyTests(unittest.TestCase):
         stub = _StubChat(["<done>caught up</done>"])
         ident = Identity("neon-side")
         life = self._track(Life(ident, model=lambda *a, **k: stub, orient_on_start=False))
+        life.blank_llm_fn = lambda *_a, **_k: ""
         life.attach_commons(commons)
         life.start()
         _wait_for(lambda: life.places["commons"].online)
@@ -347,6 +350,7 @@ class CommonsErgonomicsAndSafetyTests(unittest.TestCase):
 
         # 2. A fresh `new` window completing a turn queues AND triggers quiet_review promptly,
         #    and `run_dream_async` does not wipe pending reviews for other windows.
+        life.paused = True
         life.chats.ensure("chat-new-1", kind="new", title="Invoice Lesson")
         life.learning.turn_ended("chat-new-1")
         # Simulate dreaming firing while `chat-new-1` is pending review -> must NOT drop `chat-new-1`.
@@ -354,6 +358,7 @@ class CommonsErgonomicsAndSafetyTests(unittest.TestCase):
             life.learning.run_dream_async()
             _wait_for(lambda: not life.learning._dreaming)
         self.assertIn("chat-new-1", life.learning.reviews)
+        life.paused = False
 
         # Completing an owner turn in a new window immediately triggers a tick -> quiet_review runs.
         reviewed: list[str] = []

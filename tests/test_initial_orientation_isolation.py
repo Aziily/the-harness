@@ -285,6 +285,7 @@ class TestInitialOrientationIsolation(unittest.TestCase):
                 commons_space=commons,
             )
         )
+        life.blank_llm_fn = lambda *_a, **_k: ""
         life.start()
         try:
             # Wait for the initial orientation wake to finish completely and life to go idle.
@@ -360,6 +361,7 @@ class TestInitialOrientationIsolation(unittest.TestCase):
                 commons_space=commons,
             )
         )
+        life.blank_llm_fn = lambda *_a, **_k: ""
         life.start()
         try:
             self.assertTrue(
@@ -407,6 +409,8 @@ class TestInitialOrientationIsolation(unittest.TestCase):
             life.tree.enable("thought_momentum", False)
             life.tree.enable("active_idle", False)
             life.tree.enable("quiet_review", False)
+            life.tree.enable("idle_fallback", False)
+            life.blank_llm_fn = lambda *_a, **_k: ""
             life._idle_settled = True
             chat._replies.append("Sure thing.")
             res = life.say(MAIN, "Quick check.", wait=True)

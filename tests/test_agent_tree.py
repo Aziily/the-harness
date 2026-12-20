@@ -477,6 +477,7 @@ class TreeTests(TestCase):
         time.sleep(1.5)
         self.assertEqual(len(chat.seen), 2)          # nothing to think about: not woken
         clock.now += 3601
+        life.inbox.put(("tick",))   # the loop sleeps until its next due instant; a jumped test clock says so
         wait_for(lambda: [r for r in life.chats.read("main") if r["event"] == "done"])
         woken = [r for r in life.chats.read("main") if r["event"] == "woken"]
         self.assertIn("intention due: look at the PR again", woken[-1]["why"])
@@ -508,6 +509,7 @@ class TreeTests(TestCase):
         # Next day 00:00 -> reset wakes and consumes the preserved intention!
         clock.now += 86400
         with mock.patch.object(spending, "today", lambda: time.strftime("%Y-%m-%d", time.localtime(clock.now))):
+            life.inbox.put(("tick",))   # a jumped test clock tells the sleeping loop
             wait_for(lambda: [r for r in life.chats.read("main") if r["event"] == "done"])
         self.assertEqual(life.intentions, [])
         life.close()
@@ -525,6 +527,7 @@ class TreeTests(TestCase):
         wait_for(lambda: life.status()["asleep"])
         life.calendar.add("pay rent", datetime.fromtimestamp(clock.now + 60), kind="reminder", by="owner")
         clock.now += 120
+        life.inbox.put(("tick",))   # a jumped test clock tells the sleeping loop
         wait_for(lambda: [r for r in life.chats.read("main") if r["event"] == "reply"])
         life.close()
 

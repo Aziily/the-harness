@@ -49,7 +49,8 @@ class StartupResumeTests(TestCase):
                         raise AssertionError("calendar turn did not receive shutdown")
                     raise Preempted()
 
-            with mock.patch("harness_agent.runtime.life.TICK_SECONDS", 3600):
+            # The loop looks at time only when this test ticks it explicitly.
+            with mock.patch("harness_agent.runtime.life.Life._loop_look", lambda self: None):
                 first = Life(identity, model=BlockingModel, clock=lambda: now[0])
                 first.start()
                 try:
