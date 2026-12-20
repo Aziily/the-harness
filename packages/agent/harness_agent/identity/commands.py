@@ -836,6 +836,47 @@ def _skill_commands(identity, skills: list[dict] | None = None) -> list[dict[str
             "template": f"[Skill: /{name}]\n{template}",
             "keywords": f"{name} {desc} skill 技能",
         })
+    try:
+        from harness_agent.memory.sources import authorized_global_skill_dirs
+
+        for gname, gdir in authorized_global_skill_dirs(identity).items():
+            if not VALID_NAME_RE.fullmatch(gname) or gname in seen:
+                continue
+            sdoc = gdir / "SKILL.md"
+            meta = {}
+            body = ""
+            if sdoc.is_file() and not sdoc.is_symlink():
+                try:
+                    raw = sdoc.read_text(encoding="utf-8", errors="replace")[:MAX_CUSTOM_BYTES]
+                    meta, body = parse_frontmatter(raw)
+                except OSError:
+                    meta, body = {}, ""
+            if meta.get("user-invocable", "").lower() in ("false", "0", "no"):
+                continue
+            desc = str(meta.get("description") or _first_line(body) or "").strip()
+            arg_hint = meta.get("argument-hint", "").strip()
+            mode = meta.get("mode", "").strip().lower()
+            template = body or f"Use the `{gname}` skill to handle this request."
+            seen.add(gname)
+            rows.append({
+                "name": gname,
+                "kind": "skill",
+                "group": "custom",
+                "icon": "plugins",
+                "title_en": gname,
+                "title_zh": gname,
+                "description_en": desc or f"Skill: {gname}",
+                "description_zh": desc or f"技能：{gname}",
+                "arg_hint_en": arg_hint,
+                "arg_hint_zh": arg_hint,
+                "needs_arg": bool(arg_hint and arg_hint.startswith("<")),
+                "mode": mode if mode in VALID_MODES else None,
+                "source": "global_skill",
+                "template": f"[Skill: /{gname}]\n{template}",
+                "keywords": f"{gname} {desc} skill 技能",
+            })
+    except Exception:
+        pass
     return rows
 
 

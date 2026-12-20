@@ -2116,11 +2116,45 @@ def feeds(server, body):
 
 
 def _all_global_skills(server, data_dir):
+    from pathlib import Path
+
     app_obj = getattr(server, "app", None)
     if app_obj is not None and hasattr(app_obj, "skills"):
         got = app_obj.skills() or {}
         return list(got.get("skills") or ()), list(got.get("shared_libraries") or ())
-    return [], []
+    from harness.sdk import Settings, learning_libraries
+    from harness_agent.memory.learning import parse_skill_md
+    from harness_agent.memory.sources import global_skills_root
+
+    off = set((Settings(Path(data_dir)).get().get("skills") or {}).get("off") or ())
+    rows = []
+    g_root = global_skills_root(Path(data_dir))
+    if g_root.is_dir():
+        for folder in sorted(g_root.iterdir(), key=lambda p: p.name.lower()):
+            if not folder.is_dir() or folder.is_symlink() or folder.name.startswith(".") or not (folder / "SKILL.md").is_file():
+                continue
+            origin = state.read(folder / "origin.json", {}, recover=True)
+            try:
+                parsed = parse_skill_md((folder / "SKILL.md").read_text(encoding="utf-8", errors="replace"))
+                summary = parsed.get("description") or folder.name
+            except Exception:
+                summary = folder.name
+            rows.append({
+                "name": folder.name,
+                "format": "agent",
+                "source": "global",
+                "summary": summary,
+                "code": (folder / "program.py").is_file(),
+                "waiting": (folder / "program.proposed.py").is_file(),
+                "path": str(folder),
+                "on": folder.name not in off,
+                **({"origin": origin} if isinstance(origin, dict) and origin else {}),
+            })
+    try:
+        shared = [{"name": r.get("name"), "path": str(r.get("directory")), "read_only": True} for r in learning_libraries()]
+    except Exception:
+        shared = []
+    return rows, shared
 
 
 def _capabilities_status(server, data_dir) -> dict:
@@ -2182,9 +2216,10 @@ def _invalidate_live_access(server, identity_id: str) -> None:
 
 
 def access(server, body):
-    """GET/POST /api/agent/access: per-bot access policy & SSOT capability catalog."""
+    """GET/POST /api/agent/access: per-bot access policy, global skills catalog & promotion."""
     from pathlib import Path
     from harness.sdk import access as access_mod, connectors as connectors_mod, data as harness_data
+    from harness_agent.memory import sources as sources_mod
     from harness_agent.memory.learning import Learning
 
     app_dir = getattr(getattr(server, "app", None), "directory", None)
@@ -2193,6 +2228,7 @@ def access(server, body):
 
     action = str(_one(body.get("action")) or "").strip().lower()
     raw_id = _one(body.get("identity"))
+    all_learned = str(_one(body.get("all_learned")) or "").strip().lower() in ("1", "true", "yes")
 
     def _load_identity(ident_id: str):
         return Identity(ident_id, root=ag_root, create=False)
@@ -2260,10 +2296,16 @@ def access(server, body):
                     ident.set_access_policy(nxt)
                 _invalidate_live_access(server, ident.id)
                 result = {"identity": ident.id, "access": nxt}
+            elif action == "promote_skill":
+                if not raw_id:
+                    raise ValueError("identity is required")
+                ident = _load_identity(raw_id)
+                result = sources_mod.promote_learned_skill(ident, str(body.get("name") or ""), data_dir=data_dir)
+                global_skills, shared_libs = _all_global_skills(server, data_dir)
             else:
                 raise Problem(
                     f"no action {action!r} for access",
-                    "the actions are set_mode, set_item, set_item_bots and set_capability",
+                    "the actions are set_mode, set_item, set_item_bots, set_capability and promote_skill",
                     code="no_action",
                 )
         except Problem:
@@ -2279,6 +2321,7 @@ def access(server, body):
     all_ids = state.identities(ag_root)
     identities_rows = []
     target_ident = None
+    all_learned_skills = []
 
     def _learned_for(ident_obj):
         from types import SimpleNamespace
@@ -2314,6 +2357,13 @@ def access(server, body):
             **ident.avatar_info(),
             "access": pol,
         })
+        if all_learned and not is_retired:
+            for srow in _learned_for(ident):
+                all_learned_skills.append({
+                    **srow,
+                    "identity": ident.id,
+                    "identity_name": ident.name,
+                })
         if raw_id and ident.id == raw_id:
             target_ident = ident
 
@@ -2336,6 +2386,7 @@ def access(server, body):
         "global_skills": global_skills,
         "shared_libraries": shared_libs,
         "learned_skills": learned_skills,
+        **({"all_learned_skills": all_learned_skills} if all_learned else {}),
         "capabilities": caps,
         **({"result": result} if result is not None else {}),
     }

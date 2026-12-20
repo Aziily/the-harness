@@ -342,16 +342,17 @@ class SkillSourceTests(Base):
         self.assertEqual(sources.listing(life)["sources"], [])   # testing takes nothing in
         added = sources.add(life, str(folder))
         self.assertEqual((added["kind"], added["added"], added["skipped"]), ("path", ["rename_photos", "tidy_notes"], []))
-        skills = {row["name"]: row for row in life.learning.skills()}
-        self.assertEqual({name: row["evidence"] for name, row in skills.items()},
-                         {"rename_photos": "proposed", "tidy_notes": "proposed"})
+        global_dirs = sources.authorized_global_skill_dirs(life.identity)
+        self.assertEqual(sorted(global_dirs), ["rename_photos", "tidy_notes"])
         # Someone else's program waits; it is not a program the tree could run.
-        taken = life.learning.skills_root / "rename_photos"
+        taken = sources.global_skills_root() / "rename_photos"
         self.assertTrue((taken / "program.proposed.py").is_file())
         self.assertFalse((taken / "program.py").exists())
         listed = sources.listing(life)["sources"][0]
         self.assertEqual((listed["id"], [skill["name"] for skill in listed["skills"]]),
                          (added["id"], ["rename_photos", "tidy_notes"]))
+        self.assertEqual({skill["name"]: skill["evidence"] for skill in listed["skills"]},
+                         {"rename_photos": "proposed", "tidy_notes": "proposed"})
         with self.assertRaises(Problem) as again:
             sources.add(life, str(folder))
         self.assertEqual(again.exception.code, "source_exists")
@@ -361,7 +362,7 @@ class SkillSourceTests(Base):
         self.assertEqual(sources.update(life)["updated"], {added["id"]: ["new_one"]})
         removed = sources.remove(life, added["id"])
         self.assertEqual(sorted(removed["skills_removed"]), ["new_one", "rename_photos", "tidy_notes"])
-        self.assertEqual((life.learning.skills(), sources.listing(life)["sources"]), ([], []))
+        self.assertEqual((sources.authorized_global_skill_dirs(life.identity), sources.listing(life)["sources"]), ({}, []))
         with self.assertRaises(Problem) as nothing:
             sources.add(life, str(folder / "tidy" / "missing"))
         self.assertEqual(nothing.exception.code, "source_unreadable")

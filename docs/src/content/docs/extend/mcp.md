@@ -225,25 +225,32 @@ the-harness install ./expense-report
 A package ships Agent Skills in its `agent-skills/<name>/SKILL.md` folders
 ([Write a package](/docs/extend/packages/)).
 
-### Skill sources of an identity
+### Global skill sources
 
-An agent identity keeps skills of its own, and takes skills written elsewhere from
-**skill sources**: a folder or a `SKILL.md` on this computer, a repository
+Each agent identity keeps its own self-learned skills, and shares externally installed skills from
+global **skill sources** stored once on this computer (`$HARNESS_DATA/skills` and
+`$HARNESS_DATA/skill-sources.json`): a folder or a `SKILL.md` on this computer, a repository
 (`github:OWNER/REPO[#FOLDER]`, `git:URL`), or the address of an archive or of a `SKILL.md`.
 A source holds one skill or several (every folder in it with a `SKILL.md`).
 
 ```bash
 the-harness skills test github:anthropics/skills      # what it holds, without taking anything
 the-harness skills add github:anthropics/skills#skills/pdf
-the-harness skills sources                            # the sources and the skills each brought
+the-harness skills sources                            # the global sources and the skills each brought
 the-harness skills update                             # read them again; new skills are taken in
 the-harness skills remove pdf                         # the source, and the skills it brought (--keep keeps them)
 the-harness skills                                    # the identity's skills, with their evidence
 ```
 
 What comes from a source is someone else's: each skill enters at the evidence level
-**proposed**, as instructions the model may read, and a program it brings waits until its
-own test passes here. The shared libraries (`$HARNESS_HOME/libraries`, what `harness
-install` brought as a library) are listed with the sources, read only. In Python:
-`Agent.skill_sources()`, `skill_source_add(source)`, `skill_source_test(source)`,
-`skill_source_remove(id)`.
+**proposed**, as instructions authorized identities may read, and any executable program it
+brings stays as `program.proposed.py` until an identity passes its own self-test
+(`the-harness agent adopt --test`), which records a per-identity SHA-256 approval in
+`<identity>/global-skill-approvals.json` without activating the program for other identities.
+Which global skills each identity may see or run is controlled by its per-identity `[access]`
+policy (**Settings → Tools & Access** or `/access`). Legacy per-identity `skill-sources.json`
+entries and `installed` skills migrate on startup with a `.migrated.bak` backup, local collision
+preservation, and deny entries for identities that did not originally have them. The shared
+libraries (`$HARNESS_HOME/libraries`, what `harness install` brought as a library) are listed
+with the sources, read only. In Python: `Agent.skill_sources()`, `skill_source_add(source)`,
+`skill_source_test(source)`, `skill_source_remove(id)`.

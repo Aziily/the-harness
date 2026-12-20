@@ -190,7 +190,7 @@ class DigestSkillExampleTests(unittest.TestCase):
 
         added = sources.add(life, str(EXAMPLE_DIR))
         self.assertEqual(added["added"], ["digest_skill"])
-        skill_dir = life.learning.skills_root / "digest_skill"
+        skill_dir = sources.global_skills_root() / "digest_skill"
         self.assertTrue((skill_dir / "program.proposed.py").is_file())
         self.assertFalse((skill_dir / "program.py").exists())
 
@@ -198,7 +198,11 @@ class DigestSkillExampleTests(unittest.TestCase):
         self.assertEqual(len(adopted), 1, adopted)
         self.assertTrue(adopted[0]["ok"], adopted)
         self.assertEqual(adopted[0]["evidence"], "own_test")
-        self.assertTrue((skill_dir / "program.py").is_file())
+        self.assertFalse((skill_dir / "program.py").exists())
+        self.assertEqual(
+            sources.global_skill_approved_program(life.identity, "digest_skill", skill_dir),
+            skill_dir / "program.proposed.py",
+        )
 
         ev = {
             "seq": 1,
@@ -377,8 +381,9 @@ class DigestSkillExampleTests(unittest.TestCase):
         ident = Identity("default")
         self.assertEqual(cli_main(["skills", "add", str(EXAMPLE_DIR)]), 0)
         self.assertEqual(cli_main(["agent", "adopt", "--test"]), 0)
-        adopted_program = ident.directory / "skills" / "digest_skill" / "program.py"
-        self.assertTrue(adopted_program.is_file(), f"expected promoted program.py at {adopted_program}")
+        skill_dir = sources.global_skills_root() / "digest_skill"
+        approved = sources.global_skill_approved_program(ident, "digest_skill", skill_dir)
+        self.assertEqual(approved, skill_dir / "program.proposed.py", f"expected per-identity approval for {skill_dir}")
 
 
 if __name__ == "__main__":

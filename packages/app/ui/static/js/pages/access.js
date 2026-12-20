@@ -45,7 +45,9 @@ export async function draw(ctx) {
     const mcpGranted = mcps.filter((s) => s.enabled !== false && allowsAccessItem(pol, 'mcp', s.name)).length
 
     const gSkills = (snap.global_skills || []).filter((s) => s && s.name && !s.locked)
+    const globalSkillNames = new Set(gSkills.map((s) => s.name))
     const skillGranted = gSkills.filter((s) => s.on !== false && allowsAccessItem(pol, 'skills', s.name)).length
+    const learned = (snap.learned_skills || []).filter((s) => s && s.name && !s.archived)
 
     const caps = snap.capabilities || {}
     const capSpecs = (snap.catalog && Array.isArray(snap.catalog.capabilities) ? snap.catalog.capabilities : [])
@@ -83,6 +85,21 @@ export async function draw(ctx) {
         }).join('')
         : empty(tt('暂无全局技能', 'No global skills'), '')
 
+    const learnedRows = learned.length
+        ? learned.map((s) => {
+            const promoted = globalSkillNames.has(s.name)
+            const sub = [s.evidence || '', s.uses ? tt(`使用 ${s.uses} 次`, `${s.uses} use${s.uses === 1 ? '' : 's'}`) : ''].filter(Boolean).join(' · ')
+            return row({
+                title: esc(s.name),
+                sub: esc(sub),
+                marks: promoted ? mark(tt('已全局共享', 'shared globally'), 'eff') : '',
+                actions: retired
+                    ? ''
+                    : `<button type="button" class="lb" data-acc-promote="${esc(s.name)}">${promoted ? tt('更新全局副本', 'Update global') : tt('共享到全局', 'Share to Global')}</button>`,
+            })
+        }).join('')
+        : empty(tt('暂无习得技能', 'No learned skills'), '')
+
     const capRows = capSpecs.map((spec) => {
         const key = spec.id
         const globalOff = caps[key] && caps[key].global_on === false
@@ -103,6 +120,8 @@ export async function draw(ctx) {
         + mcpRows
         + `<div class="lg"><span>${tt('全局技能', 'Global skills')} (${skillGranted}/${gSkills.length})</span></div>`
         + skillRows
+        + `<div class="lg"><span>${esc(tt(`${ctx.name || ctx.id} 习得技能`, `Learned by ${ctx.name || ctx.id}`))} (${learned.length})</span></div>`
+        + learnedRows
         + `<div class="lg"><span>${tt('系统能力', 'System capabilities')}</span></div>`
         + capRows
         + `</div>`
@@ -150,6 +169,16 @@ export function wire(ctx, pane) {
             capBtn.disabled = false
             if (!r.ok) return said(r)
             toast(tt('已更新权限', 'Access updated'))
+            return ctx.reload()
+        }
+        const promBtn = e.target.closest('[data-acc-promote]')
+        if (promBtn && !promBtn.disabled) {
+            const name = promBtn.dataset.accPromote
+            promBtn.disabled = true
+            const r = await post('/api/agent/access', { identity: ctx.id, action: 'promote_skill', name })
+            promBtn.disabled = false
+            if (!r.ok) return said(r)
+            toast(tt(`已共享到全局：${name}`, `Shared to Global: ${name}`))
             return ctx.reload()
         }
     }

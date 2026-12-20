@@ -165,17 +165,17 @@ the-harness install ./expense-report
 
 包在它的 `agent-skills/<name>/SKILL.md` 文件夹中附带 Agent Skills（[编写包](/docs/zh-cn/extend/packages/)）。
 
-### 身份的技能来源
+### 全局技能来源
 
-agent 身份有它自己的技能，也可以从**技能来源**拿别处写好的技能：这台电脑上的一个文件夹或一个 `SKILL.md`、一个仓库（`github:OWNER/REPO[#FOLDER]`、`git:URL`），或者一个压缩包、一个 `SKILL.md` 的地址。一个来源可以带一个技能，也可以带多个（里面每个带 `SKILL.md` 的文件夹）。
+每个 agent 身份保留自己习得的技能，并共享安装在全局目录（`$HARNESS_DATA/skills` 与 `$HARNESS_DATA/skill-sources.json`）中的外部**技能来源**：这台电脑上的一个文件夹或一个 `SKILL.md`、一个仓库（`github:OWNER/REPO[#FOLDER]`、`git:URL`），或者一个压缩包、一个 `SKILL.md` 的地址。一个来源可以带一个技能，也可以带多个（里面每个带 `SKILL.md` 的文件夹）。
 
 ```bash
 the-harness skills test github:anthropics/skills      # what it holds, without taking anything
 the-harness skills add github:anthropics/skills#skills/pdf
-the-harness skills sources                            # the sources and the skills each brought
+the-harness skills sources                            # the global sources and the skills each brought
 the-harness skills update                             # read them again; new skills are taken in
 the-harness skills remove pdf                         # the source, and the skills it brought (--keep keeps them)
 the-harness skills                                    # the identity's skills, with their evidence
 ```
 
-从来源拿进来的东西是别人写的：每个技能以**提议**（proposed）的证据等级进入，作为模型可以读的说明；它带的程序要等在这里自测通过才会被使用。共享库（`$HARNESS_HOME/libraries`，`the-harness install` 作为 library 装来的）和来源列在一起，只读。在 Python 里：`Agent.skill_sources()`、`skill_source_add(source)`、`skill_source_test(source)`、`skill_source_remove(id)`。
+从来源拿进来的东西是别人写的：每个技能以**提议**（proposed）的证据等级进入，作为已授权身份可以读的说明；它带的可执行程序会保留为 `program.proposed.py`，只有某个身份在这里自测通过（`the-harness agent adopt --test`）后，才会在该身份的 `<identity>/global-skill-approvals.json` 中记录对应 SHA-256 批准，不会为其他身份放行代码。每个身份能访问哪些全局技能由其独立的 `[access]` 策略控制（**设置 → 工具与权限** 或 `/access`）。旧版按身份存放的 `skill-sources.json` 与 `installed` 技能会在启动时自动迁移并保留 `.migrated.bak` 备份、同名冲突原地保留，且自动为原本未持有该技能的身份添加拒绝项，不扩大既有权限。共享库（`$HARNESS_HOME/libraries`，`the-harness install` 作为 library 装来的）和来源列在一起，只读。在 Python 里：`Agent.skill_sources()`、`skill_source_add(source)`、`skill_source_test(source)`、`skill_source_remove(id)`。

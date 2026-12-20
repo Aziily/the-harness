@@ -441,8 +441,10 @@ class TaskHost:
         if skills["installed"]:
             embodiment_config["runtime"] = {**embodiment_config.get("runtime", {}), "installed_skills": skills["installed"]}
         if skills["agent"]:
-            embodiment_config["runtime"] = {**embodiment_config.get("runtime", {}),
-                                  "agent_skills": addons.agent_skill_options(self.packages, skills["agent"])}
+            embodiment_config["runtime"] = {
+                **embodiment_config.get("runtime", {}),
+                "agent_skills": addons.agent_skill_options(self.packages, skills["agent"], data_dir=self.directory),
+            }
         # No implicit cross-task knowledge. A caller can explicitly bind a learning library.
         embodiment_config["runtime"] = {**embodiment_config.get("runtime", {}), "library": None}
         # The user's and the project's instruction files (instructions.py): a conversation a user
@@ -525,8 +527,11 @@ class TaskHost:
             raise ValueError(f"no profile {profile}" + (f"; profiles: {', '.join(sorted(given))}" if given else ""))
         mine = set(given[profile]["skills"]) if profile else set()
         off |= {name for found in given.values() for name in found["skills"]} - mine
+        pkg_rows = addons.skills(self.packages)
+        seen_names = {row["name"] for row in pkg_rows}
+        all_rows = [*pkg_rows, *(row for row in addons.user_skills(self.directory) if row["name"] not in seen_names)]
         rows = [
-            row for row in addons.skills(self.packages)
+            row for row in all_rows
             if "problem" not in row
             and row["name"] not in off
             and (access_policy is None or access_mod.allows_item(access_policy, "skills", row["name"]))
@@ -590,6 +595,7 @@ class TaskHost:
             if name != embodiment and name in loaded:
                 rows.append({"name": name, "format": "built-in", "summary": loaded[name].summary,
                              "locked": True, "on": True})
+        seen_names = {row["name"] for row in rows}
         for row in addons.skills(self.packages):
             if (embodiment is not None and row["format"] == "harness" and "embodiments" in row
                     and embodiment not in row["embodiments"]):
@@ -598,8 +604,25 @@ class TaskHost:
                 row.get("problem")
             if row["format"] == "harness" and not problem and row["name"] not in loaded:
                 problem = "did not load"
+            seen_names.add(row["name"])
             rows.append({**row, "on": row["name"] not in off and not problem, **({"problem": problem} if problem else {})})
-        return {"skills": rows}
+        for row in addons.user_skills(self.directory):
+            if row["name"] in seen_names:
+                continue
+            seen_names.add(row["name"])
+            problem = row.get("problem")
+            rows.append({**row, "on": row["name"] not in off and not problem})
+        shared = []
+        try:
+            from harness.runtime.learning.learner import libraries as learning_libraries
+
+            shared = [
+                {"name": item.get("name"), "path": str(item.get("directory")), "read_only": True}
+                for item in learning_libraries()
+            ]
+        except Exception:
+            shared = []
+        return {"skills": rows, "shared_libraries": shared}
 
     def switch_skill(self, name: str, on: bool) -> dict:
         known = {row["name"]: row for row in self.skills()["skills"]}

@@ -494,15 +494,50 @@ def adopt(source, *, id=None, root=None, log=print) -> dict:
 def test_adopted(identity, names=None) -> list:
     """Run the own test of each adopted skill whose program waits (or of `names`): passed,
     its program is used and it is "own test passed"; failed or without a test, it stays
-    proposed and its program is not used."""
-    from harness.sdk import Learner, candidate
+    proposed and its program is not used.
+
+    For global skills (`$HARNESS_DATA/skills/<name>`), approval is recorded per identity by
+    SHA-256 in `<identity>/global-skill-approvals.json` without modifying the shared global
+    folder, so one identity's test never activates executable code for other identities."""
+    from harness.sdk import Learner, Settings, access as access_mod, candidate, data as harness_data
     from harness_agent.memory.learning import parse_skill_md, run_test
+    from harness_agent.memory.sources import (
+        global_skill_approval,
+        global_skills_root,
+        program_sha256,
+        record_global_skill_approval,
+    )
 
     results = []
+    seen: set[str] = set()
+    candidates: list[tuple[Path, bool]] = []
     root = identity.directory / "skills"
-    for folder in sorted(root.iterdir()) if root.is_dir() else ():
+    if root.is_dir():
+        for folder in sorted(root.iterdir()):
+            if folder.is_dir() and not folder.name.startswith("."):
+                seen.add(folder.name)
+                candidates.append((folder, False))
+    g_root = global_skills_root()
+    if g_root.is_dir():
+        try:
+            off = set((Settings(harness_data()).get().get("skills") or {}).get("off") or ())
+        except Exception:
+            off = set()
+        policy = identity.access_policy() if hasattr(identity, "access_policy") else None
+        for folder in sorted(g_root.iterdir()):
+            if not folder.is_dir() or folder.is_symlink() or folder.name.startswith("."):
+                continue
+            if folder.name in seen or folder.name in off:
+                continue
+            if policy is not None and not access_mod.allows_item(policy, "skills", folder.name):
+                continue
+            candidates.append((folder, True))
+
+    for folder, is_global in candidates:
         program = folder / "program.proposed.py"
-        if not program.is_file() or (names and folder.name not in names):
+        if not program.is_file() or program.is_symlink() or (names and folder.name not in names):
+            continue
+        if is_global and global_skill_approval(identity, folder.name, folder) is not None:
             continue
         origin = read(folder / "origin.json", {}, recover=True)
         if not (folder / "test.py").is_file():
@@ -511,8 +546,14 @@ def test_adopted(identity, names=None) -> list:
         code, test = _text(program), _text(folder / "test.py")
         ran = run_test(code, test)
         if not ran["ok"]:
-            save(folder / "origin.json", {**origin, "tested": time.time(), "test": "failed"})
+            if not is_global:
+                save(folder / "origin.json", {**origin, "tested": time.time(), "test": "failed"})
             results.append({"skill": folder.name, "ok": False, "evidence": "proposed", "output": ran["output"][-500:]})
+            continue
+        if is_global:
+            record_global_skill_approval(identity, folder.name, program_sha256(program), evidence="own_test")
+            results.append({"skill": folder.name, "ok": True, "evidence": "own_test",
+                            "scope": "global", "identity": identity.id})
             continue
         os.replace(program, folder / "program.py")
         try:

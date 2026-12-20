@@ -13,6 +13,7 @@ A folder or archive with skills but no package.toml (what the app's "Add a skill
 becomes one package per skill (find_skills(), manager.py).
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -114,8 +115,88 @@ def skills(packages) -> list[dict]:
     return rows
 
 
-def agent_skill_options(packages, names) -> dict:
+def user_skills_dir(data_dir: Path) -> Path:
+    """Global user-installed and promoted Agent Skills directory (`~/.harness/skills`)."""
+    return Path(data_dir) / "skills"
+
+
+def _fallback_summary(text: str, default: str) -> str:
+    body = text
+    lines = text.lstrip("\ufeff").splitlines()
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                body = "\n".join(lines[idx + 1:])
+                break
+    for line in body.splitlines():
+        stripped = line.strip().lstrip("#").strip()
+        if stripped:
+            return stripped[:500]
+    return default
+
+
+def user_skills(data_dir: Path | None) -> list[dict]:
+    """Global user-installed and promoted Agent Skills under `<data_dir>/skills/<name>/SKILL.md`."""
+    if data_dir is None:
+        return []
+    root = user_skills_dir(Path(data_dir))
+    if not root.is_dir():
+        return []
+    rows: list[dict] = []
+    for folder in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if folder.name.startswith(".") or not folder.is_dir() or folder.is_symlink():
+            continue
+        doc = folder / "SKILL.md"
+        if not doc.is_file() or doc.is_symlink():
+            continue
+        name = folder.name.strip().lower()
+        origin = {}
+        origin_file = folder / "origin.json"
+        if origin_file.is_file() and not origin_file.is_symlink():
+            try:
+                loaded = json.loads(origin_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, dict):
+                    origin = loaded
+            except (OSError, ValueError):
+                origin = {}
+        try:
+            text = doc.read_text(encoding="utf-8", errors="replace")
+            meta = front_matter(text)
+            if not NAME.match(name):
+                raise ValueError(f"{folder.name}: the skill's name {name!r} is not a short lowercase name")
+            summary = str(meta.get("description") or "").strip()[:500] or _fallback_summary(text, name)
+            rows.append({
+                "name": name,
+                "format": "agent",
+                "summary": summary,
+                "code": (folder / "program.py").is_file(),
+                "waiting": (folder / "program.proposed.py").is_file(),
+                "requirements": [],
+                "source": "global",
+                "path": str(folder),
+                **({"origin": origin} if origin else {}),
+            })
+        except (ValueError, OSError) as error:
+            rows.append({
+                "name": name,
+                "format": "agent",
+                "summary": "",
+                "code": (folder / "program.py").is_file(),
+                "waiting": (folder / "program.proposed.py").is_file(),
+                "requirements": [],
+                "source": "global",
+                "path": str(folder),
+                "problem": str(error),
+                **({"origin": origin} if origin else {}),
+            })
+    return rows
+
+
+def agent_skill_options(packages, names, *, data_dir: Path | None = None) -> dict:
     """The kernel's options for read_skill: {name: {"description", "path"}} of the
-    Agent Skills `names`."""
+    Agent Skills `names` (from enabled packages and global `<data_dir>/skills`)."""
     rows = {row["name"]: row for row in skills(packages) if row["format"] == "agent" and "problem" not in row}
+    for row in user_skills(data_dir):
+        if "problem" not in row and row["name"] not in rows:
+            rows[row["name"]] = row
     return {name: {"description": rows[name]["summary"], "path": rows[name]["path"]} for name in names if name in rows}

@@ -113,7 +113,7 @@ export async function draw(ctx, { only = 'mcp', mcp: withMcp = true } = {}) {
         wantIdentity ? ctx.get('/api/agent/channels', { identity: ctx.id }) : null,
         wantMcp ? ctx.get('/api/app/mcp') : null,
         wantGlobal ? ctx.get('/api/app/acp') : null,
-        wantIdentity ? ctx.get('/api/agent/skill_sources', { identity: ctx.id }) : null,
+        wantIdentity ? ctx.get('/api/agent/skill_sources') : null,
         wantMcp ? ctx.get('/api/app/mcp_directory') : null,
         wantMcp ? ctx.get('/api/agent/access') : null,
     ])
@@ -763,7 +763,7 @@ function sourceAdd() {
     press(d.querySelector('[data-look]'), async () => {
         if (need()) return
         busy(d, tt('正在读取（拉取仓库可能需要片刻）…', 'Loading (fetching a repository may take a moment)…'))
-        const r = await post('/api/agent/skill_sources', { identity: c.id, action: 'test', from: from() })
+        const r = await post('/api/agent/skill_sources', { action: 'test', from: from() })
         if (!r.ok) return fail(d, r)
         const found = (r.data.result || {}).skills || []
         d.querySelector('.res').innerHTML = `<span class="c-done">✓ ${tt(`发现 ${found.length} 个技能`, `${found.length} skill${found.length === 1 ? '' : 's'} found`)}</span>`
@@ -772,7 +772,7 @@ function sourceAdd() {
     press(d.querySelector('[data-default]'), async () => {
         if (need()) return
         busy(d, tt('正在导入…', 'Importing…'))
-        const r = await post('/api/agent/skill_sources', { identity: c.id, action: 'add', from: from() })
+        const r = await post('/api/agent/skill_sources', { action: 'add', from: from() })
         if (!r.ok) return fail(d, r)
         const result = r.data.result || {}
         closeDialog()
@@ -786,7 +786,7 @@ function sourceRemove(id) {
 <div class="row"><span class="res" role="status"></span><button type="button" class="btn quiet" data-no autofocus>${tt('取消', 'Cancel')}</button><button type="button" class="btn danger" data-default>${tt('移除', 'Remove')}</button></div>`)
     d.querySelector('[data-no]').onclick = closeDialog
     press(d.querySelector('[data-default]'), async () => {
-        const r = await post('/api/agent/skill_sources', { identity: c.id, action: 'remove', id, keep: d.querySelector('[data-keep]').checked })
+        const r = await post('/api/agent/skill_sources', { action: 'remove', id, keep: d.querySelector('[data-keep]').checked })
         if (!r.ok) return fail(d, r)
         closeDialog(); looked.delete(id); c.reload()
     })
@@ -901,14 +901,14 @@ export function actions() {
     })
     on('source-add', sourceAdd)
     on('source-test', async (n) => {
-        const r = await post('/api/agent/skill_sources', { identity: c.id, action: 'test', id: n.dataset.arg })
+        const r = await post('/api/agent/skill_sources', { action: 'test', id: n.dataset.arg })
         if (!r.ok) return said(r, tt('读取失败', 'Failed to load'))
         looked.set(n.dataset.arg, (r.data.result || {}).skills || [])
         toast(tt(`发现 ${looked.get(n.dataset.arg).length} 个技能`, `Found ${looked.get(n.dataset.arg).length} skill${looked.get(n.dataset.arg).length === 1 ? '' : 's'}`))
         return c.reload()
     })
     on('source-update', async (n) => {
-        const r = await post('/api/agent/skill_sources', { identity: c.id, action: 'update', id: n.dataset.arg })
+        const r = await post('/api/agent/skill_sources', { action: 'update', id: n.dataset.arg })
         if (!r.ok) return said(r, tt('更新失败', 'Update failed'))
         const fresh = Object.values(((r.data.result || {}).updated) || {}).flat()
         toast(fresh.length ? tt(`新增技能：${fresh.join('、')}`, `Added: ${fresh.join(', ')}`) : tt('暂无新技能', 'No new skills'))

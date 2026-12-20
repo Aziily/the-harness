@@ -12,8 +12,8 @@ import re
 import secrets
 import time
 
-from harness_agent.memory.learning import check_read_only_python_source
-from harness_agent.memory.state import save
+from harness_agent.memory.learning import CDL_FRONTMATTER_KEYS, check_read_only_python_source, parse_skill_md
+from harness_agent.memory.state import read, save
 from harness_agent.places import places as places_module
 from harness_agent.places.chats import MAIN
 from harness_agent.runtime.maintenance import MAINTENANCE_SKILLS
@@ -155,6 +155,58 @@ class _LifeSkillsMixin:
     _OBSERVE_FORBIDDEN_EFFECTS = frozenset({"change", "send", "delete", "publish", "pay", "irreversible"})
 
     _OBSERVE_ALLOWED_EFFECTS = frozenset({"read", "observe", "inspect", "none"})
+
+    def _resolve_skill_entry(self, name: str) -> tuple[dict | None, Path, bool]:
+        """Resolve `(row, skill_dir, is_global)` for a bot-owned or authorized global skill."""
+        row = next((r for r in self.learning.skills() if r["name"] == name), None)
+        own_dir = self.learning.skills_root / name
+        if row is not None or (own_dir / "SKILL.md").is_file() or (own_dir / "program.py").is_file():
+            return row, own_dir, False
+        try:
+            from harness_agent.memory.sources import authorized_global_skill_dirs, global_skill_approval
+
+            gdir = authorized_global_skill_dirs(self.identity).get(name)
+        except Exception:
+            gdir = None
+            global_skill_approval = None
+        if gdir is not None and (gdir / "SKILL.md").is_file():
+            try:
+                parsed = parse_skill_md((gdir / "SKILL.md").read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                parsed = {"name": name, "description": ""}
+            origin = read(gdir / "origin.json", {}, recover=True)
+            if not isinstance(origin, dict):
+                origin = {}
+            approval = global_skill_approval(self.identity, name, gdir) if callable(global_skill_approval) else None
+            if approval is not None:
+                evidence = str(approval.get("evidence") or "own_test")
+            elif origin.get("source") == "promoted":
+                evidence = str(origin.get("evidence") or "owner")
+            else:
+                evidence = str(origin.get("evidence") or "proposed")
+            cdl_keys = {k: parsed[k] for k in CDL_FRONTMATTER_KEYS if k in parsed}
+            g_row = {
+                "name": name,
+                "description": parsed.get("description") or "",
+                "evidence": evidence,
+                "archived": False,
+                "source": origin or {"source": "global"},
+                **cdl_keys,
+            }
+            return g_row, gdir, True
+        return None, own_dir, False
+
+    def _resolve_skill_program(self, name: str, skill_dir: Path, is_global: bool) -> Path | None:
+        """Return the executable program path for a skill, enforcing per-bot approval for global skills."""
+        if not is_global:
+            prog = skill_dir / "program.py"
+            return prog if prog.is_file() and not prog.is_symlink() else None
+        try:
+            from harness_agent.memory.sources import global_skill_approved_program
+
+            return global_skill_approved_program(self.identity, name, skill_dir)
+        except Exception:
+            return None
 
     @staticmethod
     def _substitute_cdl_args(val, call_args: dict):
@@ -1895,11 +1947,21 @@ class _LifeSkillsMixin:
             and not places_module.is_explicit_off(self.identity, {"id": str(place.id or ""), **(place.row or {})})
         ):
             place_policy = "learn"
-        row = next((r for r in self.learning.skills() if r["name"] == name), None)
-        skill_dir = self.learning.skills_root / name
-        program_path = skill_dir / "program.py"
+        row, skill_dir, is_global_skill = self._resolve_skill_entry(name)
+        program_path = self._resolve_skill_program(name, skill_dir, is_global_skill)
+        has_unapproved_program = (
+            program_path is None
+            and (
+                (skill_dir / "program.proposed.py").is_file()
+                or (is_global_skill and (skill_dir / "program.py").is_file())
+            )
+        )
         skill_md_path = skill_dir / "SKILL.md"
-        cdl = self.learning.skill_cdl(name) if skill_md_path.exists() else {}
+        cdl = (
+            {k: row[k] for k in CDL_FRONTMATTER_KEYS if k in row}
+            if (is_global_skill and isinstance(row, dict))
+            else (self.learning.skill_cdl(name) if skill_md_path.exists() else {})
+        )
         cdl_achieves = cdl.get("achieves")
         cdl_check = cdl.get("check") if isinstance(cdl.get("check"), dict) else None
         cdl_assert_pre = cdl.get("assert_pre") if isinstance(cdl.get("assert_pre"), list) else []
@@ -1978,8 +2040,12 @@ class _LifeSkillsMixin:
         # When both `achieves` and `check` are declared, wire into a single-step host-verified
         # `achieve_hole` (`step_kind='declarative_behavior'`) rather than returning `end='done'`
         # immediately.
-        if is_manual and row is not None and not row.get("archived") and not program_path.exists() and skill_md_path.exists():
-            instructions = self.learning.read_skill(name)
+        if is_manual and row is not None and not row.get("archived") and program_path is None and not has_unapproved_program and skill_md_path.exists():
+            instructions = (
+                skill_md_path.read_text(encoding="utf-8", errors="replace")
+                if is_global_skill
+                else self.learning.read_skill(name)
+            )
             if cdl_achieves and cdl_check is not None:
                 from harness_agent.memory.learning import DEFAULT_ACHIEVE_MAX_ATTEMPTS
 
@@ -2050,10 +2116,11 @@ class _LifeSkillsMixin:
                     achieves=cdl_achieves,
                 )
                 return outcome
-            try:
-                self.learning.record_skill_use(name, True)
-            except Exception:
-                pass
+            if not is_global_skill:
+                try:
+                    self.learning.record_skill_use(name, True)
+                except Exception:
+                    pass
             outcome = {
                 "end": "done",
                 "behavior": name,
@@ -2072,8 +2139,11 @@ class _LifeSkillsMixin:
         check_status = "none"
         check_output = ""
         l4_check_rejected = False
-        if row is None or row.get("archived") or not program_path.exists():
-            outcome = {"end": "refused", "reason": f"no skill {name!r} with a program"}
+        if row is None or row.get("archived") or program_path is None:
+            if has_unapproved_program:
+                outcome = {"end": "refused", "reason": f"skill {name!r} has an unapproved program waiting for its own test"}
+            else:
+                outcome = {"end": "refused", "reason": f"no skill {name!r} with a program"}
             permanent_missing_program = not is_manual
         elif kind == "ssh":
             outcome = {"end": "refused", "reason": "local skill programs cannot execute directly inside a remote SSH workspace"}
@@ -2349,18 +2419,19 @@ class _LifeSkillsMixin:
             outcome["achieves"] = cdl_achieves
 
         if executed and not is_deferred:
-            try:
-                self.learning.record_skill_use(
-                    name,
-                    exec_ok,
-                    reason=str(outcome.get("reason") or check_output or ""),
-                    seconds=elapsed,
-                    check_status=check_status if cdl_check is not None else None,
-                    has_check=cdl_check is not None,
-                    commit_policy=cdl_commit_policy,
-                )
-            except Exception:
-                pass
+            if not is_global_skill:
+                try:
+                    self.learning.record_skill_use(
+                        name,
+                        exec_ok,
+                        reason=str(outcome.get("reason") or check_output or ""),
+                        seconds=elapsed,
+                        check_status=check_status if cdl_check is not None else None,
+                        has_check=cdl_check is not None,
+                        commit_policy=cdl_commit_policy,
+                    )
+                except Exception:
+                    pass
             should_record_exp = (not is_manual) or (cdl_check is not None and check_status in ("achieved", "unachieved", "pending", "already_satisfied"))
             if should_record_exp:
                 try:
@@ -2727,14 +2798,30 @@ class _LifeSkillsMixin:
         if not str(raw_name or "").strip():
             return {"error": "read_skill requires the skill name"}
         name = _slug(raw_name)
-        doc = self.learning.read_skill(name)
+        is_global = False
+        skill_dir = self.learning.skills_root / name
+        doc = None
+        if (skill_dir / "SKILL.md").is_file():
+            doc = self.learning.read_skill(name)
+        else:
+            try:
+                from harness_agent.memory.sources import authorized_global_skill_dirs
+
+                gdir = authorized_global_skill_dirs(self.identity).get(name)
+            except Exception:
+                gdir = None
+            if gdir is not None and (gdir / "SKILL.md").is_file():
+                is_global = True
+                skill_dir = gdir
+                doc = (gdir / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+            else:
+                doc = self.learning.read_skill(name)
         meta = self.chats.meta(chat)
         act_desc = {"name": name, "verb": name, "place": meta.get("place"), "args": {}}
         blocked, assembled = self._assemble_action_reflex(chat, act_desc)
         if blocked is not None:
             return blocked
-        skill_dir = self.learning.skills_root / name
-        if (skill_dir / "SKILL.md").exists() and not (skill_dir / "program.py").exists():
+        if not is_global and (skill_dir / "SKILL.md").exists() and not (skill_dir / "program.py").exists():
             try:
                 self.learning.record_skill_use(name, True)
             except Exception:
@@ -2804,8 +2891,9 @@ class _LifeSkillsMixin:
             return {"error": f"unsupported run_skill op {op!r}"}
         meta = self.chats.meta(chat)
         place = self.places.get(meta.get("place"))
-        program_path = self.learning.skills_root / name / "program.py"
-        if program_path.exists() and place is not None:
+        _, resolved_dir, is_global = self._resolve_skill_entry(name)
+        program_path = self._resolve_skill_program(name, resolved_dir, is_global)
+        if program_path is not None and place is not None:
             ro_ok, _ = _is_read_only_skill(program_path)
             if not ro_ok:
                 verdict, reason = self.check(chat, f"skill.{name}", place=place, effect="change")

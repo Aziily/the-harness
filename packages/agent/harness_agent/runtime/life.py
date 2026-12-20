@@ -5837,9 +5837,15 @@ class Service:
                     preview_handler=preview_handler)
 
     def start(self) -> None:
+        from harness_agent.memory import sources as sources_mod
         from harness_agent.runtime.recover import heal_identity
 
         first()  # a new user has the identity `default` from the first start on
+        try:
+            app_dir = getattr(getattr(self.server, "app", None), "directory", None)
+            sources_mod.migrate_legacy_identity_sources(Path(app_dir) if app_dir else None)
+        except Exception as error:
+            print(json.dumps({"warn": f"skill source migration skipped: {error}"}), flush=True)
         for name in identities():
             try:
                 identity = Identity(name, create=False)

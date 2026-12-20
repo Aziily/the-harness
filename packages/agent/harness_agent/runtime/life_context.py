@@ -193,6 +193,20 @@ class _LifeContextMixin:
                     except OSError:
                         pass
                 skill_items.append({"name": sname, "tokens": tok})
+            from harness_agent.memory.sources import authorized_global_skill_dirs
+
+            seen_skills = {item["name"] for item in skill_items}
+            for gname, gdir in authorized_global_skill_dirs(self.identity).items():
+                if gname in seen_skills:
+                    continue
+                gdoc = gdir / "SKILL.md"
+                tok = _est_tokens(gname)
+                if gdoc.is_file():
+                    try:
+                        tok = max(tok, _est_tokens(gdoc.read_text(encoding="utf-8", errors="replace")[:4000]))
+                    except OSError:
+                        pass
+                skill_items.append({"name": gname, "tokens": tok})
         except (OSError, ValueError, AttributeError):
             pass
         skills_tokens = sum(i["tokens"] for i in skill_items)

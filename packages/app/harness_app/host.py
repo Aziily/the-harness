@@ -122,10 +122,9 @@ def avatar(server, body):
 
 
 def skill(server, body):
-    """GET {identity, name}: the files of one of the identity's skills, as What it learned shows
-    them when the item is opened."""
-    row = _identity_row(server, _one(body, "identity"))
+    """GET {identity?, scope?, name}: the files of a bot-learned skill or a global/package skill."""
     raw_name = str(_one(body, "name") or "").strip()
+    scope = str(_one(body, "scope") or "").strip().lower()
     if (
         not raw_name
         or raw_name in (".", "..")
@@ -135,22 +134,48 @@ def skill(server, body):
         or "\x00" in raw_name
     ):
         raise ValueError(f"no skill {raw_name!r}")
-    skills_root = (Path(row["folder"]) / "skills").resolve()
-    raw_folder = skills_root / raw_name
-    if raw_folder.is_symlink():
+
+    def _read_folder(folder: Path, allowed_root: Path | None = None):
+        if folder.is_symlink():
+            return None
+        resolved = folder.resolve()
+        if allowed_root is not None and allowed_root.resolve() not in resolved.parents:
+            return None
+        if not resolved.is_dir():
+            return None
+        out = []
+        for path in sorted(resolved.iterdir()):
+            if path.is_symlink():
+                continue
+            try:
+                if path.is_file() and path.suffix in (".md", ".py", ".toml") and path.stat().st_size < 64_000:
+                    out.append({"name": path.name, "text": path.read_text(encoding="utf-8", errors="replace")})
+            except OSError:
+                continue
+        return out
+
+    files = None
+    if scope != "global" and _one(body, "identity"):
+        row = _identity_row(server, _one(body, "identity"))
+        skills_root = Path(row["folder"]) / "skills"
+        local_folder = skills_root / raw_name
+        if local_folder.is_symlink():
+            raise ValueError(f"no skill {raw_name!r}")
+        files = _read_folder(local_folder, skills_root)
+    if files is None:
+        data_dir = Path(getattr(getattr(server, "app", None), "directory", None) or sdk.data())
+        global_root = data_dir / "skills"
+        files = _read_folder(global_root / raw_name, global_root)
+    if files is None:
+        app_obj = getattr(server, "app", None)
+        if app_obj is not None and hasattr(app_obj, "skills"):
+            for item in (app_obj.skills() or {}).get("skills") or ():
+                if item.get("name") == raw_name and item.get("path"):
+                    cand = Path(item["path"])
+                    files = _read_folder(cand)
+                    break
+    if files is None:
         raise ValueError(f"no skill {raw_name!r}")
-    folder = raw_folder.resolve()
-    if skills_root not in folder.parents or not folder.is_dir():
-        raise ValueError(f"no skill {raw_name!r}")
-    files = []
-    for path in sorted(folder.iterdir()):
-        if path.is_symlink():
-            continue
-        try:
-            if path.is_file() and path.suffix in (".md", ".py") and path.stat().st_size < 64_000:
-                files.append({"name": path.name, "text": path.read_text(encoding="utf-8", errors="replace")})
-        except OSError:
-            continue
     return {"name": raw_name, "files": files}
 
 

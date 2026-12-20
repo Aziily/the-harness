@@ -178,6 +178,7 @@ with **Edit…**, where rules are added and removed.
 | Model | The default model (listed under its source) and its reasoning effort (the levels that model has), and the identity's own model, applied with **Apply** after one test call; the saved models under their sources (enable, disable, remove, **More models of …**); the sources found on this computer that are not set up yet; **Add a source** |
 | Usage | What was spent and how many calls were made, by day, by chat, by kind and by model, for today, 7 days or 30 days; today's limit with **Raise today's limit** (see [Limit what an identity spends](/docs/use/spending/)) |
 | Permissions and limits | What waits for you, what it asks before doing, the daily limit and the part kept for you, pause, and how much it does on its own |
+| Tools & Access | Per-identity default policy (`all` or `selected`), toggles for MCP servers, global skills, and system capabilities, and **Share to Global** to promote a learned skill into `$HARNESS_DATA/skills` |
 | Packages | Installed packages (switch, update, remove) and the registry to search and install from |
 | What it learned | Skills, the Growing Behavior Tree and memory: what each is from, how often it was used, the change against the version before, undo, delete; shared libraries, read only |
 | Connectors | Channels, MCP servers, external agents and skill sources, each with add, test and remove |
@@ -204,8 +205,7 @@ added to what was spent.
   directory beside it.
 - **External agents** are other agents on this computer that speak ACP. One that is signed in
   can be chosen for a chat and then does its work itself.
-- **Skill sources** are folders, repositories or addresses that hold skills. **Look first**
-  reads a source without installing anything.
+- **Skill sources** are folders, repositories or addresses that install into the global skill catalog (`$HARNESS_DATA/skills`). **Look first** reads a source without installing anything; each identity's access is configured in **Tools & Access**.
 
 ## Keyboard
 

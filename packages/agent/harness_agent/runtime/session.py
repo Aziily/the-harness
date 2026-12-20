@@ -1527,8 +1527,15 @@ class Session:
     def _has_identity_skills(self) -> bool:
         root = self.identity.directory / "skills"
         try:
-            return root.is_dir() and any((folder / "SKILL.md").is_file() for folder in root.iterdir() if folder.is_dir())
+            if root.is_dir() and any((folder / "SKILL.md").is_file() for folder in root.iterdir() if folder.is_dir()):
+                return True
         except OSError:
+            pass
+        try:
+            from harness_agent.memory.sources import authorized_global_skill_dirs
+
+            return bool(authorized_global_skill_dirs(self.identity))
+        except Exception:
             return False
 
     def _uses_native_tools(self) -> bool:

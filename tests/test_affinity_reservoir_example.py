@@ -257,16 +257,21 @@ class AffinityReservoirExampleTests(unittest.TestCase):
 
         added = sources.add(life, str(EXAMPLE_DIR))
         self.assertEqual(added["added"], ["affinity_reservoir"])
-        skill_dir = life.learning.skills_root / "affinity_reservoir"
+        skill_dir = sources.global_skills_root() / "affinity_reservoir"
         self.assertTrue((skill_dir / "program.proposed.py").is_file())
         self.assertFalse((skill_dir / "program.py").exists())
 
-        # Documented `the-harness agent adopt --test` step promotes program.proposed.py -> program.py.
+        # Documented `the-harness agent adopt --test` records per-identity SHA-256 approval
+        # without replacing program.proposed.py globally for other identities.
         adopted = take.test_adopted(life.identity, names=["affinity_reservoir"])
         self.assertEqual(len(adopted), 1, adopted)
         self.assertTrue(adopted[0]["ok"], adopted)
         self.assertEqual(adopted[0]["evidence"], "own_test")
-        self.assertTrue((skill_dir / "program.py").is_file())
+        self.assertFalse((skill_dir / "program.py").exists())
+        self.assertEqual(
+            sources.global_skill_approved_program(life.identity, "affinity_reservoir", skill_dir),
+            skill_dir / "program.proposed.py",
+        )
         out = life.run_skill(
             _chat,
             "affinity_reservoir",
