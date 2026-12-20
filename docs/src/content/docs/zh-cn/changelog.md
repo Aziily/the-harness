@@ -4,6 +4,18 @@ title: 变更记录
 
 以下记录各个公开版本的变更。
 
+## 0.94.0
+
+- Discover reasoning effort levels, default effort, and top-level image modalities from third-party `/v1/models` catalogs across HTTP providers, preserve existing manual `efforts` during metadata refresh for silent gateways, and accept valid provider effort IDs in global `model.reasoning_effort` settings. <!-- untranslated -->
+- 支持在已有 Ghost Bot 上复用创建向导的「性格与主动性」选项进行编辑：当 `SOUL.md` 检测到标准生成行（或为空/混排）时直接带入当前选项编辑并原样保留附加自定义行；当 `SOUL.md` 为纯自定义内容时，在桌面端设置、自定义规则与终端 TUI（`/settings`、`/agent`）中提供带新旧预览与二次确认的标准化替换流程。
+- 打通 Agent × 世界完整闭环：新增外部订阅后端（ACP）零上下文白模扩展接口实现 API 与 ACP 后端平等、沿因果前置链回传净值权重的动力学更新与新旧去重、基于精确翻钟接通空闲具身舒展与高驱动世界探索、以及跨公共文件/世界订阅/房间活动的统一世界碰撞规则，并支持老树启动无损自动升级。
+- Adding a new model provider in Settings, the chat model picker, or the bot wizard now preserves the existing global default model and reasoning effort unless you check "Also set as global default model" (or no ready default model exists yet). <!-- untranslated -->
+- Replace hardcoded settlement delays, static idle thresholds, 1-second loop polling, and version-whitelisted tree upgrades with event-driven settlement (`1/lambda*` dynamic horizon), a six-source zero-polling wake loop, and contract-driven behavioral-equivalence Behavior Tree migration. <!-- untranslated -->
+- 新增单 Bot 能力访问权限策略（身份配置中的 `[access]`，经 `check_setting` 校验），支持按 Bot 控制 MCP 服务、技能与系统能力（联网搜索、后台浏览器、桌面控制、子代理），并在 L4 宿主边界对主对话、子代理、全部桌面环境类型（`desktop`、`computer`、`apps`、`display`、`physical`）、ACP 后端（`disallowedTools` 与权限拦截）以及繁忙会话切换强制生效，同时提供桌面端「工具与权限」页与终端 TUI `/access` 入口。
+- - Wire zero-context blank-model maintenance (`builtin.evolve_blank`), wake-verdict causal dynamics modulation (`valuable` / `wasted` / `context_gap`), 1-shot solidification, and automatic counterexample wrap-splitting directly into the `Life` main loop and `self_maintenance` plane. - Add `cognitive_world_probe` under `cognitive_branches` for real modulated branch competition alongside `body_idle_settle`, and recognize legacy placeholder `evolution_blank_maintenance` nodes in lossless `4plane-v2` migration. - Auto-apply eligible lossless Behavior Tree upgrades on `Life` startup and hot-reload external disk tree updates into running memory automatically. - Add `--all` batch support to `harness agent doctor`, `harness agent upgrade`, and `harness agent status`, inherit active channel `HARNESS_HOME` / `HARNESS_DATA` in the desktop built-in terminal, and expose SSOT `/api/agent/state` metrics (`health`, `maintenance`, `body`, optional `world`) consistently across GUI, TUI `/agent`, and CLI. <!-- untranslated -->
+- Programs start in the Linux sandbox when The Harness runs as root; before, the kernel stopped with `mount: not found`. With `HOME=/`, as in some containers, the sandbox now hides the directories it should; before, it hid none of them. <!-- untranslated -->
+- 通过 `harness.sdk` 导出 `ProcessTree`，统一 `SpacePlace` 子进程生命周期管理（Windows Job Object / POSIX 进程组清理、`stdin` EOF 优雅退出、修复 `stderr` 句柄泄漏与 `_enter()`/`close()` 取消竞态），并在 `harness.space.serve` 中统一处理 `stdin` EOF 唤醒与管道断开（`Errno 22` / `EPIPE`）干净退出。
+
 ## 0.93.0
 
 - Commons 对每个发送者的同一条回应只计一次；再次点击、运行 `/commons unreact <room> <id> <reaction>` 或传入 `active=false` 可取消回应。ASP 发送与回应自动使用当前连接身份，不再需要传 `sender_id` 和 `sender_name`。

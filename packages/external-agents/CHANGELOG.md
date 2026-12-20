@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- Terminal chat now opens when external-agents is installed without the agent package.
+- Complete the coupled Agent x World autonomous loop with ACP zero-context blank-model parity (`blank_complete`), causal precursor credit propagation (`reinforce_chain`) with novelty/crowding net-value accounting, analytic flip-clock execution for continuous-drive branches (`body_idle_settle` and `cognitive_world_probe`), and multi-space `WorldEngine` collision rules (`shared_file_to_artifact`, `feed_to_topic`, `room_activity_to_presence`).
+- Add per-bot capability access policies (`[access]` in identity settings, validated via `check_setting`) covering MCP servers, skills, and host capabilities (`web_search`, `browser`, `desktop`, `subagents`), enforced at the L4 boundary across conversations, sub-agents, all computer environment kinds (`desktop`, `computer`, `apps`, `display`, `physical`), ACP backends (`disallowedTools` + permission guards), and busy-chat transitions, with Desktop `Tools & Access` and Terminal TUI `/access` parity.
+
 ## 0.6.1
 
 - Fix Antigravity ACP PascalCase `harness-host` MCP bridge tool recognition (`ServerName` / `ToolName` / `Arguments`, `"MCP Tool ..."` titles, and `call_mcp_tool` wrappers) so channel and shared-room turns can call whitelisted host tools such as `life__act` (`github.read`/`github.reply`) while keeping fail-closed anti-spoofing; persist `GitHubSpace` deduplication and reply watermarks across restarts and distinguish self-only updates from external comments/reviews on self-authored watched PRs.

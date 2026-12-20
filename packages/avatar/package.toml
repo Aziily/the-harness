@@ -1,5 +1,5 @@
 [package]
 name = "avatar"
-version = "0.1.0"
+version = "0.2.0"
 summary = "Character & embodiment protocol, .charpack asset bundle schema, and cross-target body-language runtime"
-harness = ">=0.92.0,<2"
+harness = ">=0.94.0,<2"
