@@ -5,16 +5,18 @@ export const PAGE_ALIASES = {
     models: 'model',
     permissions: 'safety',
     computer: 'safety',
-    packages: 'integrations',
-    connectors: 'integrations',
+    instructions: 'rules',
+    connectors: 'mcp',
+    integrations: 'mcp',
     personalization: 'profile',
     data: 'profile',
+    memory: 'learned',
     capabilities: 'access',
     tools: 'access',
 }
 
-export const GLOBAL_PAGES = ['general', 'model', 'safety', 'integrations', 'about']
-export const IDENTITY_PAGES = ['profile', 'access', 'budget', 'usage', 'channels', 'learned']
+export const GLOBAL_PAGES = ['general', 'model', 'safety', 'rules', 'skills', 'mcp', 'packages', 'about']
+export const IDENTITY_PAGES = ['profile', 'access', 'learned', 'channels', 'budget', 'usage']
 export const ALL_PAGE_IDS = [...GLOBAL_PAGES, ...IDENTITY_PAGES]
 
 export function resolveSection(id) {

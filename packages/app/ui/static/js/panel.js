@@ -1523,8 +1523,8 @@ function buildOverviewSections(app, snap, { mode = 'card' } = {}) {
                 return `<button type="button" class="ov-tool is-unavailable" disabled aria-disabled="true" data-tip="${esc(unavailableReason(t))}">`
                     + `${icon(t.id, 14)}<span>${esc(toolLabel(t))}</span></button>`
             }
-            const act = t.id === 'plugins' ? 'customizations' : t.id === 'terminal' ? 'terminal-toggle' : 'tool'
-            const arg = t.id === 'plugins' || t.id === 'terminal' ? '' : t.id
+            const act = t.id === 'plugins' ? 'settings' : t.id === 'terminal' ? 'terminal-toggle' : 'tool'
+            const arg = t.id === 'plugins' ? 'mcp' : t.id === 'terminal' ? '' : t.id
             const badge = t.badge > 0 ? `<span class="ov-badge">${t.badge}</span>` : ''
             const chev = t.id === 'plugins' ? icon('right', 12) : ''
             return `<button type="button" class="ov-tool" data-act="${act}"${arg ? ` data-arg="${esc(arg)}"` : ''}>`

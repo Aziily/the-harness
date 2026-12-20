@@ -36,7 +36,7 @@ test('settings show optional localized hints without falling back to the config 
             assert.ok(render().includes(`<small>${spec.hint[lang]}</small>`))
             assert.doesNotMatch(render(), /the-harness|reference/)
             const { draw } = await import('./pages/learned.js')
-            const html = await draw({ get: async () => ({}), spec: () => spec, group: () => '', value: () => '' })
+            const html = await draw({ get: async () => ({}), spec: () => spec, setting: () => '', value: () => '' })
             assert.ok(html.includes(`<small>${spec.hint[lang]}</small>`))
             assert.doesNotMatch(html, /the-harness|reference/)
         }

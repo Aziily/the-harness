@@ -7,7 +7,7 @@
 //     resolve cleanly so every in-app entry point keeps working.
 import { esc, tt, language, sectionName, GLOBAL_SECTIONS, IDENTITY_SECTIONS } from './i18n.js'
 import { get as fetchJson, post, failed } from './api.js'
-import { $, $$, on, loading, problem, dialogOpen, menu, menuOpen, empty } from './ui.js'
+import { $, $$, on, loading, problem, dialogOpen, menu, menuOpen, empty, confirm } from './ui.js'
 import { icon } from './icons.js'
 import { renderAvatarHtml } from './avatars.js'
 import { settingRow, wireSettings } from './fields.js'
@@ -19,16 +19,22 @@ import * as plugins from './plugins.js'
 import * as general from './pages/general.js'
 import * as model from './pages/model.js'
 import * as safety from './pages/safety.js'
-import * as integrations from './pages/integrations.js'
+import * as rules from './pages/rules.js'
+import * as skills from './pages/skills.js'
+import * as connectors from './pages/connectors.js'
+import * as packages from './pages/packages.js'
 import * as about from './pages/about.js'
 import * as profile from './pages/profile.js'
 import * as access from './pages/access.js'
+import * as learned from './pages/learned.js'
+import * as channels from './pages/channels.js'
 import * as budget from './pages/budget.js'
 import * as usage from './pages/usage.js'
-import * as channels from './pages/channels.js'
-import * as learned from './pages/learned.js'
 
-const PAGES = { general, model, safety, integrations, about, profile, access, budget, usage, channels, learned }
+const PAGES = {
+    general, model, safety, rules, skills, mcp: connectors, packages, about,
+    profile, access, learned, channels, budget, usage,
+}
 
 // What the pages read, by request; kept while the window is open.
 const seen = new Map()
@@ -53,6 +59,39 @@ let own = null
 let target = null
 let ctx = null
 let navSearch = ''
+let editorDirty = false
+
+export function setSettingsDirty(v) {
+    editorDirty = !!v
+}
+
+export async function guardSettingsUnsaved() {
+    if (!editorDirty) return true
+    const leave = await confirm({
+        title: tt('放弃未保存的修改？', 'Discard unsaved changes?'),
+        text: tt('当前文件有尚未保存的编辑，切换后修改将会丢失。', 'Your edits in the current file have not been saved yet.'),
+        yes: tt('放弃修改', 'Discard'),
+        danger: true,
+    })
+    if (leave) editorDirty = false
+    return leave
+}
+
+function mergePageTail(id, c, html) {
+    let extra = ''
+    if (!/^\s*<div\b[^>]*\bst-problem\b/.test(html || '')) {
+        extra += plugins.renderSettings(id, c)
+        extra += renderUnclaimedPackageSettings(id, c)
+    }
+    const adv = c.advanced.length
+        ? `<details class="adv"${prefs.get(`settings.advanced.${id}`, false) ? ' open' : ''}><summary>${tt('高级', 'Advanced')}<small>${tt(`${c.advanced.length} 项`, `${c.advanced.length} setting${c.advanced.length === 1 ? '' : 's'}`)}</small></summary>${c.advanced.join('')}</details>`
+        : ''
+    const tail = extra + adv
+    if ((html || '').includes('<div data-adv-slot></div>')) {
+        return html.replace('<div data-adv-slot></div>', tail)
+    }
+    return (html || '') + tail
+}
 
 const PLACE = {
     type: 'choice',
@@ -107,6 +146,8 @@ function context(app, id) {
             return rows ? `<div class="lg">${esc(title)}</div>${rows}` : ''
         },
         advanced: [],
+        setDirty: setSettingsDirty,
+        guardUnsaved: guardSettingsUnsaved,
         invalidateCache(prefix = '') {
             for (const key of [...seen.keys()]) {
                 if (!prefix || key.startsWith(prefix)) {
@@ -143,14 +184,7 @@ function context(app, id) {
             ctx = nextCtx
             let html
             try {
-                html = await page.draw(nextCtx)
-                if (!/^\s*<div\b[^>]*\bst-problem\b/.test(html || '')) {
-                    html += plugins.renderSettings(id, nextCtx)
-                    html += renderUnclaimedPackageSettings(id, nextCtx)
-                }
-                if (nextCtx.advanced.length) {
-                    html += `<details class="adv"${prefs.get(`settings.advanced.${id}`, false) ? ' open' : ''}><summary>${tt('高级', 'Advanced')}<small>${tt(`${nextCtx.advanced.length} 项`, `${nextCtx.advanced.length} setting${nextCtx.advanced.length === 1 ? '' : 's'}`)}</small></summary>${nextCtx.advanced.join('')}</details>`
-                }
+                html = mergePageTail(id, nextCtx, await page.draw(nextCtx))
             } catch {
                 return
             }
@@ -186,7 +220,8 @@ function openIdentityPicker(app, anchor) {
             right: i.moved ? tt('已停用', 'Retired') : (i.id === app.identity.id ? tt('当前', 'Active') : ''),
             sub: identitySubtitle(i, { lang }),
             checked: i.id === who.id,
-            run: () => {
+            run: async () => {
+                if (!(await guardSettingsUnsaved())) return
                 target = i.id === app.identity.id ? null : i.id
                 const nextPage = isIdentityPage(app.section) ? app.section : 'profile'
                 open(app, nextPage)
@@ -271,6 +306,7 @@ function renderCurrentSearch(app) {
     if (!pane || !ctx) return
     const q = navSearch.trim()
     if (!q) { open(app, app.section || 'general'); return }
+    pane.classList.remove('is-split')
     pane.innerHTML = renderSearchPane(ctx, q)
     wireSettings(pane, (name, v) => ctx.save(name, v), (name, told) => rulesDialog(ctx, name, told))
 }
@@ -312,8 +348,9 @@ export function renderUnclaimedPackageSettings(pageId, c, schemaOverride = null,
     return out
 }
 
-export async function open(app, rawId, again = false) {
+export async function open(app, rawId, again = false, opts = null) {
     const id = resolveSection(rawId)
+    if (!again && editorDirty && !(await guardSettingsUnsaved())) return
     if (target && !app.identities.some((i) => i.id === target)) target = null
     app.section = id
     const s = $('.pg-settings')
@@ -334,6 +371,8 @@ export async function open(app, rawId, again = false) {
 
     const pane = s.querySelector('.pane')
     const page = PAGES[id]
+    if (page && page.onOpen && opts) page.onOpen(opts)
+    pane.classList.toggle('is-split', Boolean(page && page.split && !navSearch.trim()))
     const who = activeIdentity(app)
     const scopePill = page.identity
         ? `<button type="button" class="id-pill" data-act="settings-picker"><span class="id-av">${renderAvatarHtml(who, { size: 18 })}</span><span class="id-pill-name">${esc(who.name || who.id)}</span>${icon('down', 11)}</button>`
@@ -355,7 +394,7 @@ export async function open(app, rawId, again = false) {
     }
 
     if (!again) fresh = new Set()
-    changed = again ? null : () => { if (app.section === id && !pane.contains(document.activeElement) && !dialogOpen() && !menuOpen() && !navSearch.trim()) open(app, id, true) }
+    changed = again ? null : () => { if (app.section === id && !editorDirty && !pane.contains(document.activeElement) && !dialogOpen() && !menuOpen() && !navSearch.trim()) open(app, id, true) }
     const [settings, mine] = await Promise.all([read('/api/app/settings'), read('/api/agent/settings', { identity: who.id })])
     if (app.section !== id || pane.dataset.page !== markKey) return
     core = settings || { values: {}, schema: {} }
@@ -373,14 +412,7 @@ export async function open(app, rawId, again = false) {
         html = problem(failed.get('/api/app/settings') || {}, { title: tt('无法加载设置', 'Failed to load settings'), retry: 'settings' })
     } else {
         try {
-            html = await page.draw(ctx)
-            if (!/^\s*<div\b[^>]*\bst-problem\b/.test(html || '')) {
-                html += plugins.renderSettings(id, ctx)
-                html += renderUnclaimedPackageSettings(id, ctx)
-            }
-            if (ctx.advanced.length) {
-                html += `<details class="adv"${prefs.get(`settings.advanced.${id}`, false) ? ' open' : ''}><summary>${tt('高级', 'Advanced')}<small>${tt(`${ctx.advanced.length} 项`, `${ctx.advanced.length} setting${ctx.advanced.length === 1 ? '' : 's'}`)}</small></summary>${ctx.advanced.join('')}</details>`
-            }
+            html = mergePageTail(id, ctx, await page.draw(ctx))
         } catch (error) {
             console.error(error)
             html = problem({ error: String((error && error.message) || error) }, { title: tt('页面渲染失败', 'Failed to render page'), retry: 'settings' })
@@ -390,6 +422,7 @@ export async function open(app, rawId, again = false) {
     const at = pane.contains(document.activeElement) ? document.activeElement : null
     const sign = at ? [at.dataset.act, at.dataset.arg, (at.closest('[data-name]') || {}).dataset?.name, at.id] : null
     const top = pane.scrollTop
+    pane.classList.toggle('is-split', Boolean(page && page.split && !/^\s*<div\b[^>]*\bst-problem\b/.test(html || '')))
     pane.innerHTML = head() + html
     pane.scrollTop = top
     wireSettings(pane, (name, v) => ctx.save(name, v), (name, told) => rulesDialog(ctx, name, told))
@@ -404,7 +437,12 @@ export async function open(app, rawId, again = false) {
     }
 }
 
-export function closeSettings(app) {
+export function closeSettings(app, { force = false } = {}) {
+    if (!force && editorDirty) {
+        guardSettingsUnsaved().then((ok) => { if (ok) closeSettings(app, { force: true }) })
+        return false
+    }
+    editorDirty = false
     const s = $('.pg-settings'), was = s.classList.contains('open')
     navSearch = ''
     app.section = null; s.classList.remove('open')
@@ -412,6 +450,7 @@ export function closeSettings(app) {
         const back = $('.pg-foot .set')
         if (back) back.focus()
     }
+    return true
 }
 
 export function syncIdentityChrome(app) {
@@ -429,10 +468,11 @@ export function syncIdentityChrome(app) {
     if (pillName) pillName.textContent = label
 }
 
-export function openFor(app, rawId, identityId) {
+export async function openFor(app, rawId, identityId, opts = null) {
+    if (editorDirty && !(await guardSettingsUnsaved())) return
     target = identityId && identityId !== app.identity.id ? identityId : null
     seen.clear()
-    return open(app, rawId)
+    return open(app, rawId, false, opts)
 }
 
 export function invalidateCache() { seen.clear(); fresh = new Set() }
@@ -450,7 +490,8 @@ export function actions(app) {
     })
     on('settings-close', () => closeSettings(app))
     on('settings-picker', (n) => openIdentityPicker(app, n))
-    on('settings-target', (n) => {
+    on('settings-target', async (n) => {
+        if (!(await guardSettingsUnsaved())) return
         target = n.dataset.arg === app.identity.id ? null : n.dataset.arg
         const nextPage = isIdentityPage(app.section) ? app.section : 'profile'
         return open(app, nextPage)

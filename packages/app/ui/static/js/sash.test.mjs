@@ -173,13 +173,15 @@ test('CSS & JS layout primitives enforce single source of truth across views', (
     assert.ok(appJs.includes("sashHtml('side')"))
     assert.equal(settingsJs.includes('back.style.transform'), false)
 
-    // Customizations split views (Skills, Rules, Memory, Behavior Tree) share the 'custom' sash & --w-custom variable.
-    const customJs = readFileSync(new URL('./customizations.js', import.meta.url), 'utf8')
+    // Split workbenches (Behavior Tree + Settings › Rules, Skills, Memory & Learning) share the 'custom' sash & --w-custom variable.
     assert.match(css, /\.cu-left\s*\{[^}]*width:\s*var\(--w-custom,\s*280px\)/)
-    const splitCount = (customJs.match(/class="cu-split"/g) || []).length
-    const sashCount = (customJs.match(/sashHtml\('custom'\)/g) || []).length
-    assert.equal(splitCount, 4)
-    assert.equal(sashCount, 4, 'every .cu-split tab must render the shared custom sash')
+    for (const rel of ['./customizations.js', './pages/rules.js', './pages/skills.js', './pages/learned.js']) {
+        const src = readFileSync(new URL(rel, import.meta.url), 'utf8')
+        const splitCount = (src.match(/class="cu-split(?:\s|")/g) || []).length
+        const sashCount = (src.match(/sashHtml\('custom'\)/g) || []).length
+        assert.equal(splitCount, 1, `${rel} must render one .cu-split workbench`)
+        assert.equal(sashCount, 1, `${rel} must render the shared custom sash`)
+    }
 })
 
 test('customizations split sash resizes --w-custom, persists layout.custom, and resets on double-click', () => {

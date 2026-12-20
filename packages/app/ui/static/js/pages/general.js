@@ -1,5 +1,5 @@
 // Settings › General (Global): appearance, language, chat preferences, notifications,
-// startup, web search, terminal editor, and global instruction-file discovery.
+// startup, web search, and terminal editor.
 import { tt } from '../i18n.js'
 
 export const identity = false
@@ -19,7 +19,6 @@ export async function draw(ctx) {
         + ctx.setting('agent.auto_resume')
         + ctx.setting('general.open_browser')
         + ctx.group(tt('终端对话', 'Terminal chat'), ['terminal.editor_mode'])
-        + ctx.group(tt('指令文件', 'Instruction files'), ['instructions.load', 'instructions.files', 'instructions.root_markers', 'instructions.max_bytes', 'instructions.exclude'])
 }
 
 export function wire() {}

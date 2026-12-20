@@ -51,8 +51,8 @@ test('core desktop UI files stay completely generic and wire SSOT cache invalida
         appJs.indexOf("if (section === 'general' && key === 'language') setLanguage(value)") < appJs.indexOf('plugins.notifySettingApplied(section, key, value)'),
         'setLanguage must apply before notifying plugins',
     )
-    assert.match(read('js/customizations.js'), /s\.surfaces\.includes\('app'\)/)
     const settingsJs = read('js/settings.js')
+    assert.match(settingsJs, /s\.surfaces\.includes\('app'\)/)
     assert.doesNotMatch(settingsJs, /declared_page/, 'settings.js must route solely on canonical spec.page SSOT')
     assert.match(settingsJs, /st-problem/, 'settings.js must not append unclaimed settings under a full-page problem state')
     const composerJs = read('js/composer.js')

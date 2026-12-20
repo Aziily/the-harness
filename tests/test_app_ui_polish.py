@@ -1063,8 +1063,11 @@ class AppUiPolishTests(TestCase):
         self.assertIn("ov-card", panel_js)
         self.assertNotIn('class="kv"', panel_js)  # redundant Workspace KV table removed from Overview
         self.assertNotIn("ctx-meter", panel_js)
-        self.assertIn("['memory', '记忆', 'Memory'", cust_js)
-        self.assertIn("guardUnsaved", cust_js)
+        settings_js = (static / "js" / "settings.js").read_text(encoding="utf-8")
+        learned_js = (static / "js" / "pages" / "learned.js").read_text(encoding="utf-8")
+        self.assertIn("data-mem-wb", learned_js)
+        self.assertIn("guardSettingsUnsaved", settings_js)
+        self.assertIn("cu-head bt-head", cust_js)
         self.assertIn("pc-views-sel", cal_js)
         self.assertIn("mention-pill", chat_js)
         self.assertNotIn('data-act="settings" data-arg="connectors"', chat_js)

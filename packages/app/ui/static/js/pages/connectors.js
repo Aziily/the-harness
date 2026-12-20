@@ -16,7 +16,7 @@ import { clearOfferedCache } from '../models.js'
 import { said as words } from '../names.js'
 import { botAccessPillHtml, openBotAccessMenu } from '../bot_access.js'
 
-export const identity = true
+export const identity = false
 let c = null
 let kinds = [] // the channel kinds the installed packages declare
 let accessIdentities = [] // per-bot access snapshots from /api/agent/access
@@ -40,53 +40,41 @@ const pairs = (text, cut) => Object.fromEntries(String(text).split(/\r?\n/).map(
 const STATE = { logged_in: ['已连接', 'connected', 'eff'], waiting_login: ['等待登录', 'waiting for login', 'prop'], starting: ['正在启动', 'starting', 'prop'], unavailable: ['用不了', 'unavailable', 'failed'] }
 const kindOf = (name) => kinds.find((k) => k.kind === name)
 
-export async function draw(ctx, { only = 'all', mcp: withMcp = true } = {}) {
-    c = ctx
-    const wantIdentity = only === 'all' || only === 'identity'
-    const wantGlobal = only === 'all' || only === 'global'
-    const [ch, mcp, acp, sources, listed, accessSnap] = await Promise.all([
-        wantIdentity ? ctx.get('/api/agent/channels', { identity: ctx.id }) : null,
-        wantGlobal && withMcp ? ctx.get('/api/app/mcp') : null,
-        wantGlobal ? ctx.get('/api/app/acp') : null,
-        wantIdentity ? ctx.get('/api/agent/skill_sources', { identity: ctx.id }) : null,
-        wantGlobal && withMcp ? ctx.get('/api/app/mcp_directory') : null,
-        wantGlobal && withMcp ? ctx.get('/api/agent/access') : null,
-    ])
-    if (listed) dir = listed
-    if (accessSnap && Array.isArray(accessSnap.identities)) accessIdentities = accessSnap.identities
+export function setConnectorsCtx(ctx) { c = ctx }
+export function openSourceAddDialog() { return sourceAdd() }
+
+function renderChannelsHtml(ctx, ch, { retired = false } = {}) {
     kinds = (ch && ch.kinds) || []
-    // ── channels ──
-    let channels
-    if (!ch) channels = problem(failed.get('/api/agent/channels'), { title: tt('无法加载渠道列表', 'Failed to load channels'), retry: 'settings' })
-    else {
-        const accounts = ch.channels || []
-        const pending = accounts.flatMap((a) => (a.pending || []).map((p) => ({ ...p, account: a.account, title: a.title || a.account })))
-        const broken = Object.entries(ch.problems || {})
-        channels = broken.map(([kind, why]) => row({ title: esc(kind), sub: esc(why), marks: mark(tt('清单解析失败', 'invalid manifest'), 'failed') })).join('')
-            + accounts.map((a) => {
-                const k = kindOf(a.kind) || {}, st = STATE[a.state] || [a.state, a.state, 'prop']
-                const entered = Object.keys(a.entered || {}).length
-                return row({ title: esc(a.title || a.account), sub: esc([(words(a.name || k.name) || a.kind) === (a.title || a.account) ? a.account : words(a.name || k.name) || a.kind, a.identity, entered ? tt(`已加入 ${entered} 个群组`, `in ${entered} group${entered === 1 ? '' : 's'}`) : '',
-                    k.owner ? (a.owner ? tt(`主人：${a.owner}`, `owner: ${a.owner}`) : tt('未绑定账号', 'owner not bound')) : '', a.problem].filter(Boolean).join(' · ')),
-                    marks: mark(tt(st[0], st[1]), st[2]),
-                    actions: act(tt('测试', 'Test'), 'channel-test', a.account) + (a.state !== 'logged_in' && k.login ? act(tt('登录…', 'Log in…'), 'channel-step', a.account, { more: 'data-step="login"' }) : '')
-                        + (k.groups && a.state === 'logged_in' ? act(tt('群…', 'Groups…'), 'channel-step', a.account, { more: 'data-step="groups"' }) : '')
-                        + (k.owner && !a.owner && a.state === 'logged_in' ? act(tt('绑定账号…', 'Bind owner…'), 'channel-step', a.account, { more: 'data-step="owner"' }) : '')
-                        + ((k.fields || []).length ? act(tt('设置…', 'Settings…'), 'channel-settings', a.account) : '') + act(tt('移除', 'Remove'), 'channel-remove', a.account, { danger: true }) })
-            }).join('')
-            + pending.map((p) => row({ title: `${esc(p.name || p.user || tt('有人', 'Someone'))} <span class="code">${esc(p.code)}</span>`, sub: esc(tt(`请求在“${p.title}”中私聊`, `requested to message in "${p.title}"`) + (p.expires ? ` · ${tt('到', 'until')} ${when(p.expires, { day: false })}` : '')),
-                marks: mark(tt('待批准', 'pending'), 'prop'), actions: act(tt('批准', 'Approve'), 'channel-pair', p.account, { more: `data-code="${esc(p.code)}"` }) })).join('')
-        if (!accounts.length && !broken.length) {
-            channels = kinds.length ? empty(tt('暂无已连接渠道', 'No channels connected'), '')
-                : empty(tt('尚未安装渠道扩展包', 'No channel packages installed'), '', `<div class="st-acts"><button type="button" class="b" data-act="${ctx.section === 'connectors' ? 'connectors-packages' : 'settings'}" data-arg="packages">${tt('去扩展包…', 'Go to Packages…')}</button></div>`)
-        }
-        if (kinds.length) channels += `<div class="btns"><button type="button" class="b" data-act="channel-add">${icon('plus', 14)}${tt('添加渠道…', 'Add a channel…')}</button></div>`
+    if (!ch) return problem(failed.get('/api/agent/channels'), { title: tt('无法加载渠道列表', 'Failed to load channels'), retry: 'settings' })
+    const accounts = ch.channels || []
+    const pending = accounts.flatMap((a) => (a.pending || []).map((p) => ({ ...p, account: a.account, title: a.title || a.account })))
+    const broken = Object.entries(ch.problems || {})
+    let channels = broken.map(([kind, why]) => row({ title: esc(kind), sub: esc(why), marks: mark(tt('清单解析失败', 'invalid manifest'), 'failed') })).join('')
+        + accounts.map((a) => {
+            const k = kindOf(a.kind) || {}, st = STATE[a.state] || [a.state, a.state, 'prop']
+            const entered = Object.keys(a.entered || {}).length
+            return row({ title: esc(a.title || a.account), sub: esc([(words(a.name || k.name) || a.kind) === (a.title || a.account) ? a.account : words(a.name || k.name) || a.kind, a.identity, entered ? tt(`已加入 ${entered} 个群组`, `in ${entered} group${entered === 1 ? '' : 's'}`) : '',
+                k.owner ? (a.owner ? tt(`主人：${a.owner}`, `owner: ${a.owner}`) : tt('未绑定账号', 'owner not bound')) : '', a.problem].filter(Boolean).join(' · ')),
+                marks: mark(tt(st[0], st[1]), st[2]),
+                actions: retired ? ''
+                    : act(tt('测试', 'Test'), 'channel-test', a.account) + (a.state !== 'logged_in' && k.login ? act(tt('登录…', 'Log in…'), 'channel-step', a.account, { more: 'data-step="login"' }) : '')
+                    + (k.groups && a.state === 'logged_in' ? act(tt('群…', 'Groups…'), 'channel-step', a.account, { more: 'data-step="groups"' }) : '')
+                    + (k.owner && !a.owner && a.state === 'logged_in' ? act(tt('绑定账号…', 'Bind owner…'), 'channel-step', a.account, { more: 'data-step="owner"' }) : '')
+                    + ((k.fields || []).length ? act(tt('设置…', 'Settings…'), 'channel-settings', a.account) : '') + act(tt('移除', 'Remove'), 'channel-remove', a.account, { danger: true }) })
+        }).join('')
+        + pending.map((p) => row({ title: `${esc(p.name || p.user || tt('有人', 'Someone'))} <span class="code">${esc(p.code)}</span>`, sub: esc(tt(`请求在“${p.title}”中私聊`, `requested to message in "${p.title}"`) + (p.expires ? ` · ${tt('到', 'until')} ${when(p.expires, { day: false })}` : '')),
+            marks: mark(tt('待批准', 'pending'), 'prop'), actions: retired ? '' : act(tt('批准', 'Approve'), 'channel-pair', p.account, { more: `data-code="${esc(p.code)}"` }) })).join('')
+    if (!accounts.length && !broken.length) {
+        channels = kinds.length ? empty(tt('暂无已连接渠道', 'No channels connected'), '')
+            : empty(tt('尚未安装渠道扩展包', 'No channel packages installed'), '', retired ? '' : `<div class="st-acts"><button type="button" class="b" data-act="settings-jump" data-arg="packages">${tt('去扩展包…', 'Go to Packages…')}</button></div>`)
     }
-    // ── MCP servers: one shared block across Settings and Customizations ──
-    const mcpHtml = wantGlobal && withMcp ? mcpBlock(mcp) : ''
-    // ── external agents ──
+    if (kinds.length && !retired) channels += `<div class="btns"><button type="button" class="b" data-act="channel-add">${icon('plus', 14)}${tt('添加渠道…', 'Add a channel…')}</button></div>`
+    return channels
+}
+
+function renderAcpHtml(acp) {
     const agents = (acp && acp.agents) || []
-    const acpHtml = !acp ? problem(failed.get('/api/app/acp'), { title: tt('无法加载外部代理', 'Failed to load external agents'), retry: 'settings' })
+    return !acp ? problem(failed.get('/api/app/acp'), { title: tt('无法加载外部代理', 'Failed to load external agents'), retry: 'settings' })
         : (agents.length ? agents.map((a) => {
             const ver = a.update_available && a.installed_version && a.version ? `${a.installed_version} → ${a.version}` : (a.installed_version || a.version || '')
             const canUpdate = a.state === 'connected' && a.source !== 'custom' && Boolean(a.installed_version || a.version)
@@ -100,7 +88,43 @@ export async function draw(ctx, { only = 'all', mcp: withMcp = true } = {}) {
         }).join('')
             : empty(tt('暂无外部代理', 'No external agents'), ''))
         + `<div class="btns"><button type="button" class="b" data-act="acp-add">${icon('plus', 14)}${tt('添加外部 agent…', 'Add an external agent…')}</button></div>`
-    // ── skill sources ──
+}
+
+export async function drawAcpSection(ctx) {
+    c = ctx
+    const acp = await ctx.get('/api/app/acp')
+    return `<div class="lg">${tt('外部 agent（ACP）', 'External agents (ACP)')}</div>${renderAcpHtml(acp)}`
+}
+
+export async function drawChannelsPage(ctx) {
+    c = ctx
+    const identRow = ((ctx.app && ctx.app.identities) || []).find((i) => i.id === ctx.id)
+    const retired = !!(identRow && identRow.moved)
+    const ch = await ctx.get('/api/agent/channels', { identity: ctx.id })
+    return `<div class="lg">${tt('渠道', 'Channels')}</div>${renderChannelsHtml(ctx, ch, { retired })}`
+}
+
+export async function draw(ctx, { only = 'mcp', mcp: withMcp = true } = {}) {
+    c = ctx
+    const wantIdentity = only === 'all' || only === 'identity'
+    const wantGlobal = only === 'all' || only === 'global'
+    const wantMcp = (only === 'mcp' || wantGlobal) && withMcp
+    const [ch, mcp, acp, sources, listed, accessSnap] = await Promise.all([
+        wantIdentity ? ctx.get('/api/agent/channels', { identity: ctx.id }) : null,
+        wantMcp ? ctx.get('/api/app/mcp') : null,
+        wantGlobal ? ctx.get('/api/app/acp') : null,
+        wantIdentity ? ctx.get('/api/agent/skill_sources', { identity: ctx.id }) : null,
+        wantMcp ? ctx.get('/api/app/mcp_directory') : null,
+        wantMcp ? ctx.get('/api/agent/access') : null,
+    ])
+    if (listed) dir = listed
+    if (accessSnap && Array.isArray(accessSnap.identities)) accessIdentities = accessSnap.identities
+    if (only === 'mcp') {
+        return `<div data-mcp-page>${mcpBlock(mcp)}</div>`
+    }
+    const channels = wantIdentity ? renderChannelsHtml(ctx, ch) : ''
+    const mcpHtml = wantMcp ? `<div data-mcp-page>${mcpBlock(mcp)}</div>` : ''
+    const acpHtml = wantGlobal ? renderAcpHtml(acp) : ''
     const list = (sources && sources.sources) || []
     const srcHtml = !sources ? problem(failed.get('/api/agent/skill_sources'), { title: tt('无法加载技能来源', 'Failed to load skill sources'), retry: 'settings' })
         : (list.length ? list.map((s) => row({ title: esc(s.from), sub: esc([{ path: tt('这台电脑上的文件夹', 'a folder on this computer'), git: tt('一个仓库', 'a repository'), url: tt('一个地址', 'an address') }[s.kind] || s.kind,
@@ -399,10 +423,9 @@ function mcpBlock(mcp) {
                 : empty(tt('暂无已安装的 MCP 服务', 'No MCP servers installed'), '', `<div class="st-acts"><button type="button" class="b" data-act="mcp-browse">${tt('浏览目录', 'Browse the directory')}</button></div>`)
     return `${head}${bar}<div data-mcp-list>${list}</div>`
 }
-// The MCP & Connectors page of Customizations: delegates directly to draw() so Settings and
-// Customizations share one canonical section order, heading placement, and directory behavior.
+// Global MCP settings entry point.
 export async function drawPage(ctx) {
-    return draw(ctx, { only: 'all' })
+    return draw(ctx, { only: 'mcp' })
 }
 // Search as it is typed: the list below the field is drawn again, the field keeps its focus.
 // Settings and Customizations can both hold the block (Settings over Customizations): what is
@@ -796,7 +819,7 @@ export function wire(ctx, pane) {
 }
 
 export function actions() {
-    on('connectors-packages', () => (c && c.app && c.app.openCustomizations ? c.app.openCustomizations('packages') : null))
+    on('connectors-packages', () => (c && c.app && c.app.openSettings ? c.app.openSettings('packages') : null))
     on('channel-add', () => connect(kinds.length === 1 ? { kind: kinds[0].kind } : {}))
     on('channel-step', async (n) => {
         const got = await get('/api/agent/channels', { identity: c.id })

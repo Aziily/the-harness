@@ -580,7 +580,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                            ("agent.stale_hours", "budget"), ("limits.max_steps", "safety"),
                            ("physical.level", "safety"), ("privacy.level", "safety"), ("agent.model", "profile"),
                            ("model.reasoning_effort", "model"), ("learning.mode", "learned"),
-                           ("packages.registry", "integrations"), ("agent.keep_days", "learned"), ("data.keep_days", "about"),
+                           ("packages.registry", "packages"), ("agent.keep_days", "learned"), ("data.keep_days", "about"),
                            ("workspace.workers", "safety")):
             self.assertEqual(tui_settings.page_of(name), page, name)
 

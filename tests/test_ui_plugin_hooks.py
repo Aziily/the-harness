@@ -345,7 +345,7 @@ class GenericUiPluginHooksTest(unittest.TestCase):
             self.assertEqual(reported, ["plugin boom"])
 
     def test_settings_ssot_validation_aliases_unfit_guard_and_option_label_fallback(self):
-        # 1. Alias resolution ("packages" -> "integrations") + plain-string dynamic options preserving static labels & default
+        # 1. Alias resolution ("integrations" -> "mcp") + plain-string dynamic options preserving static labels & default
         alias_pkg = self.tmp / "pkgs" / "demo-alias-ext"
         (alias_pkg / "demo_alias_ext").mkdir(parents=True)
         (alias_pkg / "demo_alias_ext" / "__init__.py").write_text("", encoding="utf-8")
@@ -356,7 +356,7 @@ class GenericUiPluginHooksTest(unittest.TestCase):
         )
         (alias_pkg / "settings.toml").write_text(
             "[alias_ext]\n"
-            'page = "packages"\n'
+            'page = "integrations"\n'
             "[alias_ext.mode]\n"
             'default = "auto"\n'
             'kind = "choice"\n'
@@ -397,7 +397,7 @@ class GenericUiPluginHooksTest(unittest.TestCase):
         desc = harness_settings.described()
         self.assertNotIn("unfit_ext", desc)
         mode_spec = desc["alias_ext"]["mode"]
-        self.assertEqual(mode_spec["page"], "integrations")
+        self.assertEqual(mode_spec["page"], "mcp")
         # Default 'auto' retained and static bilingual labels preserved for both 'auto' and 'alpha'
         self.assertEqual(mode_spec["choices"], ["auto", "alpha", "beta"])
         self.assertEqual(mode_spec["labels"]["auto"], {"en": "Automatic", "zh": "自动"})

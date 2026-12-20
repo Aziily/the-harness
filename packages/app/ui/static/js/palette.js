@@ -95,13 +95,14 @@ export function buildViewCommands({
     tt: t = tt,
     go = t('前往', 'Go to'),
     commonsTabs = [],
-    customizationsTabs = [],
     openCalendar,
     openCommons,
+    openTree,
     openCustomizations,
     openSettings,
     settingsKeys = '',
 }) {
+    const runTree = () => (openTree ? openTree() : openCustomizations ? openCustomizations('tree') : null)
     return [
         { title: t('日历', 'Calendar'), group: go, icon: 'calendar', also: 'calendar schedule 日历 日程', run: () => openCalendar() },
         { title: t('公共空间', 'Commons'), group: go, icon: 'chat', also: 'commons rooms spaces 公共空间 空间 房间', run: () => openCommons('commons') },
@@ -114,14 +115,7 @@ export function buildViewCommands({
                 also: `commons ${id} ${zh} ${en} 公共空间`,
                 run: () => openCommons(id),
             })),
-        { title: t('自定义', 'Customizations'), group: go, icon: 'sliders', also: 'customizations skills rules memory tree mcp packages 自定义 技能 规则 记忆 行为树 连接器 扩展包', run: () => openCustomizations() },
-        ...customizationsTabs.map(([id, zh, en, icName]) => ({
-            title: `${t('自定义', 'Customizations')} › ${t(zh, en)}`,
-            group: go,
-            icon: icName || 'sliders',
-            also: `customizations ${id} ${zh} ${en} 自定义`,
-            run: () => openCustomizations(id),
-        })),
+        { title: t('行为树', 'Behavior Tree'), group: go, icon: 'branch', also: 'behavior tree skill tree customizations 行为树 技能树 自定义', run: runTree },
         { title: t('设置', 'Settings'), group: go, icon: 'settings', keys: settingsKeys, run: () => openSettings() },
     ]
 }

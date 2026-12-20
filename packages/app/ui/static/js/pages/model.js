@@ -7,6 +7,7 @@ import { on, confirm, dialog, closeDialog, said, flash, row, mark, act, empty, p
 import { icon } from '../icons.js'
 import { modelDialog } from '../onboarding.js'
 import * as models from '../models.js'
+import { drawAcpSection } from './connectors.js'
 
 export const identity = false
 let c = null
@@ -75,10 +76,9 @@ export async function draw(ctx) {
         return row({ title: esc(meta.title), marks: agentMark(a), actions: '' })
     })
     const others = `<div class="lg">${tt('更多提供方', 'More providers')}</div>` + absent.join('')
-        + row({ title: tt('ACP 公开目录里的其它代理', 'Other agents in the ACP Registry'), sub: '', marks: '',
-            actions: act(tt('在自定义中管理…', 'Manage in Customizations…'), 'model-connectors', '') })
         + `<div class="btns"><button type="button" class="b" data-act="model-add">${icon('plus', 14)}${tt('添加提供方…', 'Add provider…')}</button></div>`
-    return main + saved + here + others
+    const acpSection = await drawAcpSection(ctx)
+    return main + saved + here + others + acpSection
 }
 
 async function applyDefaultModel(base, effort, statusNode, chosen) {
@@ -238,7 +238,6 @@ function openEffortsDialog(m) {
 }
 
 export function actions() {
-    on('model-connectors', () => c.app.openCustomizations('connectors'))
     on('model-more', (n) => models.more(n.dataset.arg, n.dataset.source, { then: () => c.reload() }))
     on('model-add', (n) => add({ provider: n.dataset.provider, model: n.dataset.model }))
     on('model-efforts', (n) => {

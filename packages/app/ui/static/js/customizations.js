@@ -1,20 +1,12 @@
-// First-class Customizations workspace (Antigravity agy-customizations + Cursor Rules/Memories separation):
-//   6 first-class tabs:
-//   - Skills: installed & learned skills, syntax-highlighted SKILL.md / .py preview, live search (zero focus loss)
-//   - Rules: two-pane editor for Global (AGENTS.md), Project (AGENTS.md / CLAUDE.md), and Persona files + unsaved guard
-//   - Memory: dedicated tab for long-term memory entries (search, + New Memory, edit/save, delete confirm, MEMORY.md preview)
-//   - Behavior Tree: two-pane Explorer (drag-and-drop, priority ordering, live search zero focus loss)
-//   - MCP & Connectors: real settings context wired to /api/app/settings & /api/agent/settings
-//   - Packages: real settings context wired to /api/app/settings & /api/agent/settings
-import { esc, tt, evidence, when, treeNodeLabel } from './i18n.js'
+// Dedicated Behavior Tree workspace (active Ghost Bot's reactive Git-backed skill tree).
+// Global capabilities (Rules, Skills, MCP, Packages) and per-bot Memory / Tools & Access / Channels
+// live in Settings (`settings.js`); legacy tab deep-links redirect cleanly to Settings.
+import { esc, tt, evidence, treeNodeLabel } from './i18n.js'
 import { get, post, failed } from './api.js'
-import { $, $$, on, loading, empty, problem, toast, said, confirm, dialog, closeDialog, mark, copy, selectTriggerHtml, wireSelect } from './ui.js'
+import { $, $$, ic, on, loading, empty, problem, toast, said, confirm, dialog, closeDialog, mark, copy, selectTriggerHtml, wireSelect } from './ui.js'
 import { icon } from './icons.js'
 import { prefs } from './prefs.js'
-import { pageHeader } from './page-header.js'
-import { settingRow, wireSettings } from './fields.js'
-import { rulesDialog } from './rules.js'
-import { ruleKey, collectRuleGroups } from './rules_logic.js'
+import { keysOf } from './keys.js'
 import { sashHtml } from './sash.js'
 import { downloadBlob } from './export.js'
 import { historyCommits, skillTreeSnapshot, skillTreePng } from './skill_tree_history.js'
@@ -49,25 +41,21 @@ import {
     renderSkillTreeSvg,
     wireSkillTreeViewport,
 } from './skill_tree.js'
-import * as connectors from './pages/connectors.js'
-import * as packages from './pages/packages.js'
-import { openPersonalityEditor } from './bot_wizard.js'
+export { formatSkillDiffHtml, skillMetaText } from './pages/skills.js'
 
 export const TABS = [
-    ['skills', '技能', 'Skills', 'command'],
-    ['rules', '规则', 'Rules', 'file'],
-    ['memory', '记忆', 'Memory', 'context'],
     ['tree', '行为树', 'Behavior Tree', 'branch'],
-    ['connectors', 'MCP 与连接器', 'MCP & Connectors', 'sliders'],
-    ['packages', '扩展包', 'Packages', 'folder'],
 ]
 
-let tab = prefs.get('customizations.tab', 'skills')
-let selectedRule = null // "scope:name"
-let selectedMemory = null // "scope:name"
-let memoryQuery = ''
-let selectedSkill = null
-let skillQuery = ''
+export const LEGACY_TAB_TO_SETTINGS = {
+    skills: 'skills',
+    rules: 'rules',
+    memory: 'learned',
+    connectors: 'mcp',
+    mcp: 'mcp',
+    packages: 'packages',
+}
+
 let selectedNode = null // node name in Behavior Tree
 let treeExpanded = new Set()
 let treeQuery = ''
@@ -123,734 +111,40 @@ let canvasExpandedCore = new Set() // Set<string> of planes with core nodes loca
 let treeDrawerOpen = false
 let addingNode = false
 let dragNode = null
-let editorDirty = false
 let simOpen = false
 let simResult = null
 let simDraft = { preset: 'owner', event: 'owner.message', place: 'main', addressed: true, facts: '' }
 
-function highlight(text, lang) {
-    if (window.hljs) {
-        try {
-            if (lang && window.hljs.getLanguage(lang)) return window.hljs.highlight(text, { language: lang, ignoreIllegals: true }).value
-            return window.hljs.highlightAuto(text).value
-        } catch { /* fallback */ }
-    }
-    return esc(text)
-}
-
-async function guardUnsaved() {
-    if (!editorDirty) return true
-    const leave = await confirm({
-        title: tt('放弃未保存的修改？', 'Discard unsaved changes?'),
-        text: tt('当前文件有尚未保存的编辑，切换后修改将会丢失。', 'Your edits in the current file have not been saved yet.'),
-        yes: tt('放弃修改', 'Discard'),
-        danger: true,
-    })
-    if (leave) editorDirty = false
-    return leave
-}
-
-async function makeSubCtx(app) {
-    const id = app.identity.id
-    const [coreRes, ownRes] = await Promise.all([
-        get('/api/app/settings'),
-        get('/api/agent/settings', { identity: id }),
-    ])
-    let core = coreRes || { values: app.values || {}, schema: app.schema || {} }
-    let own = ownRes || { values: {}, schema: {} }
-    const split = (name) => { const at = name.indexOf('.'); return [name.slice(0, at), name.slice(at + 1)] }
-    const spec = (name) => {
-        const [section, key] = split(name)
-        return (own.schema && own.schema[name]) || (core.schema[section] || {})[key] || {}
-    }
-    const mine = (name) => spec(name).scope === 'identity'
-    const value = (name) => {
-        const [section, key] = split(name)
-        if (mine(name) && own.values && name in own.values) return own.values[name]
-        const v = (core.values[section] || {})[key]
-        return v !== undefined ? v : spec(name).default
-    }
-    const c = {
-        app, section: tab, id, name: app.identity.name || id,
-        many: app.identities.length > 1, pane: $('.pg-custom .cu-body'),
-        get: (path, params) => get(path, params),
-        spec, value, core: () => core, own: () => own, advanced: [],
-        setting(name, options = {}) {
-            const s = spec(name)
-            if (s.shown === false) return ''
-            if (Array.isArray(s.surfaces) && s.surfaces.length && !s.surfaces.includes('app')) return ''
-            return settingRow({ name, spec: s, value: value(name), ...options })
-        },
-        group(title, names) {
-            const rows = names.map((name) => c.setting(name)).join('')
-            return rows ? `<div class="lg">${esc(title)}</div>${rows}` : ''
-        },
-        async save(name, v) {
-            const [section, key] = split(name)
-            const r = mine(name)
-                ? await post('/api/agent/settings', { identity: id, key: name, value: v })
-                : await post('/api/app/settings', { [section]: { [key]: v } })
-            if (!r.ok) return r
-            if (mine(name)) {
-                if (r.data && r.data.values) own = r.data
-            } else {
-                if (r.data && r.data.values) core = { ...core, values: r.data.values }
-                if (app.applied) app.applied(section, key, v)
-            }
-            return r
-        },
-        reload: () => render(app),
-    }
-    return c
+export function settingsTargetForTab(tab) {
+    const key = String(tab || '').trim().toLowerCase()
+    return LEGACY_TAB_TO_SETTINGS[key] || null
 }
 
 export async function open(app, nextTab = null, opts = {}) {
     if ((nextTab && nextTab !== 'tree') || (opts && opts.node)) clearOpModeState()
-    if (nextTab && TABS.some((t) => t[0] === nextTab)) {
-        tab = nextTab
-        prefs.set('customizations.tab', tab)
+    const mapped = settingsTargetForTab(nextTab)
+    if (mapped && app && app.openSettings) {
+        return app.openSettings(mapped, opts)
     }
-    if (opts && opts.rule) selectedRule = opts.rule
-    if (opts && opts.skill) selectedSkill = opts.skill
-    if (opts && opts.memory) selectedMemory = opts.memory
-    if (opts && opts.node) selectedNode = opts.node
-    editorDirty = false
+    if (opts && opts.node) {
+        selectedNode = opts.node
+        treeDrawerOpen = true
+    }
     return render(app)
 }
 
-export function formatSkillDiffHtml(text) {
-    return String(text || '').split(/\r?\n/).map((l) => {
-        const cls = l.startsWith('+') && !l.startsWith('+++') ? 'add' : l.startsWith('-') && !l.startsWith('---') ? 'del' : ''
-        return cls ? `<span class="${cls}">${esc(l)}</span>` : esc(l)
-    }).join('\n')
-}
-
-export function skillMetaText(app, s) {
-    if (!s) return ''
-    const parts = []
-    const src = s.source || {}
-    if (src.chat || src.from || src.source) {
-        const row = src.chat && Array.isArray(app && app.chats) ? app.chats.find((x) => x.chat === src.chat) : null
-        const where = src.chat
-            ? (row ? (row.kind === 'main' ? tt('主对话', 'Main conversation') : row.title) : (src.chat === 'main' ? tt('主对话', 'Main conversation') : src.chat))
-            : (src.from || src.source)
-        const origin = [
-            `${tt('来自', 'from')} ${where}`,
-            src.time ? when(src.time) : '',
-            src.expired ? tt('原始记录已过期', 'raw record expired') : '',
-        ].filter(Boolean).join(' · ')
-        if (origin) parts.push(origin)
-    }
-    if (s.success_rate !== null && s.success_rate !== undefined) {
-        parts.push(tt(`完成率 ${Math.round(s.success_rate * 100)}%`, `${Math.round(s.success_rate * 100)}% done`))
-    }
-    if (s.file) parts.push(s.file)
-    if (s.instructions_only) parts.push(tt('仅说明', 'instructions only'))
-    return parts.join(' · ')
+function headerBaseHtml() {
+    return `${ic('sidebar', tt('展开左栏', 'Show sidebar'), { act: 'side-toggle', keys: keysOf('sidebar'), cls: 'show-side' })}<h2>${tt('行为树', 'Behavior Tree')}</h2>`
 }
 
 export async function render(app) {
     const host = $('.pg-custom')
     if (!host) return
-    editorDirty = false
-    const tabs = TABS.map(([id, zh, en, icName]) => `<button type="button" role="tab" aria-selected="${tab === id}" class="${tab === id ? 'on' : ''}" data-cu-tab="${id}">${icon(icName, 14)}<span>${tt(zh, en)}</span></button>`).join('')
-    host.innerHTML = pageHeader(tt('自定义', 'Customizations'), { tabs, tabLabel: tt('自定义分类', 'Customization tabs') })
-        + `<div class="cu-body">${loading()}</div>`
-    host.querySelectorAll('[data-cu-tab]').forEach((b) => {
-        b.onclick = async () => {
-            if (b.dataset.cuTab === tab) return
-            if (!(await guardUnsaved())) return
-            if (tab === 'tree') clearOpModeState()
-            tab = b.dataset.cuTab
-            prefs.set('customizations.tab', tab)
-            render(app)
-        }
-    })
-    const body = host.querySelector('.cu-body')
-    if (tab === 'skills') await renderSkills(app, body)
-    else if (tab === 'rules') await renderRules(app, body)
-    else if (tab === 'memory') await renderMemory(app, body)
-    else if (tab === 'tree') await renderTree(app, body)
-    else if (tab === 'connectors') await renderConnectors(app, body)
-    else if (tab === 'packages') await renderPackages(app, body)
+    host.innerHTML = `<header class="cu-head bt-head">${headerBaseHtml()}</header><div class="cu-body">${loading()}</div>`
+    await renderTree(app, host)
 }
 
-// ── 1. Skills (local list & detail updates preserve search input focus!) ──
-async function renderSkills(app, body) {
-    const [got, sources] = await Promise.all([
-        get('/api/agent/learned', { identity: app.identity.id }),
-        get('/api/agent/skill_sources', { identity: app.identity.id }),
-    ])
-    if (!got) { body.innerHTML = problem(failed.get('/api/agent/learned'), { retry: 'customizations' }); return }
-    const allSkills = got.skills || []
-    app.skills = allSkills
-    const shared = (sources && sources.shared && sources.shared.length ? sources.shared : got.shared_libraries) || []
-    if (selectedSkill && !allSkills.some((s) => s.name === selectedSkill)) selectedSkill = null
-    if (!selectedSkill && allSkills.length) selectedSkill = allSkills[0].name
-
-    body.innerHTML = `<div class="cu-split">
-        <div class="cu-left">
-            <div class="cu-bar">
-                <input class="field" type="search" data-sk-q value="${esc(skillQuery)}" placeholder="${tt('搜索技能…', 'Search skills…')}">
-                <button type="button" class="b" data-sk-src>${icon('plus', 13)}${tt('来源', 'Source')}</button>
-            </div>
-            <div class="cu-list" data-sk-list></div>
-        </div>
-        ${sashHtml('custom')}
-        <div class="cu-right" data-sk-detail></div>
-    </div>`
-
-    const listEl = body.querySelector('[data-sk-list]')
-    const detailEl = body.querySelector('[data-sk-detail]')
-
-    const drawList = () => {
-        const q = skillQuery.trim().toLowerCase()
-        const filtered = q ? allSkills.filter((s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(q)) : allSkills
-        listEl.innerHTML = (filtered.length
-            ? filtered.map((s) => `<button type="button" class="cu-item${s.name === selectedSkill ? ' on' : ''}${s.archived ? ' dim' : ''}" data-sk-sel="${esc(s.name)}">
-                ${icon('command', 14)}<span class="cu-it-main"><b>${esc(s.name)}</b><small>${esc(s.description || '')}</small></span>
-                ${s.archived ? mark(tt('已归档', 'archived'), 'off') : s.waiting ? mark(tt('待批准', 'pending'), 'prop') : ''}
-            </button>`).join('')
-            : empty(q ? tt('没有匹配的技能', 'No matching skills') : tt('暂无技能', 'No skills yet'), ''))
-            + (shared.length ? `<div class="cu-sec">${tt('共享只读库', 'Shared libraries')}</div>` + shared.map((l) => {
-                const sub = [l.path || l.folder || '', l.entries !== undefined ? tt(`${l.entries} 项`, `${l.entries} entries`) : ''].filter(Boolean).join(' · ')
-                return `<div class="cu-item static">${icon('folder', 14)}<span class="cu-it-main"><b>${esc(l.name || l)}</b><small>${esc(sub)}</small></span></div>`
-            }).join('') : '')
-    }
-
-    const drawDetail = async () => {
-        const cur = allSkills.find((s) => s.name === selectedSkill) || null
-        if (!cur) {
-            detailEl.innerHTML = empty(tt('选择一个技能查看详情', 'Select a skill to inspect'), '')
-            return
-        }
-        detailEl.innerHTML = loading()
-        const files = await get('/api/app/skill', { identity: app.identity.id, name: cur.name })
-        if (selectedSkill !== cur.name) return
-        const e = evidence(cur.evidence)
-        const doc = files && (files.files || []).find((f) => f.name === 'SKILL.md')
-        const prog = files && (files.files || []).find((f) => f.name.endsWith('.py') && !f.name.startsWith('test'))
-        const meta = skillMetaText(app, cur)
-        const src = cur.source || {}
-        const statusMark = cur.archived ? mark(tt('已归档', 'archived'), 'off') : cur.waiting ? mark(tt('待批准', 'pending'), 'prop') : ''
-        detailEl.innerHTML = `<div class="cu-ins-head">
-            <div><h3>${esc(cur.name)}</h3>${cur.description ? `<p class="cu-sub">${esc(cur.description)}</p>` : ''}${meta ? `<p class="cu-sub">${esc(meta)}</p>` : ''}</div>
-            <div class="cu-ins-acts">
-                ${mark(e.text, e.cls)}${statusMark}
-                <span class="fv">${tt(`使用 ${cur.uses ?? 0} 次`, `${cur.uses ?? 0} uses`)}</span>
-                ${src.chat && !src.expired ? `<button type="button" class="b quiet" data-sk-chat="${esc(src.chat)}">${tt('打开来源对话', 'Open chat')}</button>` : ''}
-                ${cur.waiting ? `<button type="button" class="b" data-sk-act="approve" data-sk="${esc(cur.name)}">${tt('批准', 'Approve')}</button>` : ''}
-                ${cur.archived || cur.loaded === false
-                    ? `<button type="button" class="b" data-sk-act="restore" data-sk="${esc(cur.name)}">${tt('恢复', 'Restore')}</button>`
-                    : `<button type="button" class="b quiet" data-sk-act="undo" data-sk="${esc(cur.name)}">${tt('撤销上一版', 'Undo')}</button>`}
-                <button type="button" class="b quiet" data-sk-act="diff" data-sk="${esc(cur.name)}">${tt('差异', 'Diff')}</button>
-                <button type="button" class="b quiet danger" data-sk-act="delete" data-sk="${esc(cur.name)}">${tt('删除', 'Delete')}</button>
-            </div>
-        </div>`
-            + (doc ? `<div class="vt">SKILL.md</div><pre class="cu-code"><code class="hljs">${highlight(doc.text, 'markdown')}</code></pre>` : '')
-            + (prog ? `<div class="vt">${esc(prog.name)}</div><pre class="cu-code"><code class="hljs">${highlight(prog.text, 'python')}</code></pre>` : '')
-    }
-
-    const qIn = body.querySelector('[data-sk-q]')
-    if (qIn) qIn.oninput = () => { skillQuery = qIn.value; drawList() }
-    body.onclick = async (e) => {
-        const sel = e.target.closest('[data-sk-sel]')
-        if (sel) { selectedSkill = sel.dataset.skSel; drawList(); drawDetail(); return }
-        if (e.target.closest('[data-sk-src]')) { tab = 'connectors'; render(app); return }
-        const chatBtn = e.target.closest('[data-sk-chat]')
-        if (chatBtn) { if (app.openChat) await app.openChat(chatBtn.dataset.skChat); return }
-        const ab = e.target.closest('[data-sk-act]')
-        if (!ab) return
-        const actName = ab.dataset.skAct, name = ab.dataset.sk
-        if (actName === 'delete') {
-            if (!(await confirm({ title: tt(`删除技能 ${name}？`, `Delete skill ${name}?`), text: tt('该技能将不再加载。', 'This skill will no longer be loaded.'), yes: tt('删除', 'Delete'), danger: true }))) return
-        }
-        const r = await post('/api/agent/learned', { identity: app.identity.id, action: actName, name })
-        if (!r.ok) return said(r)
-        if (actName === 'diff') {
-            const txt = ((r.data.result || r.data).diff) || ''
-            const d = dialog(`<h5>${tt('差异', 'Diff')} · ${esc(name)}</h5>` + (txt ? `<pre class="logtail">${formatSkillDiffHtml(txt)}</pre>` : `<p class="say">${tt('暂无历史版本差异。', 'No previous version diff.')}</p>`) + `<div class="row"><button type="button" class="btn" data-default data-dismiss>${tt('关闭', 'Close')}</button></div>`)
-            d.classList.add('wide'); d.querySelector('[data-default]').onclick = closeDialog
-            return
-        }
-        if (actName === 'delete') selectedSkill = null
-        toast(tt('已更新', 'Updated'))
-        renderSkills(app, body)
-    }
-    drawList()
-    await drawDetail()
-}
-
-const chatScope = (app) => (
-    app.chatScope ? app.chatScope()
-        : (app.isDraft && app.isDraft() ? (app.draft && app.draft.place ? { place: app.draft.place } : {}) : { chat: app.chat })
-)
-
-// ── 2. Rules (Global / Registered Projects / Persona — Memory separated into its own tab) ──
-async function renderRules(app, body) {
-    const got = await get('/api/app/rules', { identity: app.identity.id, ...chatScope(app) })
-    if (!got) { body.innerHTML = problem(failed.get('/api/app/rules'), { retry: 'customizations' }); return }
-    const { groups, flat: files } = collectRuleGroups(got, {
-        includePersona: true,
-        labels: { global: tt('全局规则', 'Global'), project: tt('项目', 'Project'), persona: tt('身份人设', 'Persona') },
-    })
-    if (!selectedRule || !files.some((f) => ruleKey(f) === selectedRule || `${f.scope}:${f.name}` === selectedRule)) {
-        selectedRule = files[0] ? ruleKey(files[0]) : null
-    }
-    const cur = files.find((f) => ruleKey(f) === selectedRule || `${f.scope}:${f.name}` === selectedRule) || null
-    if (cur) selectedRule = ruleKey(cur)
-    editorDirty = false
-    body.innerHTML = `<div class="cu-split">
-        <div class="cu-left">
-            <div class="cu-list">
-                ${groups.map((g) => `<div class="cu-sec">${esc(g.label)}</div>` + g.items.map((f) => {
-                    const key = ruleKey(f)
-                    return `<button type="button" class="cu-item${key === selectedRule ? ' on' : ''}" data-rl-sel="${esc(key)}">
-                        ${icon('file', 14)}<span class="cu-it-main"><b>${esc(f.title || f.name)}</b><small>${f.exists ? tt('已存在', 'active') : tt('新建', 'new')}</small></span>
-                    </button>`
-                }).join('')).join('')}
-            </div>
-        </div>
-        ${sashHtml('custom')}
-        <div class="cu-right">
-            ${cur ? `<div class="cu-ins-head">
-                <div><h3>${esc(cur.title || cur.name)}</h3><p class="cu-sub">${esc(cur.path)}</p></div>
-                <div class="cu-ins-acts"><span class="cu-dirty" data-dirty hidden>${tt('未保存', 'Unsaved')}</span>${cur.scope === 'persona' && cur.name === 'SOUL.md' ? `<button type="button" class="b" data-rl-personality>${tt('性格设置…', 'Personality…')}</button>` : ''}<button type="button" class="b" data-rl-save>${tt('保存', 'Save')}</button></div>
-            </div>
-            <textarea class="cu-editor" data-rl-text spellcheck="false" placeholder="# ${esc(cur.name)}">${esc(cur.text || '')}</textarea>` : empty(tt('暂无规则文件', 'No rule files'))}
-        </div>
-    </div>`
-    const ta = body.querySelector('[data-rl-text]'), dirty = body.querySelector('[data-dirty]')
-    if (ta && dirty) ta.oninput = () => { editorDirty = ta.value !== (cur.text || ''); dirty.hidden = !editorDirty }
-    body.onclick = async (e) => {
-        const sel = e.target.closest('[data-rl-sel]')
-        if (sel) {
-            if (sel.dataset.rlSel === selectedRule) return
-            if (!(await guardUnsaved())) return
-            selectedRule = sel.dataset.rlSel
-            renderRules(app, body)
-            return
-        }
-        const personalityBtn = e.target.closest('[data-rl-personality]')
-        if (personalityBtn && cur && cur.scope === 'persona' && cur.name === 'SOUL.md') {
-            if (!(await guardUnsaved())) return
-            openPersonalityEditor(app, {
-                identityId: app.identity.id,
-                identityName: app.identity.name,
-                onSaved: async () => {
-                    if (app.reloadIdentities) await app.reloadIdentities()
-                    renderRules(app, body)
-                },
-            })
-            return
-        }
-        const save = e.target.closest('[data-rl-save]')
-        if (save && cur && ta) {
-            save.disabled = true
-            const payload = {
-                identity: app.identity.id,
-                ...chatScope(app),
-                ...(cur.place ? { place: cur.place } : {}),
-                scope: cur.scope,
-                file: cur.name,
-                text: ta.value,
-            }
-            const r = await post('/api/app/rules', payload)
-            save.disabled = false
-            if (!r.ok) return said(r)
-            cur.text = ta.value
-            cur.exists = true
-            editorDirty = false
-            if (dirty) dirty.hidden = true
-            const activeSub = body.querySelector(`[data-rl-sel="${CSS.escape ? CSS.escape(selectedRule) : selectedRule}"] small`)
-            if (activeSub) activeSub.textContent = tt('已存在', 'active')
-            toast(tt(`已保存 ${cur.title || cur.name}`, `Saved ${cur.title || cur.name}`))
-        }
-    }
-}
-
-// ── 3. Memory (scoped project/global/archive view with hot budget, search, + New, archive/restore, edit, delete) ──
-let memoryFilter = 'all'
-
-async function renderMemory(app, body) {
-    const got = await get('/api/app/rules', { identity: app.identity.id, ...chatScope(app) })
-    if (!got) { body.innerHTML = problem(failed.get('/api/app/rules'), { retry: 'customizations' }); return }
-    const placeId = got.place || null
-    const placeTitle = got.place_title || got.project || placeId || ''
-    const stats = got.memory_stats || {}
-    const memFiles = (got.files || []).filter((f) => f.scope === 'memory' || f.scope === 'memory_archive' || (f.scope === 'persona' && f.name === 'MEMORY.md'))
-    const keyOf = (f) => `${f.scope}:${f.name}`
-    const activeEntries = memFiles.filter((f) => f.scope === 'memory')
-    const archivedEntries = memFiles.filter((f) => f.scope === 'memory_archive')
-    const projectEntries = placeId ? activeEntries.filter((f) => f.mem_scope === 'project' && f.place === placeId) : []
-    const globalEntries = activeEntries.filter((f) => (f.mem_scope || 'private') === 'private')
-    const scopedEntries = activeEntries.filter((f) => f.mem_scope === 'scoped')
-    const chatEntries = activeEntries.filter((f) => f.mem_scope === 'chat')
-    const indexFile = memFiles.find((f) => f.name === 'MEMORY.md') || null
-
-    if (memoryFilter === 'project' && !placeId) memoryFilter = 'all'
-    if (memoryFilter === 'chat' && !chatEntries.length) memoryFilter = 'all'
-    if (!selectedMemory || !memFiles.some((f) => keyOf(f) === selectedMemory)) {
-        const first = projectEntries[0] || globalEntries[0] || scopedEntries[0] || chatEntries[0] || activeEntries[0] || archivedEntries[0] || indexFile
-        selectedMemory = first ? keyOf(first) : null
-    }
-
-    const fmtChars = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n || 0))
-    const budgetText = stats.hot_limit ? `${fmtChars(stats.hot_chars || 0)} / ${fmtChars(stats.hot_limit)}` : ''
-
-    const scopeLabel = (f) => {
-        if (f.scope === 'memory_archive') return tt('已归档', 'Archived')
-        if (f.mem_scope === 'project') {
-            if (placeId && f.place === placeId) return tt('当前项目', 'Project')
-            return f.place_title || f.place || tt('项目', 'Project')
-        }
-        if (f.mem_scope === 'scoped') return tt('按需挂载', 'Scoped')
-        if (f.mem_scope === 'chat') return tt('对话', 'Chat')
-        return tt('全局', 'Global')
-    }
-
-    const whyLabel = (f) => {
-        const why = f.why_loaded || ''
-        if (why === 'bt_on_demand') return tt('行为树按需挂载', 'BT on-demand')
-        if (why === 'unmounted_scoped') return tt('未挂载', 'Unmounted')
-        if (why === 'archived') return tt('已归档', 'Archived')
-        if (why === 'always_hot:project') return tt('常驻 · 项目', 'Always hot · Project')
-        if (why === 'always_hot:chat') return tt('常驻 · 对话', 'Always hot · Chat')
-        if (why === 'always_hot:global') return tt('常驻 · 全局', 'Always hot · Global')
-        return ''
-    }
-
-    const filterBtns = [
-        ...(placeId ? [['project', `${tt('项目', 'Project')} ${projectEntries.length}`]] : []),
-        ['global', `${tt('全局', 'Global')} ${globalEntries.length}`],
-        ['scoped', `${tt('按需', 'Scoped')} ${scopedEntries.length}`],
-        ...(chatEntries.length ? [['chat', `${tt('对话', 'Chat')} ${chatEntries.length}`]] : []),
-        ['archive', `${tt('归档', 'Archive')} ${archivedEntries.length}`],
-        ['all', `${tt('全部', 'All')}`],
-    ]
-
-    body.innerHTML = `<div class="cu-split">
-        <div class="cu-left">
-            <div class="cu-bar">
-                <input class="field" type="search" data-mem-q value="${esc(memoryQuery)}" placeholder="${tt('搜索记忆…', 'Search memory…')}">
-                <button type="button" class="b" data-mem-new>${icon('plus', 13)}${tt('新建', 'New')}</button>
-            </div>
-            <div class="cu-scope-bar">
-                <div class="cu-scope-pills">${filterBtns.map(([id, label]) =>
-                    `<button type="button" class="cu-scope-pill${memoryFilter === id ? ' on' : ''}" data-mem-filter="${id}">${esc(label)}</button>`
-                ).join('')}</div>
-                ${budgetText ? `<span class="cu-mem-budget" title="${tt('热记忆字符预算', 'Hot memory budget')}">${esc(budgetText)}</span>` : ''}
-            </div>
-            <div class="cu-list" data-mem-list></div>
-        </div>
-        ${sashHtml('custom')}
-        <div class="cu-right" data-mem-detail></div>
-    </div>`
-
-    const listEl = body.querySelector('[data-mem-list]')
-    const detailEl = body.querySelector('[data-mem-detail]')
-
-    const poolForFilter = () => {
-        if (memoryFilter === 'project') return projectEntries
-        if (memoryFilter === 'global') return globalEntries
-        if (memoryFilter === 'scoped') return scopedEntries
-        if (memoryFilter === 'chat') return chatEntries
-        if (memoryFilter === 'archive') return archivedEntries
-        return activeEntries
-    }
-
-    const drawList = () => {
-        const q = memoryQuery.trim().toLowerCase()
-        const pool = poolForFilter()
-        const filtered = q
-            ? pool.filter((f) => {
-                const nodes = (f.mounted_by || []).map((m) => `${m.node || ''} ${m.when || ''}`).join(' ')
-                return `${f.title || ''} ${f.name} ${f.place_title || ''} ${nodes} ${f.text || ''}`.toLowerCase().includes(q)
-            })
-            : pool
-        const idxHtml = (memoryFilter === 'all' && indexFile)
-            ? `<div class="cu-sec">${tt('索引', 'Index')}</div>`
-                + `<button type="button" class="cu-item${keyOf(indexFile) === selectedMemory ? ' on' : ''}" data-mem-sel="${esc(keyOf(indexFile))}">`
-                + `${icon('context', 14)}<span class="cu-it-main"><b>MEMORY.md</b><small>${esc(budgetText || tt('只读', 'Read-only'))}</small></span></button>`
-            : ''
-        const secLabel = memoryFilter === 'project'
-            ? `${placeTitle || tt('当前项目', 'Project')} (${filtered.length})`
-            : memoryFilter === 'global'
-                ? `${tt('全局', 'Global')} (${filtered.length})`
-                : memoryFilter === 'scoped'
-                    ? `${tt('按需挂载', 'Scoped')} (${filtered.length})`
-                    : memoryFilter === 'chat'
-                        ? `${tt('对话', 'Chat')} (${filtered.length})`
-                        : memoryFilter === 'archive'
-                            ? `${tt('已归档', 'Archived')} (${filtered.length})`
-                            : `${tt('记忆', 'Memory')} (${filtered.length})`
-        const entHtml = `<div class="cu-sec">${esc(secLabel)}</div>`
-            + (filtered.length
-                ? filtered.map((f) => {
-                    const mounts = Array.isArray(f.mounted_by) ? f.mounted_by : []
-                    const mountTag = mounts.length
-                        ? `BT:${mounts.map((m) => m.node).filter(Boolean).join(',')}`
-                        : (f.why_loaded === 'unmounted_scoped' ? tt('未挂载', 'Unmounted') : '')
-                    const meta = [scopeLabel(f), mountTag, f.visibility === 'private' ? tt('仅私密', 'Private') : '', f.name].filter(Boolean).join(' · ')
-                    return `<button type="button" class="cu-item${f.scope === 'memory_archive' ? ' dim' : ''}${keyOf(f) === selectedMemory ? ' on' : ''}" data-mem-sel="${esc(keyOf(f))}">`
-                        + `${icon('file', 14)}<span class="cu-it-main"><b>${esc(f.title || f.name)}</b><small>${esc(meta)}</small></span></button>`
-                }).join('')
-                : empty(q ? tt('没有匹配', 'No matches') : tt('暂无条目', 'Empty'), ''))
-        listEl.innerHTML = idxHtml + entHtml
-    }
-
-    const drawDetail = () => {
-        editorDirty = false
-        const cur = memFiles.find((f) => keyOf(f) === selectedMemory) || null
-        if (!cur) {
-            detailEl.innerHTML = empty(tt('未选择记忆', 'No memory selected'), '')
-            return
-        }
-        const ro = !!cur.readonly
-        const isArch = cur.scope === 'memory_archive'
-        const isMem = cur.scope === 'memory'
-        const curScopeVal = cur.mem_scope === 'project'
-            ? 'project'
-            : cur.mem_scope === 'scoped'
-                ? 'scoped'
-                : 'private'
-        const curVisVal = cur.visibility === 'private' ? 'private' : 'shared'
-        const scopeOpts = [
-            ...(placeId ? [{ value: 'project', label: tt('当前项目', 'Project') }] : []),
-            { value: 'private', label: tt('全局', 'Global') },
-            { value: 'scoped', label: tt('按需挂载', 'Scoped') },
-        ]
-        const curScopeOpt = scopeOpts.find((o) => o.value === curScopeVal) || scopeOpts[0]
-        const visOpts = [
-            { value: 'shared', label: tt('共享', 'Shared') },
-            { value: 'private', label: tt('仅私密', 'Private') },
-        ]
-        const curVisOpt = visOpts.find((o) => o.value === curVisVal) || visOpts[0]
-        const scopeSelect = (isMem && cur.mem_scope !== 'chat')
-            ? selectTriggerHtml({
-                cls: 'cu-scope-sel',
-                value: curScopeOpt.value,
-                label: curScopeOpt.label,
-                attrs: `data-mem-scope aria-label="${esc(tt('作用域', 'Scope'))}"`,
-            })
-            : ''
-        const visSelect = isMem
-            ? selectTriggerHtml({
-                cls: 'cu-scope-sel',
-                value: curVisOpt.value,
-                label: curVisOpt.label,
-                attrs: `data-mem-vis aria-label="${esc(tt('可见性', 'Visibility'))}"`,
-            })
-            : ''
-        const mounts = Array.isArray(cur.mounted_by) ? cur.mounted_by : []
-        const provWhy = whyLabel(cur)
-        const provHtml = (isMem || isArch) && (provWhy || mounts.length)
-            ? `<div class="cu-mem-prov" data-mem-prov>
-                ${provWhy ? `<span class="cu-prov-pill${cur.why_loaded === 'unmounted_scoped' ? ' warn' : ''}">${esc(provWhy)}</span>` : ''}
-                ${mounts.map((m) => `<span class="cu-prov-node${m.enabled === false ? ' dim' : ''}" title="${esc(m.when || '')}">${esc(m.node)}${m.when ? `<small>${esc(m.when)}</small>` : ''}${m.enabled === false ? `<em>${esc(tt('停用', 'off'))}</em>` : ''}</span>`).join('')}
-              </div>`
-            : ''
-        const subLine = [scopeLabel(cur), curVisVal === 'private' ? tt('仅私密', 'Private') : '', cur.archive_reason || '', cur.path].filter(Boolean).join(' · ')
-        detailEl.innerHTML = `<div class="cu-ins-head">
-            <div><h3>${esc(cur.title || cur.name)}</h3><p class="cu-sub">${esc(subLine)}</p></div>
-            <div class="cu-ins-acts">
-                ${ro ? '' : `<span class="cu-dirty" data-dirty hidden>${tt('未保存', 'Unsaved')}</span>`}
-                ${scopeSelect}
-                ${visSelect}
-                ${isMem ? `<button type="button" class="b quiet" data-mem-archive>${tt('归档', 'Archive')}</button>` : ''}
-                ${isArch ? `<button type="button" class="b" data-mem-restore>${tt('恢复', 'Restore')}</button>` : ''}
-                ${(isMem || isArch) ? `<button type="button" class="b quiet danger" data-mem-del>${tt('删除', 'Delete')}</button>` : ''}
-                ${ro ? '' : `<button type="button" class="b" data-mem-save>${tt('保存', 'Save')}</button>`}
-            </div>
-        </div>
-        ${provHtml}
-        <textarea class="cu-editor" data-mem-text spellcheck="false"${ro ? ' readonly' : ''} placeholder="${tt('输入记忆内容…', 'Memory content…')}">${esc(cur.text || '')}</textarea>`
-        const ta = detailEl.querySelector('[data-mem-text]'), dirty = detailEl.querySelector('[data-dirty]')
-        const scSel = detailEl.querySelector('[data-mem-scope]')
-        const visSel = detailEl.querySelector('[data-mem-vis]')
-        const syncDirty = () => {
-            if (!dirty) return
-            const textChanged = ta ? ta.value !== (cur.text || '') : false
-            const scopeChanged = scSel ? scSel.value !== curScopeVal : false
-            const visChanged = visSel ? visSel.value !== curVisVal : false
-            editorDirty = textChanged || scopeChanged || visChanged
-            dirty.hidden = !editorDirty
-        }
-        if (ta && !ro) ta.oninput = syncDirty
-        if (scSel) wireSelect(scSel, { options: scopeOpts, value: curScopeVal, align: 'end', onChange: syncDirty })
-        if (visSel) wireSelect(visSel, { options: visOpts, value: curVisVal, align: 'end', onChange: syncDirty })
-    }
-
-    const openNewMemoryDialog = () => {
-        const defaultScope = memoryFilter === 'scoped'
-            ? 'scoped'
-            : ((memoryFilter === 'global' || !placeId) ? 'private' : 'project')
-        const newScopeOpts = [
-            ...(placeId ? [{ value: 'project', label: `${tt('当前项目', 'Project')} · ${placeTitle}` }] : []),
-            { value: 'private', label: tt('全局', 'Global') },
-            { value: 'scoped', label: tt('按需挂载', 'Scoped') },
-        ]
-        const curNewScope = newScopeOpts.find((o) => o.value === defaultScope) || newScopeOpts[0]
-        const newVisOpts = [
-            { value: 'shared', label: tt('共享', 'Shared') },
-            { value: 'private', label: tt('仅私密', 'Private') },
-        ]
-        const scopeRow = `<label><span>${tt('作用域', 'Scope')}</span>${selectTriggerHtml({ cls: 'field', value: curNewScope.value, label: curNewScope.label, attrs: 'data-m-scope' })}</label>
-              <label><span>${tt('可见性', 'Visibility')}</span>${selectTriggerHtml({ cls: 'field', value: 'shared', label: newVisOpts[0].label, attrs: 'data-m-vis' })}</label>`
-        const d = dialog(`<h5>${tt('新建记忆', 'New Memory')}</h5>
-            <label><span>${tt('标题', 'Title')}</span><input class="field" data-m-title placeholder="${tt('例如：测试命令', 'e.g. Test command')}" autofocus></label>
-            ${scopeRow}
-            <label><span>${tt('文件名', 'Filename')}</span><input class="field" data-m-slug placeholder="test-command.md" spellcheck="false"></label>
-            <label><span>${tt('内容', 'Content')}</span><textarea class="field" data-m-body rows="5" placeholder="${tt('记忆正文…', 'Content…')}"></textarea></label>
-            <div class="row"><span class="res" role="status"></span><button type="button" class="btn quiet" data-no>${tt('取消', 'Cancel')}</button><button type="button" class="btn" data-default>${tt('创建', 'Create')}</button></div>`)
-        const titleIn = d.querySelector('[data-m-title]'), slugIn = d.querySelector('[data-m-slug]')
-        const bodyIn = d.querySelector('[data-m-body]'), scopeIn = d.querySelector('[data-m-scope]')
-        const visIn = d.querySelector('[data-m-vis]'), res = d.querySelector('.res')
-        if (scopeIn) wireSelect(scopeIn, { options: newScopeOpts, value: curNewScope.value })
-        if (visIn) wireSelect(visIn, { options: newVisOpts, value: 'shared' })
-        titleIn.oninput = () => {
-            if (slugIn.dataset.touched) return
-            const base = titleIn.value.trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/^-+|-+$/g, '')
-            slugIn.value = base ? `${base}.md` : ''
-        }
-        slugIn.oninput = () => { slugIn.dataset.touched = '1' }
-        d.querySelector('[data-no]').onclick = closeDialog
-        d.querySelector('[data-default]').onclick = async () => {
-            const titleVal = titleIn.value.trim()
-            let file = slugIn.value.trim().replace(/[\\/]/g, '')
-            if (!file) file = `note-${Date.now().toString(36)}.md`
-            if (!file.endsWith('.md')) file += '.md'
-            if (file.startsWith('.')) { res.innerHTML = `<span class="c-failed">✕ ${tt('文件名不能以点开头', 'Filename cannot start with a dot')}</span>`; return }
-            const content = bodyIn.value.trim()
-            const chosenScope = scopeIn ? scopeIn.value : 'private'
-            const chosenVis = visIn ? visIn.value : 'shared'
-            const keyVal = titleVal || file.replace(/\.md$/i, '')
-            const md = `---\nkey: ${JSON.stringify(keyVal)}\nscope: ${JSON.stringify(chosenScope)}\n`
-                + (chosenVis === 'private' ? `visibility: "private"\n` : '')
-                + (chosenScope === 'project' && placeId ? `place: ${JSON.stringify(placeId)}\n` : '')
-                + `---\n${content || keyVal}\n`
-            const r = await post('/api/app/rules', {
-                identity: app.identity.id, ...chatScope(app), scope: 'memory',
-                mem_scope: chosenScope, visibility: chosenVis,
-                ...(chosenScope === 'project' && placeId ? { place: placeId } : {}),
-                file, text: md,
-            })
-            if (!r.ok) { res.innerHTML = `<span class="c-failed">✕ ${esc(r.error)}</span>`; return }
-            closeDialog()
-            selectedMemory = `memory:${file}`
-            if (memoryFilter === 'archive') memoryFilter = chosenScope === 'project' ? 'project' : (chosenScope === 'scoped' ? 'scoped' : 'global')
-            toast(tt(`已创建 ${keyVal}`, `Created ${keyVal}`))
-            renderMemory(app, body)
-        }
-    }
-
-    const qIn = body.querySelector('[data-mem-q]')
-    if (qIn) qIn.oninput = () => { memoryQuery = qIn.value; drawList() }
-    body.onclick = async (e) => {
-        const flt = e.target.closest('[data-mem-filter]')
-        if (flt) {
-            if (flt.dataset.memFilter === memoryFilter) return
-            if (!(await guardUnsaved())) return
-            memoryFilter = flt.dataset.memFilter
-            body.querySelectorAll('[data-mem-filter]').forEach((b) => b.classList.toggle('on', b.dataset.memFilter === memoryFilter))
-            const pool = poolForFilter()
-            if (!pool.some((f) => keyOf(f) === selectedMemory)) {
-                selectedMemory = pool[0] ? keyOf(pool[0]) : (memoryFilter === 'all' && indexFile ? keyOf(indexFile) : null)
-            }
-            drawList()
-            drawDetail()
-            return
-        }
-        if (e.target.closest('[data-mem-new]')) {
-            if (!(await guardUnsaved())) return
-            openNewMemoryDialog()
-            return
-        }
-        const sel = e.target.closest('[data-mem-sel]')
-        if (sel) {
-            if (sel.dataset.memSel === selectedMemory) return
-            if (!(await guardUnsaved())) return
-            selectedMemory = sel.dataset.memSel
-            drawList()
-            drawDetail()
-            return
-        }
-        const arch = e.target.closest('[data-mem-archive]')
-        if (arch) {
-            const cur = memFiles.find((f) => keyOf(f) === selectedMemory)
-            if (!cur || cur.scope !== 'memory') return
-            arch.disabled = true
-            const r = await post('/api/app/rules', { identity: app.identity.id, ...chatScope(app), scope: 'memory', file: cur.name, action: 'archive' })
-            arch.disabled = false
-            if (!r.ok) return said(r)
-            selectedMemory = null
-            editorDirty = false
-            toast(tt(`已归档 ${cur.title || cur.name}`, `Archived ${cur.title || cur.name}`))
-            renderMemory(app, body)
-            return
-        }
-        const rest = e.target.closest('[data-mem-restore]')
-        if (rest) {
-            const cur = memFiles.find((f) => keyOf(f) === selectedMemory)
-            if (!cur || cur.scope !== 'memory_archive') return
-            rest.disabled = true
-            const r = await post('/api/app/rules', { identity: app.identity.id, ...chatScope(app), scope: 'memory_archive', file: cur.name, action: 'restore' })
-            rest.disabled = false
-            if (!r.ok) return said(r)
-            selectedMemory = `memory:${cur.name}`
-            memoryFilter = 'all'
-            editorDirty = false
-            toast(tt(`已恢复 ${cur.title || cur.name}`, `Restored ${cur.title || cur.name}`))
-            renderMemory(app, body)
-            return
-        }
-        const del = e.target.closest('[data-mem-del]')
-        if (del) {
-            const cur = memFiles.find((f) => keyOf(f) === selectedMemory)
-            if (!cur || (cur.scope !== 'memory' && cur.scope !== 'memory_archive')) return
-            if (!(await confirm({
-                title: tt(`删除“${cur.title || cur.name}”？`, `Delete "${cur.title || cur.name}"?`),
-                text: tt('此操作无法撤销。', 'This cannot be undone.'),
-                yes: tt('删除', 'Delete'),
-                danger: true,
-            }))) return
-            del.disabled = true
-            const r = await post('/api/app/rules', { identity: app.identity.id, ...chatScope(app), scope: cur.scope, file: cur.name, action: 'delete' })
-            del.disabled = false
-            if (!r.ok) return said(r)
-            selectedMemory = null
-            editorDirty = false
-            toast(tt(`已删除 ${cur.title || cur.name}`, `Deleted ${cur.title || cur.name}`))
-            renderMemory(app, body)
-            return
-        }
-        const save = e.target.closest('[data-mem-save]')
-        if (save) {
-            const cur = memFiles.find((f) => keyOf(f) === selectedMemory)
-            const ta = detailEl.querySelector('[data-mem-text]'), scSel = detailEl.querySelector('[data-mem-scope]')
-            const visSel = detailEl.querySelector('[data-mem-vis]')
-            if (!cur || !ta) return
-            const nextScope = scSel ? scSel.value : undefined
-            const nextVis = visSel ? visSel.value : undefined
-            save.disabled = true
-            const r = await post('/api/app/rules', {
-                identity: app.identity.id, ...chatScope(app), scope: 'memory', file: cur.name, text: ta.value,
-                ...(nextScope ? { mem_scope: nextScope, ...(nextScope === 'project' && placeId ? { place: placeId } : {}) } : {}),
-                ...(nextVis ? { visibility: nextVis } : {}),
-            })
-            save.disabled = false
-            if (!r.ok) return said(r)
-            editorDirty = false
-            toast(tt(`已保存 ${cur.title || cur.name}`, `Saved ${cur.title || cur.name}`))
-            renderMemory(app, body)
-            return
-        }
-    }
-    drawList()
-    drawDetail()
-}
-
-// ── 4. Behavior Tree (Two-Pane File Explorer — local filter update preserves search focus!) ──
+// ── Behavior Tree (Single-header Canvas + Outline Explorer + Inspector + History + Export) ──
 function flattenNodes(nodes, out = []) {
     for (const n of nodes || []) {
         out.push(n)
@@ -1225,7 +519,10 @@ async function renderTree(app, body) {
         get('/api/agent/tree', { identity: app.identity.id, all: 1 }),
         get('/api/agent/state', { identity: app.identity.id }).catch(() => null),
     ])
-    if (!got) { body.innerHTML = problem(failed.get('/api/agent/tree'), { retry: 'customizations' }); return }
+    if (!got) {
+        body.innerHTML = `<header class="cu-head bt-head">${headerBaseHtml()}</header><div class="cu-body">${problem(failed.get('/api/agent/tree'), { retry: 'tree' })}</div>`
+        return
+    }
     treeNodes = got.nodes || []
     simResult = null
     const git = got.git || null
@@ -1291,27 +588,28 @@ async function renderTree(app, body) {
         ...formatAgentStateChips(agentState),
     ].filter(Boolean)
 
-    body.innerHTML = `<div class="bt-shell${isCanvas ? ' mode-canvas' : ' mode-list'}">
-        <div class="bt-toolbar">
-            <div class="bt-view-sw" role="group" aria-label="${esc(tt('视图模式', 'View mode'))}">
-                <button type="button" class="${isCanvas ? 'on' : ''}" data-bt-view="canvas" aria-pressed="${isCanvas}">${icon('branch', 13)}<span>${tt('技能树', 'Tree')}</span></button>
-                <button type="button" class="${!isCanvas ? 'on' : ''}" data-bt-view="list" aria-pressed="${!isCanvas}">${icon('menu', 13)}<span>${tt('列表', 'List')}</span></button>
-            </div>
-            ${focusToggleHtml}
-            <input class="field bt-search" type="search" data-bt-q value="${esc(treeQuery)}" placeholder="${tt('搜索行为树节点…', 'Search tree…')}">
-            ${gitControls}
-            <div class="bt-tb-acts">
-                ${isCanvas && git?.available ? `<button type="button" class="b" data-bt-history-toggle aria-controls="bt-history" aria-expanded="false">${tt('历史', 'History')}</button>` : ''}
-                ${isCanvas && treeNodes.length ? `<div class="bt-export" role="group" aria-label="${tt('导出技能树', 'Export Skill Tree')}">
-                    <button type="button" class="b quiet" data-bt-export="svg" aria-label="${tt('导出 SVG', 'Export SVG')}">SVG</button>
-                    <button type="button" class="b quiet" data-bt-export="png" aria-label="${tt('导出 PNG', 'Export PNG')}">PNG</button>
-                </div>` : ''}
-                <button type="button" class="b${treeOpMode === 'share' ? ' pri' : ' quiet'}" data-bt-share aria-pressed="${treeOpMode === 'share'}">${icon('share', 12)}${tt('分享', 'Share')}</button>
-                <button type="button" class="b${treeOpMode === 'import' ? ' pri' : ' quiet'}" data-bt-import aria-pressed="${treeOpMode === 'import'}">${icon('merge', 12)}${tt('导入', 'Import')}</button>
-                <button type="button" class="b" data-bt-new>${icon('plus', 13)}${tt('新建', 'New')}</button>
-                <button type="button" class="b" data-bt-sim-toggle aria-pressed="${simOpen}">${tt('仿真', 'Simulate')}</button>
-            </div>
+    body.innerHTML = `<header class="cu-head bt-head">
+        ${headerBaseHtml()}
+        <div class="bt-view-sw" role="group" aria-label="${esc(tt('视图模式', 'View mode'))}">
+            <button type="button" class="${isCanvas ? 'on' : ''}" data-bt-view="canvas" aria-pressed="${isCanvas}">${icon('branch', 13)}<span>${tt('技能树', 'Tree')}</span></button>
+            <button type="button" class="${!isCanvas ? 'on' : ''}" data-bt-view="list" aria-pressed="${!isCanvas}">${icon('menu', 13)}<span>${tt('列表', 'List')}</span></button>
         </div>
+        ${focusToggleHtml}
+        <input class="field bt-search" type="search" data-bt-q value="${esc(treeQuery)}" placeholder="${tt('搜索行为树节点…', 'Search tree…')}">
+        ${gitControls}
+        <div class="bt-tb-acts">
+            ${isCanvas && git?.available ? `<button type="button" class="b" data-bt-history-toggle aria-controls="bt-history" aria-expanded="false">${tt('历史', 'History')}</button>` : ''}
+            ${isCanvas && treeNodes.length ? `<div class="bt-export" role="group" aria-label="${tt('导出技能树', 'Export Skill Tree')}">
+                <button type="button" class="b quiet" data-bt-export="svg" aria-label="${tt('导出 SVG', 'Export SVG')}">SVG</button>
+                <button type="button" class="b quiet" data-bt-export="png" aria-label="${tt('导出 PNG', 'Export PNG')}">PNG</button>
+            </div>` : ''}
+             <button type="button" class="b${treeOpMode === 'share' ? ' pri' : ' quiet'}" data-bt-share aria-pressed="${treeOpMode === 'share'}">${icon('share', 12)}${tt('分享', 'Share')}</button>
+             <button type="button" class="b${treeOpMode === 'import' ? ' pri' : ' quiet'}" data-bt-import aria-pressed="${treeOpMode === 'import'}">${icon('merge', 12)}${tt('导入', 'Import')}</button>
+            <button type="button" class="b" data-bt-new>${icon('plus', 13)}${tt('新建', 'New')}</button>
+            <button type="button" class="b" data-bt-sim-toggle aria-pressed="${simOpen}">${tt('仿真', 'Simulate')}</button>
+        </div>
+    </header>
+    <div class="cu-body"><div class="bt-shell${isCanvas ? ' mode-canvas' : ' mode-list'}">
         ${isCanvas && git?.available ? `<section class="bt-history" id="bt-history" aria-label="${tt('Git 历史', 'Git history')}" hidden>
             <div class="bt-history-log">
                 <div class="bt-history-status" role="status" data-bt-history-status></div>
@@ -1355,7 +653,7 @@ async function renderTree(app, body) {
                 <div data-bt-detail></div>
             </div>
         </div>
-    </div>`
+    </div></div>`
 
     const exp = body.querySelector('[data-bt-root]')
     const canvasHost = body.querySelector('[data-bt-canvas]')
@@ -2690,36 +1988,25 @@ async function renderTree(app, body) {
     else if (treeOpMode === 'share' && shareState.loading) runSharePreview()
 }
 
-// ── 5. MCP & Connectors (real settings context) ──
-async function renderConnectors(app, body) {
-    const ctx = await makeSubCtx(app)
-    body.innerHTML = `<div class="cu-page">${await connectors.drawPage(ctx)}</div>`
-    connectors.wire(ctx, body)
-    wireSettings(body, (name, v) => ctx.save(name, v), (name, told) => rulesDialog(ctx, name, told))
-}
-
-// ── 6. Packages (real settings context) ──
-async function renderPackages(app, body) {
-    const ctx = await makeSubCtx(app)
-    body.innerHTML = `<div class="cu-page">${await packages.draw(ctx)}</div>`
-    wireSettings(body, (name, v) => ctx.save(name, v), (name, told) => rulesDialog(ctx, name, told))
-    if (packages.wire && !body.querySelector('.st-problem')) packages.wire(ctx, body)
-}
-
 export function actions(app) {
-    connectors.actions(app)
-    packages.actions(app)
     on('customizations-jump', async (n) => {
-        const targetTab = (n && n.dataset && n.dataset.arg) || 'skills'
+        const targetTab = (n && n.dataset && n.dataset.arg) || 'tree'
         const targetId = (n && n.dataset && n.dataset.identity) || ''
         const opts = {}
         if (n && n.dataset && n.dataset.rule) opts.rule = n.dataset.rule
         if (n && n.dataset && n.dataset.skill) opts.skill = n.dataset.skill
+        if (n && n.dataset && n.dataset.node) opts.node = n.dataset.node
+        const mapped = settingsTargetForTab(targetTab)
+        if (mapped) {
+            if (targetId && app.openSettingsFor) return app.openSettingsFor(mapped, targetId, opts)
+            if (app.openSettings) return app.openSettings(mapped, opts)
+            return null
+        }
         if (targetId && app.identity && targetId !== app.identity.id) {
             const row = (app.identities || []).find((i) => i.id === targetId)
             if (row && row.moved) return
             if (app.switchIdentity) await app.switchIdentity(targetId)
         }
-        if (app.openCustomizations) return app.openCustomizations(targetTab, opts)
+        if (app.openCustomizations) return app.openCustomizations('tree', opts)
     })
 }

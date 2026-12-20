@@ -103,15 +103,19 @@ const customizations = await import('./customizations.js')
 const palette = await import('./palette.js')
 const settings = await import('./settings.js')
 
-test('commons.js and customizations.js export unified SSOT TABS catalogs and Commons header aligns with sidebar', () => {
+test('commons.js and customizations.js export unified SSOT TABS catalogs and sidebar aligns with Behavior Tree', () => {
     assert.deepEqual(commons.TABS, [
         ['commons', '房间', 'Rooms', 'chat'],
         ['showcase', '作品橱窗', 'Showcase', 'model'],
         ['feeds', '世界订阅', 'Feeds', 'browser'],
     ])
-    assert.deepEqual(customizations.TABS.map((t) => t[0]), [
-        'skills', 'rules', 'memory', 'tree', 'connectors', 'packages',
+    assert.deepEqual(customizations.TABS, [
+        ['tree', '行为树', 'Behavior Tree', 'branch'],
     ])
+
+    const sidebarSrc = read('js/sidebar.js')
+    assert.match(sidebarSrc, /data-act="tree"[^>]*>\$\{icon\('branch',\s*15\)\}<span>\$\{tt\('行为树',\s*'Behavior Tree'\)\}<\/span>/, 'Sidebar must show Behavior Tree with branch icon')
+    assert.doesNotMatch(sidebarSrc, /data-act="customizations"/, 'Sidebar must not keep legacy Customizations button')
     for (const tuple of customizations.TABS) {
         assert.equal(tuple.length, 4)
         assert.ok(tuple[1] && tuple[2] && tuple[3])
@@ -182,17 +186,16 @@ test('App README lists the current settings page titles and Commons tabs', async
     }
 })
 
-test('palette.buildViewCommands covers Calendar, Commons (+ sub-tabs), Customizations (+ all 6 sub-tabs), and Settings', () => {
+test('palette.buildViewCommands covers Calendar, Commons (+ sub-tabs), Behavior Tree, and Settings', () => {
     assert.equal(typeof palette.buildViewCommands, 'function', 'palette.js must export buildViewCommands')
     const calls = []
     const cmds = palette.buildViewCommands({
         tt: (_zh, en) => en,
         go: 'Go to',
         commonsTabs: commons.TABS,
-        customizationsTabs: customizations.TABS,
         openCalendar: () => calls.push(['calendar']),
         openCommons: (tab) => calls.push(['commons', tab]),
-        openCustomizations: (tab) => calls.push(['customizations', tab]),
+        openTree: () => calls.push(['tree']),
         openSettings: () => calls.push(['settings']),
         settingsKeys: '⌘,',
     })
@@ -202,27 +205,21 @@ test('palette.buildViewCommands covers Calendar, Commons (+ sub-tabs), Customiza
     assert.ok(byTitle.has('Commons'))
     assert.ok(byTitle.has('Commons › Showcase'))
     assert.ok(byTitle.has('Commons › Feeds'))
-    assert.ok(byTitle.has('Customizations'))
-    for (const [_id, _zh, en] of customizations.TABS) {
-        assert.ok(byTitle.has(`Customizations › ${en}`), `missing Customizations › ${en}`)
-    }
+    assert.ok(byTitle.has('Behavior Tree'))
+    assert.equal(byTitle.has('Customizations'), false)
     assert.ok(byTitle.has('Settings'))
     assert.equal(byTitle.get('Settings').keys, '⌘,')
 
     byTitle.get('Commons').run()
     byTitle.get('Commons › Showcase').run()
     byTitle.get('Commons › Feeds').run()
-    byTitle.get('Customizations').run()
-    byTitle.get('Customizations › Behavior Tree').run()
-    byTitle.get('Customizations › MCP & Connectors').run()
+    byTitle.get('Behavior Tree').run()
     byTitle.get('Settings').run()
     assert.deepEqual(calls, [
         ['commons', 'commons'],
         ['commons', 'showcase'],
         ['commons', 'feeds'],
-        ['customizations', undefined],
-        ['customizations', 'tree'],
-        ['customizations', 'connectors'],
+        ['tree'],
         ['settings'],
     ])
 
@@ -234,8 +231,8 @@ test('palette.buildViewCommands covers Calendar, Commons (+ sub-tabs), Customiza
         ['作品橱窗', 'Commons › Showcase'],
         ['feeds', 'Commons › Feeds'],
         ['世界订阅', 'Commons › Feeds'],
-        ['行为树', 'Customizations › Behavior Tree'],
-        ['mcp', 'Customizations › MCP & Connectors'],
+        ['行为树', 'Behavior Tree'],
+        ['tree', 'Behavior Tree'],
     ]) {
         palette.openPalette(cmds)
         const layer = appBody.children.find((c) => c.className === 'pal-layer')
@@ -251,7 +248,7 @@ test('palette.buildViewCommands covers Calendar, Commons (+ sub-tabs), Customiza
     const appSrc = read('js/app.js')
     assert.match(appSrc, /buildViewCommands\(/, 'app.js commands() must consume palette.buildViewCommands()')
     assert.match(appSrc, /commonsTabs:\s*commons\.TABS/, 'app.js must pass commons.TABS into buildViewCommands')
-    assert.match(appSrc, /customizationsTabs:\s*customizations\.TABS/, 'app.js must pass customizations.TABS into buildViewCommands')
+    assert.match(appSrc, /openTree:/, 'app.js must pass openTree into buildViewCommands')
 })
 
 test('settings.renderNav wraps scrollable sections inside .nav-scroll and narrow <700px CSS uses 2-row Grid with non-wrapping tabs', () => {
@@ -261,7 +258,7 @@ test('settings.renderNav wraps scrollable sections inside .nav-scroll and narrow
         identities: [{ id: 'default', name: 'Tester' }],
     }, 'budget')
 
-    assert.match(html, /^<div class="nt">[\s\S]*<div class="nav-search">[\s\S]*<div class="nav-scroll">[\s\S]*<div class="nav-grp">[\s\S]*data-arg="general"[\s\S]*class="id-pick-wrap"[\s\S]*data-arg="budget" class="on"[\s\S]*<\/div><div class="nf">/)
+    assert.match(html, /^<div class="nt">[\s\S]*<div class="nav-search">[\s\S]*<div class="nav-scroll">[\s\S]*<div class="nav-grp">[\s\S]*data-arg="general"[\s\S]*data-arg="rules"[\s\S]*data-arg="skills"[\s\S]*data-arg="mcp"[\s\S]*data-arg="packages"[\s\S]*class="id-pick-wrap"[\s\S]*data-arg="learned"[\s\S]*data-arg="budget" class="on"[\s\S]*<\/div><div class="nf">/)
 
     const css = read('app.css')
     assert.match(css, /\.pg-settings nav \.nav-scroll\s*\{[^}]*display:\s*flex;\s*flex-direction:\s*column;[^}]*overflow-y:\s*auto;/, 'desktop .nav-scroll must scroll vertically inside flex rail')

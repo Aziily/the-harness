@@ -967,6 +967,25 @@ button.sb:hover, button.sb[aria-expanded="true"] { color: var(--ar-fg); backgrou
 .pg-settings nav button.on { color: var(--ar-fg); background: var(--ar-raise); font-weight: 500; }
 .pg-settings .pane, .cu-page { flex: 1; min-width: 0; min-height: 0; padding: 24px 36px 40px; overflow-y: auto; overflow-x: hidden; }
 .pg-settings .pane > *, .cu-page > * { max-width: 980px; }
+.pg-settings .pane.is-split { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.pg-settings .pane.is-split > .lt { flex: none; padding: 14px 24px 10px; max-width: none; border-bottom: 1px solid var(--ar-line); }
+.pg-settings .pane.is-split > .st-policy-strip { flex: none; padding: 8px 24px 10px; max-width: none; border-bottom: 1px solid var(--ar-line); background: color-mix(in srgb, var(--ar-surface) 55%, var(--ar-bg)); }
+.pg-settings .pane.is-split > .st-policy-strip .sr { max-width: 980px; padding: 6px 0; }
+.pg-settings .pane.is-split > .st-policy-strip details.adv { max-width: 980px; margin-top: 4px; }
+.pg-settings .pane.is-split > .st-split-body { flex: 1; min-height: 0; max-width: none; overflow: hidden; }
+.pg-settings .pane.is-split > .st-load, .pg-settings .pane.is-split > .st-problem { padding: 24px; }
+
+/* Compact collapsible Skill Sources fold inside Global › Skills */
+.cu-src-fold { margin: 2px 2px 6px; border: 1px solid var(--ar-line); border-radius: var(--r-sm, 6px); background: var(--ar-bg); }
+.cu-src-fold > summary { padding: 6px 8px; font: 500 11.5px var(--ar-mono); color: var(--ar-muted); cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; }
+.cu-src-fold > summary::-webkit-details-marker { display: none; }
+.cu-src-fold > summary::after { content: '▸'; font-size: 10px; color: var(--ar-dim); }
+.cu-src-fold[open] > summary::after { content: '▾'; }
+.cu-src-row { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-top: 1px solid var(--ar-line); }
+.cu-src-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.cu-src-main b { font: 500 12px var(--ar-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cu-src-main small { font: 400 11px var(--ar-mono); color: var(--ar-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cu-src-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 
 /* Bidirectional per-bot access dropdown pill (MCP & Skills) */
 .ba-pill { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: var(--r-pill, 999px); border: 1px solid var(--ar-line); background: var(--ar-surface); color: var(--ar-fg); font: 500 11.5px var(--ar-body); white-space: nowrap; cursor: pointer; flex: none; }
@@ -1856,6 +1875,8 @@ body.proj-dragging .pg-proj .proj-acts { opacity: 0 !important; }
 .cu-prov-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--ar-line); background: var(--ar-surface); color: var(--ar-muted); font: 500 11px var(--ar-mono); white-space: nowrap; }
 .cu-prov-pill.warn { color: var(--ar-outcome-refused); border-color: color-mix(in srgb, var(--ar-outcome-refused) 35%, var(--ar-line)); }
 .cu-prov-node { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 22px; padding: 0 8px; border-radius: 5px; background: var(--ar-raise); color: var(--ar-fg); font: 500 11px var(--ar-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.cu-prov-node { cursor: pointer; }
+button.cu-prov-node:hover { color: var(--ar-accent); background: color-mix(in srgb, var(--ar-accent) 12%, var(--ar-raise)); }
 .cu-prov-node small { font-weight: 400; color: var(--ar-dim); overflow: hidden; text-overflow: ellipsis; }
 .cu-prov-node em { font-style: normal; color: var(--ar-dim); }
 .cu-prov-node.dim { opacity: .55; }
@@ -1925,6 +1946,15 @@ body.proj-dragging .pg-proj .proj-acts { opacity: 0 !important; }
 
 /* Upward Growing Skill Tree workspace (Customizations -> Behavior Tree) */
 .bt-shell { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.cu-head.bt-head { gap: 8px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.cu-head.bt-head::-webkit-scrollbar { display: none; }
+.cu-head.bt-head > * { flex-shrink: 0; }
+.cu-head.bt-head .bt-search { flex: 1 1 160px; min-width: 110px; max-width: 240px; }
+.cu-head.bt-head .bt-git-ctrl { flex: none; white-space: nowrap; }
+.cu-head.bt-head .bt-git-ctrl .fv { white-space: nowrap; flex: none; }
+.cu-head.bt-head .bt-tb-acts { flex: none; white-space: nowrap; }
+.cu-head.bt-head .bt-tb-acts .b { white-space: nowrap; flex: none; }
+.cu-head.bt-head [data-bt-sim-toggle][aria-pressed="true"] { color: var(--ar-accent); background: var(--ar-raise); }
 .bt-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 44px; padding: 6px 12px; border-bottom: 1px solid var(--ar-line); background: color-mix(in srgb, var(--ar-surface) 70%, var(--ar-bg)); flex: none; }
 .bt-view-sw { display: inline-flex; align-items: center; padding: 2px; border-radius: var(--r-sm, 6px); border: 1px solid var(--ar-line); background: var(--ar-bg); flex: none; }
 .bt-view-sw button { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 4px; font-size: 12px; color: var(--ar-muted); }
@@ -2679,6 +2709,11 @@ details.act[open] + .task-live { display: none; }
 	.pg-settings nav .id-pick .id-av { width: 18px; height: 18px; border-radius: 50%; }
 	.pg-settings nav .nav-scroll > button { height: 28px; padding: 0 10px; font-size: 12.5px; border-left: 0; border-bottom: 0; flex: none; }
 	.pg-settings .pane, .cu-page { padding: 14px 14px 40px; }
+	.pg-settings .pane.is-split { padding: 0; }
+	.pg-settings .pane.is-split > .lt { padding: 10px 14px 8px; }
+	.pg-settings .pane.is-split > .st-policy-strip { padding: 6px 14px 8px; }
+	.pg-settings .pane.is-split > .st-split-body { flex-direction: column; overflow-y: auto; }
+	.pg-settings .pane.is-split > .st-split-body > .cu-left { width: 100%; max-height: 42vh; border-right: 0; border-bottom: 1px solid var(--ar-line); }
 	.li .la { margin-left: 0; }
 	.dlg .note.fh, .dlg .presets { margin-left: 0; }
 	.dlg label:not(.check) { flex-wrap: wrap; gap: 4px 12px; } .dlg label:not(.check) .field { flex-basis: 100%; }

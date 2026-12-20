@@ -862,6 +862,7 @@ class SettingsTests(Driven):
 
         self.assertNotIn("Not Hermes's /learn", COMMANDS["learn"].note)
         self.assertIn("rules", COMMANDS)
+        self.assertIn("tree", COMMANDS)
         self.assertIn("access", COMMANDS)
         self.assertIn("customizations", COMMANDS)
 

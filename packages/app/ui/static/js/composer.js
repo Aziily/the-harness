@@ -137,10 +137,10 @@ function browseMenuItems(app) {
         })
     }
     items.push({
-        icon: 'sliders',
-        label: tt('自定义与插件', 'Customizations'),
-        sub: tt('在自定义中心管理技能、规则、行为树与 MCP', 'Manage skills, rules, and MCP in Customizations'),
-        run: () => app.openCustomizations && app.openCustomizations(),
+        icon: 'settings',
+        label: tt('技能与 MCP', 'Skills & MCP'),
+        sub: tt('设置', 'Settings'),
+        run: () => app.openSettings && app.openSettings('skills'),
     })
     return items
 }
@@ -229,14 +229,14 @@ function fallbackSlashCatalog(app) {
         { name: 'usage', aliases: ['cost'], kind: 'action', group: 'action', icon: 'sliders', description_zh: '查看用量与费用', description_en: 'Open usage and cost', keywords: 'usage cost 费用' },
         { name: 'status', kind: 'action', group: 'action', icon: 'overview', description_zh: '查看当前会话状态', description_en: 'Show session status', keywords: 'status 状态' },
         { name: 'memory', kind: 'action', group: 'action', icon: 'context', description_zh: '查看和编辑长期记忆', description_en: 'View and edit memory', keywords: 'memory 记忆' },
-        { name: 'rules', kind: 'action', group: 'action', icon: 'log', description_zh: '查看和编辑规则与人设', description_en: 'View and edit rules', keywords: 'rules 规则' },
+        { name: 'rules', kind: 'action', group: 'action', icon: 'log', description_zh: '查看和编辑规则', description_en: 'View and edit rules', keywords: 'rules 规则' },
         { name: 'skills', kind: 'action', group: 'action', icon: 'plugins', description_zh: '浏览与管理技能', description_en: 'Manage skills', keywords: 'skills 技能' },
         { name: 'mcp', kind: 'action', group: 'action', icon: 'plugins', description_zh: '管理 MCP 服务器', description_en: 'Manage MCP servers', keywords: 'mcp 服务' },
+        { name: 'tree', aliases: ['customizations'], kind: 'action', group: 'action', icon: 'branch', description_zh: '打开行为树', description_en: 'Open Behavior Tree', keywords: 'tree behavior customizations 行为树 自定义' },
         { name: 'calendar', kind: 'action', group: 'action', icon: 'calendar', description_zh: '打开日程与定时任务', description_en: 'Open calendar', keywords: 'calendar 日历' },
         { name: 'export', kind: 'action', group: 'action', icon: 'file', description_zh: '导出对话为 Markdown', description_en: 'Export chat as Markdown', keywords: 'export 导出' },
         { name: 'copy', kind: 'action', group: 'action', icon: 'copy', description_zh: '复制最新回复', description_en: 'Copy last reply', keywords: 'copy 复制' },
         { name: 'settings', aliases: ['config', 'permissions'], kind: 'action', group: 'action', icon: 'settings', description_zh: '打开设置与权限', description_en: 'Open settings', keywords: 'settings config 设置' },
-        { name: 'customizations', kind: 'action', group: 'action', icon: 'sliders', description_zh: '打开自定义中心', description_en: 'Open Customizations', keywords: 'customizations 自定义' },
         { name: 'help', kind: 'action', group: 'action', icon: 'keyboard', description_zh: '快捷键与命令帮助', description_en: 'Shortcuts and help', keywords: 'help 帮助' },
     ]
     for (const s of (app.skills || []).filter((x) => !x.archived)) {
@@ -326,10 +326,11 @@ async function runSlashAction(app, name, arg = '') {
     if (cmd === 'context') { app.openContext && app.openContext(); return true }
     if (cmd === 'usage' || cmd === 'cost' || cmd === 'stats') { app.openSettings && app.openSettings('usage'); return true }
     if (cmd === 'status') { app.showStatus && app.showStatus(); return true }
-    if (cmd === 'memory') { app.openCustomizations && app.openCustomizations('memory'); return true }
-    if (cmd === 'rules') { app.openCustomizations && app.openCustomizations('rules'); return true }
-    if (cmd === 'skills') { app.openCustomizations && app.openCustomizations('skills'); return true }
-    if (cmd === 'mcp') { app.openCustomizations && app.openCustomizations('connectors'); return true }
+    if (cmd === 'memory') { app.openSettings && app.openSettings('learned'); return true }
+    if (cmd === 'rules') { app.openSettings && app.openSettings('rules'); return true }
+    if (cmd === 'skills') { app.openSettings && app.openSettings('skills'); return true }
+    if (cmd === 'mcp') { app.openSettings && app.openSettings('mcp'); return true }
+    if (cmd === 'packages') { app.openSettings && app.openSettings('packages'); return true }
     if (cmd === 'calendar') { app.openCalendar && app.openCalendar(); return true }
     if (cmd === 'export') { app.exportChat && app.exportChat(); return true }
     if (cmd === 'copy') { app.copyLastReply && app.copyLastReply(); return true }
@@ -337,7 +338,7 @@ async function runSlashAction(app, name, arg = '') {
     if (cmd === 'settings' || cmd === 'config') { app.openSettings && app.openSettings('general'); return true }
     if (cmd === 'permissions') { app.openSettings && app.openSettings('permissions'); return true }
     if (cmd === 'access') { app.openSettings && app.openSettings('access'); return true }
-    if (cmd === 'customizations') { app.openCustomizations && app.openCustomizations(); return true }
+    if (cmd === 'tree' || cmd === 'customizations') { app.openCustomizations && app.openCustomizations('tree'); return true }
     if (cmd === 'help') { app.openHelp && app.openHelp(); return true }
     if (await plugins.runSlash(cmd, rest)) return true
     return false
@@ -518,7 +519,7 @@ async function loadScopedMention(app, scope, q, mySeq) {
             insert: `@rule:${f.scope}/${f.name} `,
             mono: true,
         }))
-        if (!rows.length) rows = [{ icon: 'log', label: tt('没有匹配的规则文件', 'No matching rule files'), sub: q || tt('可在自定义中创建规则', 'Create rules in Customizations'), hint: true }]
+        if (!rows.length) rows = [{ icon: 'log', label: tt('没有匹配的规则文件', 'No matching rule files'), sub: q || tt('可在设置 › 规则中创建', 'Create rules in Settings › Rules'), hint: true }]
     } else if (scope === 'memory') {
         const got = await get('/api/app/rules', { identity: app.identity.id, ...scopeParams })
         if (mySeq !== ac.seq) return
@@ -606,7 +607,7 @@ async function loadScopedMention(app, scope, q, mySeq) {
             insert: `@skill:${s.name} `,
             mono: true,
         }))
-        if (!rows.length) rows = [{ icon: 'plugins', label: tt('没有匹配的技能', 'No matching skills'), sub: q || tt('可在自定义中心安装或管理技能', 'Manage skills in Customizations'), hint: true }]
+        if (!rows.length) rows = [{ icon: 'plugins', label: tt('没有匹配的技能', 'No matching skills'), sub: q || tt('可在设置 › 技能中管理', 'Manage skills in Settings › Skills'), hint: true }]
     }
     ac.items = [backRow, ...rows]
     ac.index = firstSelectable(ac.items, true)

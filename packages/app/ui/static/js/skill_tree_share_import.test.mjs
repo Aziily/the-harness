@@ -191,7 +191,7 @@ test('renderSkillTreeSvg overlays alternating Share and Import impact states in-
 
 test('Behavior Tree runs Share and Import in-place, syncs Tree <-> List, and resets on identity switch', async () => {
     requests.length = 0
-    const body = hostEl.querySelector('.cu-body')
+    const body = hostEl
     const explorer = new MockEl()
     const canvasHost = new MockEl()
     const impactBar = new MockEl()
