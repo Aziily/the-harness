@@ -239,10 +239,11 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         self.assertEqual(st["oneshot_solidified"], 1)
 
     def test_02_causal_chain_credit_propagation_and_novelty_net_value(self) -> None:
-        """Valuable novel wake strengthens both target and causal precursor nodes/edges;
-        repeated solved deterministic triggers decay novelty; wasted wakes weaken precursors;
-        context_gap never penalizes wake or precursors; posture/silence nodes (`body_idle_settle`)
-        are never on the causal path, so they get neither credit nor blame."""
+        """Settlement is the only credit: r_k = y_k - c(lambda). A wake answered inside its window
+        (y_k = 1) strengthens the wake branch, its acting precursor and their edge; a wake with no
+        consequence (y_k = 0) costs exactly c(lambda) in (0, 1) and weakens both; a context_gap
+        verdict is booked without touching weights; a posture precursor gets neither credit nor
+        blame."""
         ident = state.create("causal-credit-bot")
         clock = _ManualClock()
         stub = _StubModel()
@@ -250,110 +251,63 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         life.start()
         life.paused = False
         self._closables.append(life)
+        world = life.world
+        world.clock = clock
+        maint = life.maintenance
+        no_model = {"blank_runner": lambda _req: ""}
 
         dyn = life.tree.dynamics
         w_target_0 = dyn.ensure_node("cognitive_world_probe", now=clock()).slow_weight
         w_pre_0 = dyn.ensure_node("world_digest_skill", now=clock()).slow_weight
         self.assertEqual(dyn.get_edge("world_digest_skill", "cognitive_world_probe"), 0.0)
+        trigger = {"kind": "world.rule.quality_stale", "place": "repo", "scope": "world", "data": {}}
 
-        # 1) First valuable novel solve with precursor chain and zero crowding
-        fb1 = life.maintenance._apply_wake_verdict_feedback(
-            verdict="valuable",
-            target_branch="cognitive_world_probe",
-            context_nodes=["ctx_a"],
-            now=clock(),
-            precursor_nodes=["world_digest_skill"],
-            trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
-            trigger_kind="world.rule.quality_stale",
-            crowding_cost=0.0,
-        )
-        self.assertTrue(fb1["is_novel"])
-        self.assertEqual(fb1["net_value"], 1.0)
+        def wake(precursors: list[str]) -> None:
+            maint.record_settled_episode(
+                branch="cognitive_world_probe", trigger_event=trigger, verbs=["life__commons"],
+                has_substantive_work=True, precursor_nodes=precursors,
+                world_version=world.version, wake_ts=clock(), now=clock(),
+            )
+
+        # 1) Answered inside the window: y_k = 1, positive reward, credit flows to the precursor.
+        wake(["world_digest_skill"])
+        world.record_room_activity("lounge", seq=1, sender="peer", members=["peer", ident.id],
+                                   message_id="m2", reply_to="m1", reply_to_actor=ident.id)
+        clock.advance(maint.SETTLEMENT_DELAY_S + 1.0)
+        (s1,) = maint.settle_due_wakes(**no_model)
+        self.assertEqual((s1["gain"], s1["coverable"], s1["y_k"]), (1, False, 1))
+        self.assertGreater(s1["net_reward"], 0.0)
         self.assertGreater(dyn.state_of("cognitive_world_probe").slow_weight, w_target_0)
         self.assertGreater(dyn.state_of("world_digest_skill").slow_weight, w_pre_0)
         self.assertGreater(dyn.get_edge("world_digest_skill", "cognitive_world_probe"), 0.0)
+        self.assertEqual(maint.settle_due_wakes(**no_model), [], "a wake settles once")
 
-        # 2) Repeat solve of identical deterministic signature decays novelty (2nd=0.25, 3rd=0.0)
-        fb2 = life.maintenance._apply_wake_verdict_feedback(
-            verdict="valuable",
-            target_branch="cognitive_world_probe",
-            context_nodes=[],
-            now=clock.advance(10.0),
-            precursor_nodes=["world_digest_skill"],
-            trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
-            trigger_kind="world.rule.quality_stale",
-            crowding_cost=0.0,
-        )
-        self.assertFalse(fb2["is_novel"])
-        self.assertAlmostEqual(fb2["net_value"], 0.25, places=4)
-
-        fb3 = life.maintenance._apply_wake_verdict_feedback(
-            verdict="valuable",
-            target_branch="cognitive_world_probe",
-            context_nodes=[],
-            now=clock.advance(10.0),
-            precursor_nodes=["world_digest_skill"],
-            trigger_signature="world.rule.quality_stale|repo|quality:repo|cognitive_world_probe",
-            trigger_kind="world.rule.quality_stale",
-            crowding_cost=0.1,
-        )
-        self.assertFalse(fb3["is_novel"])
-        self.assertLess(fb3["net_value"], 0.0)
-
-        # 3) Open social exchange stays novel even on repeated room interactions
-        fb_social = life.maintenance._apply_wake_verdict_feedback(
-            verdict="valuable",
-            target_branch="cognitive_world_probe",
-            context_nodes=[],
-            now=clock.advance(10.0),
-            precursor_nodes=["world_digest_skill"],
-            trigger_signature="commons.message|commons|lounge|cognitive_world_probe",
-            trigger_kind="commons.message",
-            crowding_cost=0.0,
-        )
-        self.assertTrue(fb_social["is_novel"])
-        self.assertEqual(fb_social["net_value"], 1.0)
-
-        # 4) Context gap must NOT penalize target or precursor weights
-        w_target_before_cg = dyn.state_of("cognitive_world_probe").slow_weight
-        w_pre_before_cg = dyn.state_of("world_digest_skill").slow_weight
-        fb_cg = life.maintenance._apply_wake_verdict_feedback(
-            verdict="context_gap",
-            target_branch="cognitive_world_probe",
-            context_nodes=["ctx_missing_rule"],
-            now=clock.advance(10.0),
-            precursor_nodes=["world_digest_skill"],
+        # 2) context_gap is bookkeeping only: no weight moves.
+        w_target_1 = dyn.state_of("cognitive_world_probe").slow_weight
+        w_pre_1 = dyn.state_of("world_digest_skill").slow_weight
+        fb_cg = maint._apply_wake_verdict_feedback(
+            verdict="context_gap", target_branch="cognitive_world_probe",
+            context_nodes=["ctx_missing_rule"], now=clock(), precursor_nodes=["world_digest_skill"],
         )
         self.assertFalse(fb_cg["dynamics_updated"])
-        self.assertEqual(dyn.state_of("cognitive_world_probe").slow_weight, w_target_before_cg)
-        self.assertEqual(dyn.state_of("world_digest_skill").slow_weight, w_pre_before_cg)
+        self.assertEqual(dyn.state_of("cognitive_world_probe").slow_weight, w_target_1)
+        self.assertEqual(dyn.state_of("world_digest_skill").slow_weight, w_pre_1)
 
-        # 5) Wasted wake weakens both target and precursor nodes + adds disturbance cost on world.idle
-        fb_waste = life.maintenance._apply_wake_verdict_feedback(
-            verdict="wasted",
-            target_branch="cognitive_world_probe",
-            context_nodes=[],
-            now=clock.advance(10.0),
-            precursor_nodes=["world_digest_skill"],
-            trigger_kind="world.idle",
-            crowding_cost=0.1,
-        )
-        self.assertLessEqual(fb_waste["net_value"], -1.3)
-        self.assertLess(dyn.state_of("cognitive_world_probe").slow_weight, w_target_before_cg)
-        self.assertLess(dyn.state_of("world_digest_skill").slow_weight, w_pre_before_cg)
+        # 3) No consequence by the deadline: r_k = -c(lambda) in (-1, 0), both nodes weaken.
+        wake(["world_digest_skill"])
+        clock.advance(maint.SETTLEMENT_DELAY_S + 1.0)
+        (s2,) = maint.settle_due_wakes(**no_model)
+        self.assertEqual((s2["gain"], s2["y_k"]), (0, 0))
+        self.assertLess(s2["net_reward"], 0.0)
+        self.assertGreater(s2["net_reward"], -1.0)
+        self.assertLess(dyn.state_of("cognitive_world_probe").slow_weight, w_target_1)
+        self.assertLess(dyn.state_of("world_digest_skill").slow_weight, w_pre_1)
 
-        # 6) A zero-cost posture precursor is not blamed by association (no "连坐").
+        # 4) A zero-cost posture precursor is not blamed by association.
         w_body = dyn.ensure_node("body_idle_settle", now=clock()).slow_weight
-        fb_body = life.maintenance._apply_wake_verdict_feedback(
-            verdict="wasted",
-            target_branch="cognitive_world_probe",
-            context_nodes=[],
-            now=clock.advance(10.0),
-            precursor_nodes=["body_idle_settle"],
-            trigger_kind="world.idle",
-            crowding_cost=0.0,
-        )
-        self.assertNotIn("body_idle_settle", fb_body.get("precursor_weights") or {})
+        wake(["body_idle_settle"])
+        clock.advance(maint.SETTLEMENT_DELAY_S + 1.0)
+        maint.settle_due_wakes(**no_model)
         self.assertEqual(dyn.state_of("body_idle_settle").slow_weight, w_body)
 
     def test_03_analytic_flip_clock_and_reachable_drive_triggers_body_and_world_probe(self) -> None:
@@ -571,6 +525,12 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
             has_substantive_work=True,
             ended_silently=False,
         )
+        # The wake's objective consequence: Bob's digest gets a reply inside the settlement window.
+        # Credit now comes only from settlement (r_k = y_k - c(lambda)), not from the verdict.
+        bob_msg = commons.post_message("lounge", "digest of the world-loop notes is up",
+                                       sender_id=ident_b.id, sender_name=ident_b.name)
+        commons.post_message("lounge", "thanks, reading it now", sender_id=ident_a.id,
+                             sender_name=ident_a.name, reply_to=bob_msg["id"])
         clock.advance(305.0)
         life_b.held.clear()
 
@@ -595,8 +555,12 @@ class TestAgentWorldClosedLoop(unittest.TestCase):
         with mock.patch("harness.sdk.first", return_value=_fake_acp_blank):
             life_b._tick()
 
-        self.assertEqual(len(blank_calls), 1)
-        self.assertIn("world_digest_skill", blank_calls[0]["prompt"], "Blank verdict prompt must see precursor chain")
+        # One settlement prompt (the wake has consequences), then one growth prompt.
+        self.assertEqual(len(blank_calls), 2)
+        self.assertIn("Settled wakes:", blank_calls[0]["prompt"])
+        self.assertIn("world_digest_skill", blank_calls[-1]["prompt"], "Blank verdict prompt must see precursor chain")
+        settled = life_b.maintenance._read_state_unlocked().get("settler", {}).get("settled") or []
+        self.assertEqual([r["y_k"] for r in settled], [1], "the reply makes this wake gain 1 and not coverable")
         self.assertGreater(
             life_b.tree.dynamics.state_of("world_digest_skill").slow_weight,
             1.0,

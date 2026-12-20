@@ -569,8 +569,7 @@ class TestOneShotSolidifyAndBlankMaintenance(unittest.TestCase):
             event={"kind": "evolution.maintain_settled", "scope": "internal", "place": "self", "data": {"task_prompt": "audit"}},
         )
         self.assertFalse(evo_ctx["has_cognitive_context"])
-        self.assertTrue(evo_ctx["blank_mode"])
-        self.assertEqual(evo_ctx["providers"], [])
+        self.assertEqual(evo_ctx["provider_blocks"], [], "no provider renders into a blank pass")
         self.assertEqual(evo_ctx["memory"], [])
         for canary in (soul_secret, user_secret, mem_secret, "PRIVATE_DM_CANARY_3301"):
             self.assertNotIn(canary, evo_ctx["full_rendered"])
@@ -615,7 +614,6 @@ class TestOneShotSolidifyAndBlankMaintenance(unittest.TestCase):
             def runner(req: dict) -> str:
                 seen_requests.append(req)
                 self.assertFalse(req["has_cognitive_context"])
-                self.assertTrue(req["blank_mode"])
                 for canary in (soul_secret, user_secret, mem_secret, "PRIVATE_DM_CANARY_3301"):
                     self.assertNotIn(canary, req["prompt"])
                     self.assertNotIn(canary, req["system_prompt"])
@@ -811,7 +809,6 @@ class TestOneShotSolidifyAndBlankMaintenance(unittest.TestCase):
         def blank_split_runner(req: dict) -> str:
             blank_reqs.append(req)
             self.assertFalse(req["has_cognitive_context"])
-            self.assertTrue(req["blank_mode"])
             self.assertNotIn(canary, req["prompt"])
             return json.dumps({
                 "discriminating_when": {"event": "ci.notice", "match": {"branch": "release"}}

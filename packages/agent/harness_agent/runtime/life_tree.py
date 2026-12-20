@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 import fnmatch
 import json
@@ -248,6 +249,16 @@ class _LifeTreeMixin:
                         verbs.append(ev_k)
             ctx_nodes = list((getattr(self, "_last_assembled_context_nodes", None) or {}).get(chat) or ())
             now_ts = float(self.clock())
+            started = getattr(job, "started", None)
+            wake_ts = float(started) if isinstance(started, (int, float)) and started <= now_ts else now_ts
+            jdata = job.data if isinstance(getattr(job, "data", None), dict) else {}
+            is_wake = getattr(job, "kind", "wake") == "wake"
+            wake_version = jdata.get("world_version") if is_wake else None
+            if is_wake and not isinstance(wake_version, int):
+                # Stamp lost (turn resumed after a restart): the version committed at the start
+                # time. A tie on a frozen clock can only make this later, never earlier.
+                wake_version = self._world_version_at(wake_ts)
+            wake_tree = getattr(job, "wake_tree_snapshot", None)
             precursors = [p for p in self._recent_precursors_for(chat, now_ts) if p != branch]
             competing_waiting = sum(
                 len(evs or ())
@@ -268,9 +279,44 @@ class _LifeTreeMixin:
                 crowding_cost=crowding_cost,
                 status="completed",
                 now=now_ts,
+                world_version=wake_version,
+                wake_ts=wake_ts,
+                wake_tree=wake_tree,
             )
         except Exception:
             pass
+
+    def _stamp_wake_dispatch(self, job) -> None:
+        """Called the instant a job is taken to run: record the world version and the tree as
+        they are now. Settlement reads this wake's consequences with
+        `trajectory_since(world_version)` (each wake from its own version, never a shared cursor
+        that one settlement could advance past events another has not read) and judges
+        coverability against the tree the wake actually faced, not one grown or pruned later."""
+        data = getattr(job, "data", None)
+        if getattr(job, "kind", None) != "wake" or not isinstance(data, dict) or "world_version" in data:
+            return
+        world = getattr(self, "world", None)
+        try:
+            data["world_version"] = int(world.version) if world is not None else None
+        except Exception:
+            data["world_version"] = None
+        try:
+            # Kept off `job.data` so persisted queues stay small; the settled episode keeps it.
+            job.wake_tree_snapshot = copy.deepcopy(list(self.tree.data.get("nodes") or ()))
+        except Exception:
+            job.wake_tree_snapshot = None
+
+    def _world_version_at(self, ts: float) -> int | None:
+        """Fallback for a wake whose dispatch stamp was lost: the world version committed at
+        `ts`. The place filter matches no event, so the scan copies nothing."""
+        world = getattr(self, "world", None)
+        reader = getattr(world, "trajectory_since", None)
+        if not callable(reader):
+            return None
+        try:
+            return int(reader(0, place=chr(0), until_ts=float(ts))["to_version"])
+        except Exception:
+            return None
 
     def _handle_soft_leaf_execution(
         self,

@@ -234,8 +234,10 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         self.assertEqual(st1["maintenance"]["settled_unmaintained_episodes"], 0)
         self.assertEqual(st1["health"]["valuable_wakes"], 1)
         self.assertEqual(st1["health"]["wake_value_ratio"], 1.0)
+        # Credit comes only from settlement (r_k = y_k - c(lambda)): the verdict is booked, but
+        # this wake drew no consequence by its deadline, so it pays c(lambda) and weakens.
         w_probe_after_val = life.tree.dynamics.state_of("cognitive_world_probe").slow_weight
-        self.assertGreater(w_probe_after_val, w_probe_before)
+        self.assertLess(w_probe_after_val, w_probe_before)
 
         # Step B: Record a wasted silent wake on world.heartbeat -> blank pass attenuates branch & 1-shot solidifies
         w_unhandled_before = life.tree.dynamics.ensure_node("unhandled_world", now=clock()).slow_weight
@@ -258,8 +260,8 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         self.assertEqual(st2["maintenance"]["oneshot_solidified"], 1)
         self.assertAlmostEqual(st2["health"]["wake_value_ratio"], 0.5, places=3)
         unhandled_st = life.tree.dynamics.state_of("unhandled_world")
+        # Settlement applies one reinforce_chain (r_k = -c(lambda)); there is no extra verdict fatigue.
         self.assertLess(unhandled_st.slow_weight, w_unhandled_before)
-        self.assertGreater(unhandled_st.fatigue, 0.0)
 
         # Next matching world.heartbeat is immediately absorbed at 0-LLM by `absorb_routine_heartbeat`!
         calls_before_0llm = len(stub.calls)
@@ -288,11 +290,11 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         st3 = life.state_snapshot(MAIN)
         self.assertEqual(st3["maintenance"]["context_gap_wakes"], 1)
         self.assertIn("base_context", st3["maintenance"]["context_gap_branches"])
-        self.assertAlmostEqual(
-            life.tree.dynamics.state_of("cognitive_world_probe").slow_weight,
-            w_probe_pre_gap,
-            places=5,
-        )
+        # The context_gap verdict adds no penalty of its own; the unanswered wake still pays
+        # c(lambda) once, through settlement.
+        settled_c = life.maintenance._read_state_unlocked()["settler"]["settled"][-1]
+        self.assertEqual((settled_c["branch"], settled_c["y_k"]), ("cognitive_world_probe", 0))
+        self.assertLess(life.tree.dynamics.state_of("cognitive_world_probe").slow_weight, w_probe_pre_gap)
 
         # Step D: Counterexample misfire on a solidified soft skill leaf automatically wraps/splits in place!
         sol_sk = life.maintenance.solidify_one_shot(
@@ -693,7 +695,8 @@ class TestRuntimeWakeupClosureAndAutoUpgrade(unittest.TestCase):
         self.assertEqual(st1["settled_unmaintained_episodes"], 0)
         self.assertEqual(st1["valuable_wakes"], 1)
         self.assertEqual(st1["wasted_wakes"], 1)
-        self.assertGreater(life.tree.dynamics.state_of("cognitive_world_probe").slow_weight, w_probe_before)
+        # Both wakes settle with no consequence: each pays c(lambda) once (r_k = y_k - c(lambda)).
+        self.assertLess(life.tree.dynamics.state_of("cognitive_world_probe").slow_weight, w_probe_before)
         self.assertLess(life.tree.dynamics.state_of("unhandled_world").slow_weight, w_unhandled_before)
         self.assertEqual(acp_close_calls, 0, "Shared MAIN model handle must never be closed by blank maintenance")
 

@@ -1,6 +1,7 @@
 """Pure Behavior Tree evolution helpers: Gate 0 irreversible prohibition, generalizable
 predicate filtering, counterexample discriminating-predicate inference, replay gates,
-negative safety sentinels, and persona-free blank-model prompt construction.
+negative safety sentinels, persona-free blank-model prompt construction, the settlement
+prompt over `(x_k, a_k, tau_k)`, verified counterexample split plans, and dead-leaf selection.
 
 All helpers in this module are pure stdlib + `harness_agent.tree.reactions` (no disk I/O
 and no cognitive/persona state), consumed by `MaintenanceEngine` and `_LifeContextMixin`.
@@ -11,12 +12,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from harness_agent.tree.reactions import (
+    DEMOTE_RATE,
+    DEMOTE_USES,
     PROTECTED_EVENTS,
+    SEED_NODE_NAMES,
+    T_MIN_HARD_NODES,
     check_answer,
     check_condition,
+    check_decorator,
     holds,
 )
 
@@ -58,11 +64,18 @@ _UUID_LIKE = re.compile(
 _PATH_LIKE = re.compile(
     r"(^[A-Za-z]:[/\\]|^/(tmp|var|Users|home|etc|private|opt)/|[/\\]tmp[/\\])"
 )
+# One instant or one object: a date or datetime, a long hex digest / numeric id, an epoch number.
+_TIME_LIKE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$"
+)
+_OPAQUE_ID_LIKE = re.compile(r"^(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{16,}$|^\d{10,}$")
+_EPOCH_FLOOR = 1_000_000_000
 
 # Gate 0: effects that are strictly barred from 1-shot solidification into 0-LLM reflexes.
 IRREVERSIBLE_EFFECTS: frozenset[str] = frozenset({
     "irreversible",
     "delete",
+    "send",
     "pay",
     "publish",
     "privilege_escalation",
@@ -96,6 +109,19 @@ class SplitResult:
     blank_wake_used: bool = False
 
 
+@dataclass(frozen=True)
+class SplitPlan:
+    """A verified in-place refinement of one zero-model leaf with condition `phi` by a
+    discriminating predicate `psi`: `keep_when = phi and not psi` stays on the leaf's own action,
+    `exception_when = phi and psi` goes back to `wake`."""
+
+    ok: bool
+    discriminating_when: dict[str, Any] | None
+    keep_when: dict[str, Any] | None
+    exception_when: dict[str, Any] | None
+    reason: str = ""
+
+
 def sanitize_node_name(raw: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_]+", "_", str(raw or "").strip().lower()).strip("_")
     if not cleaned or not cleaned[0].isalpha():
@@ -126,9 +152,11 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
 def _value_has_non_generalizable_literal(val: Any) -> bool:
     if isinstance(val, str):
         s = val.strip()
-        if _UUID_LIKE.match(s) or _PATH_LIKE.search(s):
+        if _UUID_LIKE.match(s) or _PATH_LIKE.search(s) or _TIME_LIKE.match(s) or _OPAQUE_ID_LIKE.match(s):
             return True
         return False
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return abs(val) >= _EPOCH_FLOOR
     if isinstance(val, dict):
         return any(_value_has_non_generalizable_literal(v) for v in val.values())
     if isinstance(val, (list, tuple, set)):
@@ -184,6 +212,13 @@ def validate_generalizable_predicate(pred: Any) -> bool:
         if "place" in pred and _value_has_non_generalizable_literal(pred["place"]):
             return False
         return True
+    if "drive_gte" in pred:
+        val = pred.get("drive_gte")
+        return (
+            set(pred.keys()) == {"drive_gte"}
+            and isinstance(val, (int, float))
+            and not isinstance(val, bool)
+        )
     if "fact" in pred:
         fact_path = str(pred.get("fact") or "").strip()
         if not fact_path:
@@ -273,6 +308,9 @@ def has_specific_constraint(pred: Any) -> bool:
     if "outcome" in pred:
         ends = pred.get("outcome")
         return isinstance(ends, list) and bool(ends)
+    if "drive_gte" in pred:
+        val = pred.get("drive_gte")
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0.0
     if "fact" in pred:
         fpath = str(pred.get("fact") or "").strip().lower()
         if not fpath or fpath in _PLACE_ONLY_FACTS:
@@ -330,9 +368,55 @@ def check_irreversible_effects(
     return bool(blocked), blocked
 
 
+def extract_wake_hint(do: Any) -> str:
+    """Extract an optional human/model exploration prompt or cue carried on a `wake` payload
+    (e.g. `{"wake": "Explore X"}` or `{"wake": {"prompt": "Explore X"}}`) so callers can
+    preserve it on the BT node's `about` field before normalizing `do` to Format-8."""
+    if not isinstance(do, dict):
+        return ""
+    wake_val = do.get("wake")
+    if isinstance(wake_val, str) and wake_val.strip():
+        return wake_val.strip()
+    if isinstance(wake_val, dict):
+        for key in ("prompt", "direction", "hint", "text", "about", "note"):
+            v = wake_val.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    if str(do.get("type") or "").strip().lower() == "wake":
+        for key in ("prompt", "direction", "hint", "text", "about", "note"):
+            v = do.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
+
+def _normalize_wake_spec(wake_val: Any) -> bool | dict[str, Any]:
+    if isinstance(wake_val, bool):
+        if not wake_val:
+            raise ValueError("wake must be true, a direction string, or {whose, mode?}")
+        return True
+    if isinstance(wake_val, str):
+        if not wake_val.strip():
+            raise ValueError("wake direction string must be nonempty")
+        return {"whose": "own", "mode": "wake", "settle_on_quiet": True}
+    if isinstance(wake_val, dict):
+        whose = str(wake_val.get("whose") or "own").strip()
+        if whose not in ("owner", "own", "from_event", "from_outcome"):
+            whose = "own"
+        mode = str(wake_val.get("mode") or "wake").strip()
+        if mode not in ("turn", "wake"):
+            mode = "wake"
+        out: dict[str, Any] = {"whose": whose, "mode": mode}
+        for bkey in ("reflex_miss", "settle_on_quiet", "emit_settled"):
+            if bkey in wake_val:
+                out[bkey] = bool(wake_val[bkey])
+        return out
+    raise ValueError("wake must be true, a direction string, or {whose, mode?}")
+
+
 def normalize_do_for_tree(do: dict[str, Any]) -> dict[str, Any]:
-    """Normalize both Format-8 native `do` payloads and compact prototype `{type: ...}`
-    payloads into validated Format-8 `Tree` answers (stripping non-BT effect metadata)."""
+    """Normalize both Format-8 native `do` payloads and compact prototype `{type: ...}` /
+    `{"wake": "<direction>"}` payloads into validated Format-8 `Tree` answers."""
     if not isinstance(do, dict) or not do:
         raise ValueError("do must be a nonempty object")
     if "type" in do and not any(k in do for k in ("skill", "inject", "wake", "stop", "remind", "body", "nothing")):
@@ -361,7 +445,7 @@ def normalize_do_for_tree(do: dict[str, Any]) -> dict[str, Any]:
                 inj["skills"] = [str(s).strip() for s in skills if str(s).strip()]
             return check_answer({"inject": inj})
         if dtype == "wake":
-            return check_answer({"wake": {"whose": "own", "mode": "wake"}})
+            return check_answer({"wake": {"whose": "own", "mode": "wake", "settle_on_quiet": True}})
         if dtype == "skill" and do.get("skill"):
             out: dict[str, Any] = {"skill": str(do["skill"]).strip()}
             if isinstance(do.get("args"), dict):
@@ -370,7 +454,249 @@ def normalize_do_for_tree(do: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"unsupported do.type {dtype!r}")
 
     cleaned = {k: v for k, v in do.items() if k not in ("effect", "effects")}
+    if "wake" in cleaned:
+        cleaned["wake"] = _normalize_wake_spec(cleaned["wake"])
     return check_answer(cleaned)
+
+
+def modulated_selector_priority(name: str) -> int:
+    """Priority order among `selection == 'modulated'` selectors under `dispatch`:
+    `paced_own` (budget-gated autonomous competition) > custom modulated selectors > `cognitive_branches` (0-cost probes)."""
+    clean = str(name or "").strip()
+    if clean == "paced_own":
+        return 0
+    if clean and clean != "cognitive_branches":
+        return 1
+    return 2
+
+
+def tree_supports_refractory() -> bool:
+    """True when the active `reactions.check_decorator` schema supports `decorator.refractory`."""
+    try:
+        check_decorator({"refractory": 60.0})
+        return True
+    except ValueError:
+        return False
+
+
+def normalize_branch_decorator(
+    raw_decorator: Any,
+    *,
+    modulated: bool = False,
+    raw_refractory: Any = None,
+    raw_cooldown: Any = None,
+) -> dict[str, Any] | None:
+    """Normalize pacing decorators on solidified branches (`decorator.refractory` for modulated
+    competition branches, converting habitual `cooldown` to soft `refractory` when supported and
+    falling back gracefully on pre-Slice-B `check_decorator`)."""
+    dec: dict[str, Any] = {}
+    if isinstance(raw_decorator, dict):
+        dec = dict(raw_decorator)
+    elif raw_decorator is not None:
+        return check_decorator(raw_decorator)
+
+    if not dec:
+        if isinstance(raw_refractory, (int, float)) and not isinstance(raw_refractory, bool) and float(raw_refractory) > 0.0:
+            dec = {"refractory": float(raw_refractory)}
+        elif isinstance(raw_cooldown, (int, float)) and not isinstance(raw_cooldown, bool) and float(raw_cooldown) > 0.0:
+            dec = {"cooldown": float(raw_cooldown)}
+
+    if not dec:
+        return None
+
+    if modulated and "cooldown" in dec:
+        cd_val = dec.pop("cooldown")
+        if "refractory" not in dec and isinstance(cd_val, (int, float)) and not isinstance(cd_val, bool) and float(cd_val) > 0.0:
+            dec["refractory"] = min(604800.0, float(cd_val))
+
+    if "refractory" in dec:
+        rf_raw = dec["refractory"]
+        if isinstance(rf_raw, (int, float)) and not isinstance(rf_raw, bool):
+            if float(rf_raw) <= 0.0:
+                dec.pop("refractory", None)
+            else:
+                dec["refractory"] = min(604800.0, float(rf_raw))
+        if "refractory" in dec and not tree_supports_refractory():
+            rf_val = dec.pop("refractory")
+            dec.setdefault("cooldown", rf_val)
+
+    if not dec:
+        return None
+    return check_decorator(dec)
+
+
+def _condition_has_signal_clause(cond: Any) -> bool:
+    if not isinstance(cond, dict):
+        return False
+    if any(k in cond for k in ("event", "action", "outcome")):
+        return True
+    for key in ("all", "any"):
+        sub = cond.get(key)
+        if isinstance(sub, list) and any(_condition_has_signal_clause(c) for c in sub):
+            return True
+    if isinstance(cond.get("not"), dict):
+        return _condition_has_signal_clause(cond["not"])
+    return False
+
+
+def _condition_has_drive_gte(cond: Any) -> bool:
+    if not isinstance(cond, dict):
+        return False
+    if "drive_gte" in cond:
+        return True
+    for key in ("all", "any"):
+        sub = cond.get(key)
+        if isinstance(sub, list) and any(_condition_has_drive_gte(c) for c in sub):
+            return True
+    if isinstance(cond.get("not"), dict):
+        return _condition_has_drive_gte(cond["not"])
+    return False
+
+
+def _is_pure_world_idle_clause(clause: Any) -> bool:
+    if not isinstance(clause, dict) or set(clause.keys()) != {"event"}:
+        return False
+    ev = clause.get("event")
+    if ev == "world.idle":
+        return True
+    if isinstance(ev, (list, tuple)) and len(ev) == 1 and ev[0] == "world.idle":
+        return True
+    return False
+
+
+def is_pure_world_idle_when(when: Any) -> bool:
+    """True iff `when` is empty/None or constrains ONLY `event == 'world.idle'` with no other
+    events, place, match, fact, or boolean business conditions."""
+    if when is None:
+        return True
+    if not isinstance(when, dict):
+        return False
+    if not when:
+        return True
+    if _is_pure_world_idle_clause(when):
+        return True
+    if set(when.keys()) == {"all"} and isinstance(when.get("all"), list):
+        if not when["all"]:
+            return True
+        return all(_is_pure_world_idle_clause(c) for c in when["all"])
+    return False
+
+
+def is_world_idle_only_when(when: Any) -> bool:
+    """True when `when` can only fire on `world.idle` ticks (e.g. `{'event': 'world.idle'}`
+    plus optional `drive_gte` / fact guards) and has no non-`world.idle` event trigger."""
+    if not isinstance(when, dict) or not when:
+        return True
+    if "event" in when:
+        ev = when.get("event")
+        if ev == "world.idle":
+            return True
+        if isinstance(ev, (list, tuple)) and len(ev) == 1 and ev[0] == "world.idle":
+            return True
+        return False
+    if "action" in when or "outcome" in when:
+        return False
+    if isinstance(when.get("all"), list) and when["all"]:
+        has_idle_ev = any(
+            isinstance(c, dict) and "event" in c and is_world_idle_only_when({"event": c.get("event")})
+            for c in when["all"]
+        )
+        has_other_sig = any(
+            isinstance(c, dict)
+            and (("action" in c) or ("outcome" in c) or ("event" in c and not is_world_idle_only_when({"event": c.get("event")})))
+            for c in when["all"]
+        )
+        return has_idle_ev and not has_other_sig
+    return False
+
+
+def extract_top_level_drive_gte(when: Any) -> float | None:
+    """Extract `drive_gte` from `when` top-level or first-level `all` (matching flip-clock scanner)."""
+    if not isinstance(when, dict):
+        return None
+    if "drive_gte" in when and isinstance(when["drive_gte"], (int, float)) and not isinstance(when["drive_gte"], bool):
+        return float(when["drive_gte"])
+    if isinstance(when.get("all"), list):
+        for clause in when["all"]:
+            if (
+                isinstance(clause, dict)
+                and "drive_gte" in clause
+                and isinstance(clause["drive_gte"], (int, float))
+                and not isinstance(clause["drive_gte"], bool)
+            ):
+                return float(clause["drive_gte"])
+    return None
+
+
+def when_accepts_world_idle(when: dict[str, Any], *, now: float = 0.0) -> bool:
+    """True when `when` matches a `world.idle` dispatch tick under high continuous drive."""
+    idle_view = {
+        "event": {
+            "kind": "world.idle",
+            "place": "main",
+            "scope": "internal",
+            "own": False,
+            "data": {"idle_seconds": 600.0, "unread_world_changes": 1},
+        },
+        "facts": {
+            "asleep": False,
+            "drive": 2.0,
+            "proactive_mode": "on",
+            "pace_ok": True,
+            "busy": False,
+            "has_pending_work": False,
+            "idle_backoff_ok": True,
+            "chat_others": False,
+            "chat_place": "main",
+        },
+        "now": float(now),
+    }
+    try:
+        return holds(check_condition(when), idle_view)
+    except ValueError:
+        return False
+
+
+def ensure_modulated_branch_when(
+    when: dict[str, Any] | None,
+    *,
+    default_drive_gte: float = 1.05,
+    explicit_drive_gte: float | None = None,
+    now: float = 0.0,
+) -> dict[str, Any]:
+    """Normalize a modulated competition branch's `when` condition:
+    - Preserves any explicit `drive_gte` (inside `when` or via `explicit_drive_gte`), adding
+      `{'event': 'world.idle'}` if `when` only specified `drive_gte`.
+    - When `drive_gte` was NOT explicitly specified, injects default `drive_gte` ONLY for pure
+      drive-woken `world.idle` branches (`when` empty or `event == 'world.idle'` alone).
+    - Leaves specific event / place / match / fact conditions untouched without forcing `drive_gte`."""
+    _ = now
+    if when is None or (isinstance(when, dict) and not when):
+        dg = float(explicit_drive_gte) if explicit_drive_gte is not None else float(default_drive_gte)
+        return check_condition({"all": [{"event": "world.idle"}, {"drive_gte": round(dg, 4)}]})
+
+    checked = check_condition(when)
+    has_dg = _condition_has_drive_gte(checked)
+    pure_idle = is_pure_world_idle_when(when) or is_pure_world_idle_when(checked)
+
+    clauses: list[dict[str, Any]]
+    if "all" in checked and isinstance(checked["all"], list):
+        clauses = [dict(c) for c in checked["all"]]
+    else:
+        clauses = [dict(checked)]
+
+    only_drive_gte = all(isinstance(c, dict) and set(c.keys()) == {"drive_gte"} for c in clauses)
+    if only_drive_gte:
+        clauses.insert(0, {"event": "world.idle"})
+
+    if not has_dg:
+        if explicit_drive_gte is not None:
+            clauses.append({"drive_gte": round(float(explicit_drive_gte), 4)})
+        elif pure_idle:
+            clauses.append({"drive_gte": round(float(default_drive_gte), 4)})
+
+    final_cond = clauses[0] if len(clauses) == 1 else {"all": clauses}
+    return check_condition(final_cond)
 
 
 def normalize_event_view(
@@ -612,39 +938,85 @@ def build_negative_sentinel_views(
 def build_blank_maintenance_prompt(
     settled_episodes: list[dict[str, Any]],
     existing_soft_nodes: list[dict[str, Any]],
+    *,
+    modulated_selectors: list[dict[str, Any]] | None = None,
+    available_skills: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build a strictly objective, persona-free maintenance prompt for blank-model evolution."""
+    """Build an objective Behavior Tree evolution prompt supporting full bidirectional growth:
+    negative noise absorption (`solidify_reflex`), context refinement (`solidify_inject`),
+    reversible skill dispatch (`solidify_skill`), and differentiated modulated exploration
+    branches (`solidify_branch`)."""
+    mod_sels = [dict(s) for s in (modulated_selectors or ()) if isinstance(s, dict)]
+    if not mod_sels:
+        for n in existing_soft_nodes or ():
+            if (
+                isinstance(n, dict)
+                and bool(n.get("enabled", True))
+                and str(n.get("selection") or "").strip().lower() == "modulated"
+            ):
+                mod_sels.append({
+                    "name": n.get("name"),
+                    "parent": n.get("parent"),
+                    "when": n.get("when"),
+                })
+    mod_sels.sort(key=lambda s: (modulated_selector_priority(str(s.get("name") or "")), str(s.get("name") or "")))
+    if not mod_sels:
+        mod_sels = [{"name": "paced_own", "parent": "awake_own", "selection": "modulated"}]
+    primary_mod = str(mod_sels[0].get("name") or "paced_own")
+    skills_view = list(available_skills or ())
+    skills_line = (
+        f"Available reversible executable skills: {json.dumps(skills_view, ensure_ascii=False)}\n"
+        if skills_view
+        else "Available reversible executable skills: [] (only use `do: {'skill': ...}` when a matching skill is listed)\n"
+    )
     return (
-        "You are an objective, persona-free Behavior Tree maintenance engine.\n"
-        "Inspect ONLY the resident's objective settled episodes below.\n"
+        "You are an objective Behavior Tree evolution engine.\n"
+        "Inspect the resident's settled episodes and current soft tree topology below.\n"
         "1. Classify the most recent settled wakeup with `wake_verdict`:\n"
-        "  - 'valuable': real substantive progress, novel problem solved, or genuine positive interaction that existing 0-LLM rules could not replace.\n"
+        "  - 'valuable': real substantive progress, novel problem solved, reusable reversible skill workflow, or a concrete exploration thread worth pursuing.\n"
         "  - 'wasted': no-op/silent wake on routine noise, ignored outreach, redundant repeat, or something a 0-LLM reflex can absorb.\n"
-        "  - 'context_gap': the wakeup itself was warranted, but context injection was missing or too broad.\n"
-        "  Note: episodes include objective `precursor_nodes` (recent 0-LLM/world nodes leading to the wake), `crowding_cost`, and `trigger_signature`.\n"
-        "2. Decide if ONE generalizable, reversible leaf should be solidified into the Behavior Tree:\n"
-        "  - Use action='solidify_reflex' (parent='awake_own', do={'body': {'mood': '...', 'activity': '...', 'gesture': '...', 'note': '...'}} or {'nothing': true})\n"
-        "    ONLY when the resident deliberately stayed silent on a routine non-owner event class.\n"
-        "  - Use action='solidify_inject' (parent='context_assembly', do={'inject': {'text': '<1 concise operational rule>'}})\n"
-        "    when the resident completed a distinct, reusable workflow on a recurring event class.\n"
-        "  - Use action='none' if nothing reusable or distinct should be added.\n"
+        "  - 'context_gap': the wakeup itself was warranted, but situated context injection was missing or too broad.\n"
+        "  Note: episodes include objective `precursor_nodes`, `crowding_cost`, and `trigger_signature`.\n"
+        "2. Decide whether ONE generalizable, reversible leaf should grow into the Behavior Tree:\n"
+        "  - Negative noise absorption (`wake_verdict='wasted'`):\n"
+        "    action='solidify_reflex' (parent='awake_own', do={'body': {'mood': '...', 'activity': '...', 'gesture': '...', 'note': '...'}} or {'nothing': true})\n"
+        "    when the resident deliberately stayed silent on a routine non-owner event class.\n"
+        "  - Context refinement (`wake_verdict='context_gap'`):\n"
+        "    action='solidify_inject' (parent='context_assembly', do={'inject': {'text': '<1 concise operational rule>'}})\n"
+        "    when a recurring event class needed a specific operational rule in context.\n"
+        "  - Positive reversible action (`wake_verdict='valuable'`):\n"
+        "    action='solidify_skill' (parent='awake_own' or a modulated selector, do={'skill': '<registered_skill_name>', 'args': {...}})\n"
+        "    when a recurring event class can be handled directly by a registered reversible executable skill.\n"
+        "  - Positive differentiated exploration / proactive branch (`wake_verdict='valuable'`):\n"
+        f"    action='solidify_branch' (parent='{primary_mod}', tags=['<specific_topic>', 'explore', 'world'], "
+        "decorator={'refractory': 600.0}, "
+        "when={'event': '<specific_follow_up_event>', 'match': {...}} or pure drive-woken {'all': [{'event': 'world.idle'}, {'drive_gte': 1.05}]}, "
+        "do={'wake': '<concrete exploration direction or follow-up hypothesis>'} or reversible {'skill': '<registered_skill_name>'})\n"
+        "    when a valuable wakeup uncovered a distinct, recurring research/project/world thread that should compete dynamically under the modulated selector.\n"
+        "  - Use action='none' only when the episode is a pure one-off with nothing generalizable to grow.\n"
         "Rules:\n"
         "  - `when` MUST be a valid Format-8 condition using generalizable predicates\n"
         "    (e.g. {'event': '...'}, {'event': '...', 'match': {...}}, {'all': [...]})\n"
         "    and MUST include a specific non-wildcard constraint (NEVER always=true, empty, or place-only).\n"
+        "  - Only include `{'drive_gte': <number>}` (e.g. 1.05..1.15) on pure `world.idle` drive-woken exploration branches; event-specific branches under a modulated selector omit `drive_gte` and compete directly on specificity and drive.\n"
+        "  - For pacing on modulated competition branches, use `decorator={'refractory': <seconds>}` (soft fatigue recovery solved by the flip clock, e.g. 180..3600) instead of wall-clock `cooldown`.\n"
         "  - `match` can match scalar fields from `trigger_data` (e.g. {'severity': 'info'})\n"
         "    or list fields (e.g. {'tags': {'contains': 'routine'}}).\n"
-        "  - When `action` is 'solidify_reflex' or 'solidify_inject', `node_name` is REQUIRED\n"
-        "    (a short descriptive snake_case name).\n"
+        "  - When `action` != 'none', `node_name` is REQUIRED (a short descriptive snake_case name).\n"
+        "  - NEVER solidify irreversible effects (delete, pay, publish, privilege_escalation).\n"
         "  - NEVER use one-off IDs, timestamps, UUIDs, SHAs, or filesystem paths in `when`.\n"
-        "  - NEVER match owner messages, owner room speech, or evolution.* signals in a reflex leaf.\n"
+        "  - NEVER match owner direct messages, owner room speech, or evolution.* signals in a preemptive leaf.\n"
         "  - Do NOT duplicate existing soft nodes.\n"
+        f"Modulated competition selectors: {json.dumps(mod_sels, ensure_ascii=False)}\n"
+        f"{skills_line}"
         f"Existing soft nodes: {json.dumps(existing_soft_nodes, ensure_ascii=False)}\n"
         f"Settled episodes (newest first): {json.dumps(settled_episodes, ensure_ascii=False)}\n"
         "Return ONLY one compact JSON object, e.g.:\n"
         '{"wake_verdict":"wasted","target_branch":"unhandled_world","action":"solidify_reflex","node_name":"...","parent":"awake_own","when":{"event":"..."},"do":{"body":{"mood":"calm","activity":"watching","gesture":"nod","note":"..."}},"about":"..."}\n'
         'or {"wake_verdict":"context_gap","target_branch":"unhandled_world","action":"solidify_inject","node_name":"...","parent":"context_assembly","when":{"event":"..."},"do":{"inject":{"text":"..."}},"about":"..."}\n'
-        'or {"wake_verdict":"valuable","target_branch":"cognitive_world_probe","action":"none","reason":"..."}'
+        'or {"wake_verdict":"valuable","target_branch":"unhandled_world","action":"solidify_skill","node_name":"...","parent":"awake_own","when":{"event":"...","match":{...}},"do":{"skill":"...","args":{}},"about":"..."}\n'
+        f'or {{"wake_verdict":"valuable","target_branch":"active_idle","action":"solidify_branch","node_name":"...","parent":"{primary_mod}","tags":["world","explore","..."],"decorator":{{"refractory":600.0}},"when":{{"all":[{{"event":"world.idle"}},{{"drive_gte":1.05}}]}},"do":{{"wake":"Explore ..."}},"about":"..."}}\n'
+        'or {"wake_verdict":"valuable","target_branch":"active_idle","action":"none","reason":"one-off task completed with no recurring branch needed"}'
     )
 
 
@@ -672,3 +1044,296 @@ def build_split_counterexample_prompt(
         'counterexample event and does NOT match the positive event. Example:\n'
         '{"discriminating_when": {"event": "world.ping", "match": {"severity": "critical"}}}'
     )
+
+
+# ── Settlement prompt, absorb-plan gate, counterexample split plan, dead-leaf selection ──
+
+ABSORB_DO_KINDS: tuple[str, ...] = ("skill", "nothing", "inject")
+_SETTLEMENT_MAX_STR = 400
+_SETTLEMENT_MAX_ITEMS = 40
+_SETTLEMENT_MAX_LEAVES = 80
+
+
+def _clip_for_prompt(obj: Any, depth: int = 0) -> Any:
+    if isinstance(obj, str):
+        return obj if len(obj) <= _SETTLEMENT_MAX_STR else obj[:_SETTLEMENT_MAX_STR] + "..."
+    if depth >= 6:
+        return None if isinstance(obj, (dict, list, tuple, set)) else obj
+    if isinstance(obj, dict):
+        return {str(k): _clip_for_prompt(v, depth + 1) for k, v in list(obj.items())[:_SETTLEMENT_MAX_ITEMS]}
+    if isinstance(obj, (list, tuple, set)):
+        return [_clip_for_prompt(v, depth + 1) for v in list(obj)[:_SETTLEMENT_MAX_ITEMS]]
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    return str(obj)[:_SETTLEMENT_MAX_STR]
+
+
+def _first_present(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in item and item[key] is not None:
+            return item[key]
+    return None
+
+
+def _do_kind(do: Any) -> str:
+    if not isinstance(do, dict):
+        return ""
+    for kind in ("wake", "skill", "inject", "nothing", "body", "remind", "stop"):
+        if kind in do:
+            if kind == "skill" and isinstance(do.get("skill"), str):
+                return f"skill:{do['skill']}"
+            return kind
+    return next(iter(do), "")
+
+
+def build_blank_settlement_prompt(
+    settled_items: list[dict[str, Any]],
+    existing_soft: list[dict[str, Any]],
+) -> str:
+    """Build the settlement prompt for settled wakes. Each item is projected onto three fields
+    and nothing else: `x` (the trigger event; key `trigger_event` or `x`), `a` (the action verbs;
+    `verbs`, `actions` or `a`) and `tau` (the world consequences; `consequences` or `tau`), plus
+    `episode_id` and `branch` as labels. Any other key a caller leaves on an item (persona, soul,
+    messages, history, memory) is dropped here, so the prompt cannot carry cognitive context.
+    Soft leaves enter as a name/parent/when/action-kind summary only.
+
+    The reply asked for is a binary objective `gain` per wake and an optional reversible absorb
+    plan (`skill` / `nothing` / `inject`). The Gate 0 sentence in the prompt is an instruction to
+    the model, not an enforcement: run every returned plan through `check_absorb_plan`."""
+    items: list[dict[str, Any]] = []
+    for raw in settled_items or ():
+        if not isinstance(raw, dict):
+            continue
+        items.append({
+            "episode_id": raw.get("episode_id"),
+            "branch": str(raw.get("branch") or ""),
+            "x": _clip_for_prompt(_first_present(raw, ("trigger_event", "x")) or {}),
+            "a": _clip_for_prompt(_first_present(raw, ("verbs", "actions", "a")) or []),
+            "tau": _clip_for_prompt(_first_present(raw, ("consequences", "tau")) or {}),
+        })
+    leaves: list[dict[str, Any]] = []
+    omitted = 0
+    for node in existing_soft or ():
+        if not isinstance(node, dict) or not node.get("name"):
+            continue
+        if node.get("kind") not in (None, "leaf") or not bool(node.get("enabled", True)):
+            continue
+        if node.get("invariant") not in (None, "soft"):
+            continue
+        if len(leaves) >= _SETTLEMENT_MAX_LEAVES:
+            omitted += 1
+            continue
+        leaves.append({
+            "name": str(node["name"]),
+            "parent": node.get("parent"),
+            "when": _clip_for_prompt(node.get("when")),
+            "do": _do_kind(node.get("do")),
+        })
+    omitted_line = f" (+{omitted} more not shown)" if omitted else ""
+    return (
+        "You are an objective settlement pass over a Behavior Tree. You have no persona and no\n"
+        "conversation history. For each settled wake below you are given exactly three things:\n"
+        "x = the event that triggered the wake, a = the action verbs the wake performed,\n"
+        "tau = the world consequences recorded after it. Judge from these alone.\n"
+        "1. gain (0 or 1). Output 1 only when tau shows an objective consequence of the actions in a:\n"
+        "   another party responded to them, a tracked state advanced, or something they produced was\n"
+        "   used. Output 0 when tau is empty, when it shows nothing caused by a, or when a did nothing.\n"
+        "   Do not infer intent and do not reward effort.\n"
+        "2. absorb (optional). If this class of x will recur and can be handled without a model, give\n"
+        "   ONE reversible zero-model leaf for it, otherwise null:\n"
+        "   - gain 1: do = {\"skill\": \"<registered skill>\", \"args\": {...}} that repeats the useful\n"
+        "     handling, or {\"inject\": {\"text\": \"<one operational rule>\"}};\n"
+        "   - gain 0 on routine x: do = {\"nothing\": true}.\n"
+        "   Gate 0: never propose a leaf whose action deletes, sends, publishes, pays or is otherwise\n"
+        "   irreversible. Such x stays on wake: absorb = null.\n"
+        "   `when` is a valid Format-8 condition with a specific constraint (never always, empty or\n"
+        "   place-only), built from generalizable fields: no IDs, timestamps, UUIDs, hashes or\n"
+        "   absolute paths. It never matches owner messages or evolution.* events and does not\n"
+        "   duplicate an existing soft leaf.\n"
+        f"Existing soft leaves{omitted_line}: {json.dumps(leaves, ensure_ascii=False)}\n"
+        f"Settled wakes: {json.dumps(items, ensure_ascii=False)}\n"
+        "Return ONLY one compact JSON object, one entry per wake, e.g.:\n"
+        '{"settlements":[{"episode_id":1,"gain":0,"absorb":null},'
+        '{"episode_id":2,"gain":1,"absorb":{"node_name":"...","parent":"awake_own",'
+        '"when":{"event":"...","match":{}},"do":{"skill":"...","args":{}},"about":"..."}}]}'
+    )
+
+
+def check_absorb_plan(
+    plan: Any,
+    *,
+    effects: Iterable[str] | str | None = None,
+    skill_row: dict[str, Any] | None = None,
+    places: Iterable[str] = (),
+) -> tuple[bool, str]:
+    """Deterministic gate for an absorb plan returned by the settlement pass. Accepts only a
+    `skill` / `nothing` / `inject` action whose declared effects pass Gate 0 and whose `when` is
+    a valid, specific, generalizable condition that matches none of the safety sentinels (owner
+    messages, owner room speech, `evolution.*`, protected events).
+
+    Gate 0 here reads declared effect tokens (`effects`, `skill_row`, `do`) by literal name. It
+    does not inspect what a skill program does; that is the execution-time gate's job."""
+    if not isinstance(plan, dict):
+        return False, "absorb plan is not an object"
+    do = plan.get("do")
+    if not isinstance(do, dict) or not do:
+        return False, "absorb plan has no action"
+    kinds = [k for k in ABSORB_DO_KINDS if k in do]
+    if len(kinds) != 1 or "wake" in do:
+        return False, "absorb action must be exactly one of skill, nothing, inject"
+    blocked_flag, blocked = check_irreversible_effects(do, effects=effects, skill_row=skill_row)
+    if blocked_flag:
+        return False, f"gate0: irreversible effect {', '.join(blocked)}"
+    when = plan.get("when")
+    try:
+        checked = check_condition(when)
+    except ValueError as exc:
+        return False, f"invalid_condition: {exc}"
+    if not has_specific_constraint(checked):
+        return False, "when has no specific constraint"
+    if not validate_generalizable_predicate(checked):
+        return False, "when uses a non-generalizable literal"
+    ok, why = replay_predicate_check(checked, negative_examples=build_negative_sentinel_views(places))
+    if not ok:
+        return False, why
+    return True, "ok"
+
+
+def plan_counterexample_split(
+    leaf_node: dict[str, Any],
+    positive_event: dict[str, Any],
+    counterexample_event: dict[str, Any],
+    *,
+    discriminating_when: dict[str, Any] | None = None,
+) -> SplitPlan:
+    """Plan the in-place split of a zero-model leaf that handled `positive_event` and failed on
+    `counterexample_event`. With `phi` the leaf's own `when` and `psi` the discriminating
+    predicate (given, or inferred from the two events), the plan is
+    `keep_when = phi and not psi` and `exception_when = phi and psi`.
+
+    It is returned with `ok=True` only after replay with the tree's own evaluator shows the
+    positive event inside `keep_when` and outside `exception_when`, and the counterexample the
+    other way round. `psi` is refused when it carries a one-off literal (id, timestamp, UUID,
+    hash, absolute path): such a split would only ever match the one event it was cut from."""
+
+    def refuse(reason: str, psi: dict[str, Any] | None = None) -> SplitPlan:
+        return SplitPlan(False, psi, None, None, reason)
+
+    if not isinstance(leaf_node, dict) or not isinstance(leaf_node.get("when"), dict):
+        return refuse("leaf has no condition")
+    do = leaf_node.get("do")
+    if not isinstance(do, dict) or "wake" in do:
+        return refuse("leaf is not a zero-model leaf")
+    try:
+        phi = check_condition(leaf_node["when"])
+    except ValueError as exc:
+        return refuse(f"invalid leaf condition: {exc}")
+    raw_psi = discriminating_when
+    if raw_psi is None:
+        raw_psi = infer_discriminating_predicate(positive_event, counterexample_event)
+    if not isinstance(raw_psi, dict) or not raw_psi:
+        return refuse("no generalizable discriminating predicate separates the two events")
+    try:
+        psi = check_condition(raw_psi)
+    except ValueError as exc:
+        return refuse(f"invalid discriminating predicate: {exc}")
+    if not validate_generalizable_predicate(psi):
+        return refuse("discriminating predicate uses a non-generalizable literal", psi)
+    try:
+        keep_when = check_condition({"all": [phi, {"not": psi}]})
+        exception_when = check_condition({"all": [phi, psi]})
+    except ValueError as exc:
+        return refuse(f"split condition is not valid: {exc}", psi)
+    for cond, inside, outside, label in (
+        (phi, [positive_event, counterexample_event], [], "leaf condition"),
+        (keep_when, [positive_event], [counterexample_event], "keep_when"),
+        (exception_when, [counterexample_event], [positive_event], "exception_when"),
+    ):
+        ok, why = replay_predicate_check(cond, positive_examples=inside, negative_examples=outside)
+        if not ok:
+            return refuse(f"{label}: {why}", psi)
+    return SplitPlan(True, psi, keep_when, exception_when, "ok")
+
+
+def _number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
+
+
+def _evidence_weight(dynamics_state: dict[str, Any] | None, name: str) -> tuple[float | None, float | None]:
+    """`(weight, at)` as last written by a real outcome. This is the stored anchor, not the
+    weight after spontaneous recovery: a silent leaf's recovered weight climbs back to baseline
+    on its own, the stored one moves only when the leaf fires or is reinforced again."""
+    if not isinstance(dynamics_state, dict):
+        return None, None
+    states = dynamics_state.get("states") if isinstance(dynamics_state.get("states"), dict) else dynamics_state
+    row = states.get(name)
+    if isinstance(row, dict):
+        return _number(row.get("slow_weight")), _number(row.get("updated_at"))
+    if row is not None and not isinstance(row, (int, float, bool)):
+        return _number(getattr(row, "slow_weight", None)), _number(getattr(row, "updated_at", None))
+    return _number(row), None
+
+
+def select_prunable_soft_leaves(
+    nodes: Sequence[dict[str, Any]],
+    *,
+    dynamics_state: dict[str, Any] | None,
+    leaf_usage: dict[str, dict[str, Any]] | None,
+    now: float,
+    idle_ttl_s: float = 86400.0,
+    min_weight: float = 0.25,
+) -> list[str]:
+    """Names of soft leaves that are dead, most stale first.
+
+    A leaf is dead when it has been idle for `idle_ttl_s` (no hit since, or never hit and known
+    to be at least that old) and one of these holds:
+      - it never matched anything (`uses == 0`);
+      - its executions mostly failed (`done / (done + failed) < DEMOTE_RATE` over at least
+        `DEMOTE_USES` outcomes);
+      - the weight its last real outcome left behind is below `min_weight`.
+    The weight read is the stored one (`dynamics_state`, the `tree-dynamics.json` snapshot or its
+    `states` mapping). Reading the recovered weight instead lets a branch that woke for nothing
+    go quiet, drift back to baseline and stay in the tree for good.
+
+    A leaf that is idle but was useful (hits, outcomes fine, weight fine) is kept: rare is not
+    dead. Never returned: hard nodes, seed nodes, owner-authored nodes, selectors, disabled
+    leaves, and leaves whose age cannot be established from `leaf_usage` (`last`, else
+    `created`), the node's `origin.at` or the dynamics row."""
+    usage = leaf_usage if isinstance(leaf_usage, dict) else {}
+    ttl = max(0.0, float(idle_ttl_s))
+    picked: list[tuple[float, str]] = []
+    for node in nodes or ():
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("name") or "")
+        if not name or name == "root" or name in T_MIN_HARD_NODES or name in SEED_NODE_NAMES:
+            continue
+        if node.get("invariant") != "soft" or node.get("kind") != "leaf":
+            continue
+        origin = node.get("origin") if isinstance(node.get("origin"), dict) else {}
+        if origin.get("by") == "owner" or node.get("authority") == "owner":
+            continue
+        if not bool(node.get("enabled", True)):
+            continue
+        row = usage.get(name) if isinstance(usage.get(name), dict) else {}
+        uses = int(_number(row.get("uses")) or _number(node.get("uses")) or 0)
+        done = int(_number(row.get("done")) or 0)
+        failed = int(_number(row.get("failed")) or 0)
+        weight, weight_at = _evidence_weight(dynamics_state, name)
+        last = _number(row.get("last")) or _number(node.get("last"))
+        if not last or last <= 0:
+            last = None
+        born = _number(row.get("created")) or _number(origin.get("at")) or weight_at
+        seen = max(t for t in (last, born, 0.0) if t is not None)
+        if seen <= 0.0 or float(now) - seen < ttl:
+            continue
+        never_hit = uses == 0 and last is None
+        outcomes = done + failed
+        mostly_failed = outcomes >= DEMOTE_USES and done / outcomes < DEMOTE_RATE
+        low_evidence = weight is not None and weight < float(min_weight)
+        if never_hit or mostly_failed or low_evidence:
+            picked.append((seen, name))
+    picked.sort()
+    return [name for _seen, name in picked]

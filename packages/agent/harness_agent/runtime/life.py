@@ -3785,6 +3785,7 @@ class Life(
                     # Taken and running are one step: a job is never in neither list while it lives.
                     waiting.remove(job)
                     job.started = self.clock()
+                    self._stamp_wake_dispatch(job)
                     self.current[chat] = job
                     self.chats.notify(None if chat == MAINTENANCE else chat)
                     return job
