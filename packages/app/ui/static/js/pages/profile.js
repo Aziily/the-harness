@@ -31,7 +31,7 @@ export async function draw(ctx) {
     globalLlm = (appStatus && appStatus.llm) || {}
     const mine = ctx.value('agent.model') || ''
     const chosen = modelsList.find((m) => m.id === mine)
-    const globalEntry = modelsList.find((m) => m.id === globalLlm.id) || (globalLlm.model ? globalLlm : null)
+    const globalEntry = models.resolveDefaultEntry(modelsList, { llm: globalLlm })
     const effectiveEntry = chosen || globalEntry
     const effEffort = models.resolveEffectiveEffort({
         modelEntry: effectiveEntry,
@@ -180,10 +180,10 @@ export function wire(ctx, pane) {
     }
     const btn = pane.querySelector('[data-own-model]')
     if (btn) {
-        const defaultLabel = globalLlm.model ? models.modelLabel(globalLlm) : tt('未配置', 'Not set')
+        const defaultLabel = models.modelLabel(models.resolveDefaultEntry(modelsList, { llm: globalLlm })) || tt('未配置', 'Not set')
         const resolveEffectiveEntry = (modelId) => {
             const chosen = modelId ? modelsList.find((m) => m.id === modelId) : null
-            const globalEntry = modelsList.find((m) => m.id === globalLlm.id) || (globalLlm.model ? globalLlm : null)
+            const globalEntry = models.resolveDefaultEntry(modelsList, { llm: globalLlm })
             return chosen || globalEntry
         }
         const getMenuState = () => {

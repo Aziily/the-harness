@@ -168,7 +168,7 @@ export async function openBotWizard(app, {
     const catalog = (catalogRaw && catalogRaw.proactive_modes) ? catalogRaw : FALLBACK_CATALOG
     let allModels = (gotModels && gotModels.models) || []
     const llm = (appStatus && appStatus.llm) || {}
-    const defaultModelLabel = llm.model ? models.modelLabel(llm) : tt('未配置', 'Not set')
+    const defaultModelLabel = models.modelLabel(models.resolveDefaultEntry(allModels, { llm })) || tt('未配置', 'Not set')
     const elsewhereFound = (elsewhereRaw && elsewhereRaw.found) || (found && found.elsewhere) || []
     const existingIdentities = Array.isArray(app.identities) ? app.identities : []
     const canClone = !isOnboarding && existingIdentities.length > 0
@@ -240,7 +240,7 @@ export async function openBotWizard(app, {
     const stepBar = (pageIdx) => steps(stepNames(), isOnboarding ? pageIdx + 1 : pageIdx)
 
     const effectiveModel = () => {
-        if (!draft.modelId) return llm
+        if (!draft.modelId) return models.resolveDefaultEntry(allModels, { llm })
         return allModels.find((m) => m.id === draft.modelId) || { provider: draft.modelId }
     }
     const isAcpSelection = () => models.isAgent(effectiveModel()) || (!draft.modelId && String((found && found.chosenProvider) || '').startsWith('acp:'))

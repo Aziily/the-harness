@@ -528,3 +528,16 @@ test('Ghost Bot Optimize modal uses shared SSOT endpoint, accessible icon-first 
     const optCss = appCss.slice(optStart)
     assert.doesNotMatch(optCss, /#[0-9a-fA-F]{3,8}\b/, 'Optimize modal CSS must use semantic tokens with zero hardcoded hex colors')
 })
+
+test('unavailable global fallback is not an effective model, even if catalogued', () => {
+    const fallback = { id: 'fallback', provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash', ready: false }
+    const explicit = { id: 'local', provider: 'ollama', model: 'local-model' }
+    const list = [fallback, explicit]
+    const status = { llm: fallback }
+    assert.equal(resolveDefaultEntry([], status), null)
+    assert.equal(resolveDefaultEntry(list, status), null)
+    assert.equal(resolveDefaultEntry(list, status, 'local'), explicit)
+    assert.equal(resolveChatModel(list, status, { chatModel: 'local' }), explicit)
+    assert.equal(resolveDefaultEntry(list, { llm: { ...fallback, ready: true } }), fallback)
+    assert.equal(resolveDefaultEntry(list, { llm: { ...fallback, ready: undefined } }), fallback)
+})
