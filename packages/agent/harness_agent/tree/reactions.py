@@ -4881,6 +4881,280 @@ class Tree:
 
     # ── Canonical Standard Behavior Tree Evaluator (Single-Root, Zero Dialects) ──
 
+    def _modulated_child_rank_key(
+        self,
+        node: dict[str, Any],
+        view: dict,
+        *,
+        ev_kind: str,
+        now: float,
+        loops: Sequence[Any],
+        eval_when: Callable[[dict, dict], bool] | None,
+        accept: Callable[[dict], bool] | None,
+        running: set[str],
+        in_modulated: bool,
+        modulated_gamma: float | None,
+        call_stack: set[str],
+    ) -> tuple[int, int]:
+        """Compute `(specificity_rank, absorber_rank)` for a child of a modulated selector.
+
+        Resolves the leaf/path that `node` will actually select for `(view, now)` without side
+        effects (honoring ordered first-match, nested modulated ranking, sequence/parallel
+        composition, subtree delegation, decorators, and enabled/stage/when/cooldown/refractory/
+        gamma/accept gates), and propagates event specificity (`_names_event`) and pure silence-
+        absorber status (`_is_silence_absorber`) from that winning path.
+        """
+        def _rank_key_from_probe(pres: tuple[str, bool, bool, bool, bool]) -> tuple[int, int]:
+            outcome, named, is_silence, has_action, blocked_named = pres
+            if outcome == "match":
+                return (0 if named else 1, 0 if (has_action and is_silence) else 1)
+            if outcome == "blocked":
+                # Preserve event specificity so temporal/gamma-blocked branches still get tried
+                # ahead of generic fallbacks (recording `cooldown_blocked_out`), without ever
+                # earning the silence-absorber tier.
+                return (0 if blocked_named else 1, 1)
+            return (1, 1)
+
+        def _probe(
+            cur: dict[str, Any],
+            *,
+            parent_named: bool,
+            cur_in_mod: bool,
+            cur_gamma: float | None,
+            stack: frozenset[str],
+        ) -> tuple[str, bool, bool, bool, bool]:
+            cname = cur["name"]
+            if not cur.get("enabled", True):
+                return ("miss", False, False, False, False)
+            if cur.get("invariant") != "hard" and str(cur.get("stage") or "active").strip().lower() in (
+                "proposed",
+                "shadow",
+            ):
+                return ("miss", False, False, False, False)
+
+            dec = cur.get("decorator") if isinstance(cur.get("decorator"), dict) else {}
+            scope_key = self._cooldown_scope(view, cur)
+
+            def _check_when() -> bool:
+                if eval_when is not None:
+                    return bool(eval_when(cur, view))
+                if self._signal_index.has_drive_gte.get(cname):
+                    return holds(cur["when"], {**view, "_dynamics": self.dynamics, "_node": cur})
+                return holds(cur["when"], view)
+
+            own_named = bool(ev_kind) and _names_event(cur.get("when"), ev_kind)
+            path_named = parent_named or own_named
+
+            if dec.get("cooldown"):
+                last_at = self._cooldowns.get((cname, scope_key))
+                if last_at is not None and (now - last_at) < float(dec["cooldown"]):
+                    if _check_when() and (accept is None or cur.get("do") is None or accept(cur)):
+                        return ("blocked", False, False, False, path_named)
+                    return ("miss", False, False, False, False)
+
+            if dec.get("refractory") and cur.get("invariant") != "hard":
+                if _exact_recovery_drive(self.dynamics, cur, now=now, loops=loops) < REFRACTORY_THRESHOLD - _DRIVE_EPS:
+                    if _check_when() and (accept is None or cur.get("do") is None or accept(cur)):
+                        return ("blocked", False, False, False, path_named)
+                    return ("miss", False, False, False, False)
+
+            if not _check_when():
+                if dec.get("inverter") or dec.get("force_success"):
+                    return ("match", False, False, False, False)
+                return ("miss", False, False, False, False)
+
+            node_do = cur.get("do")
+            if cur_in_mod and isinstance(node_do, dict) and "wake" in node_do:
+                eff_gamma = self.dispatcher.current_gamma(now) if cur_gamma is None else cur_gamma
+                if eff_gamma is not None and not self.dispatcher.allows_modulated_leaf(
+                    cur,
+                    now=now,
+                    loops=loops,
+                    gamma=eff_gamma,
+                ):
+                    if accept is None or accept(cur):
+                        return ("blocked", False, False, False, path_named)
+                    return ("miss", False, False, False, False)
+
+            def _apply_post(
+                outcome: str,
+                named: bool,
+                silence: bool,
+                has_action: bool,
+                blocked_named: bool,
+            ) -> tuple[str, bool, bool, bool, bool]:
+                if dec.get("inverter"):
+                    if outcome == "match":
+                        return ("miss", False, False, False, False)
+                    return ("match", False, False, False, False)
+                if dec.get("force_success") and outcome != "match":
+                    return ("match", False, False, False, blocked_named)
+                return (outcome, named, silence, has_action, blocked_named)
+
+            if dec.get("subtree"):
+                target_name = str(dec["subtree"])
+                target = self._by_name.get(target_name)
+                if target is None or target_name in stack:
+                    return _apply_post("miss", False, False, False, False)
+                sub_res = _probe(
+                    target,
+                    parent_named=path_named,
+                    cur_in_mod=cur_in_mod,
+                    cur_gamma=cur_gamma,
+                    stack=stack | {target_name},
+                )
+                return _apply_post(*sub_res)
+
+            kids = self._children.get(cname, ())
+            kind = _infer_kind(cur, has_children=bool(kids))
+
+            if kind == "selector" and kids:
+                sub_cands = (
+                    list(kids)
+                    if eval_when is not None
+                    else self._signal_index.candidate_children(cname, view, running=running)
+                )
+                sub_is_mod = (
+                    cur.get("invariant") != "hard"
+                    and str(cur.get("selection") or "ordered").strip().lower() == "modulated"
+                )
+                next_in_mod = cur_in_mod or sub_is_mod
+                next_gamma = cur_gamma
+                if sub_is_mod:
+                    if next_gamma is None:
+                        next_gamma = self.dispatcher.current_gamma(now)
+                    if sub_cands:
+                        sub_ranked, _ = self.dynamics.rank_children(cname, sub_cands, now=now, loops=loops)
+                        sub_probes = [
+                            _probe(
+                                ch,
+                                parent_named=False,
+                                cur_in_mod=next_in_mod,
+                                cur_gamma=next_gamma,
+                                stack=stack,
+                            )
+                            for ch in sub_ranked
+                        ]
+                        sub_probes.sort(key=_rank_key_from_probe)
+                        any_blocked = False
+                        blocked_named = False
+                        for pres in sub_probes:
+                            if pres[0] == "match":
+                                return _apply_post(
+                                    pres[0],
+                                    path_named or pres[1],
+                                    pres[2],
+                                    pres[3],
+                                    pres[4],
+                                )
+                            if pres[0] == "blocked":
+                                any_blocked = True
+                                blocked_named = blocked_named or path_named or pres[4]
+                        if node_do is not None and (accept is None or accept(cur)):
+                            return _apply_post("match", path_named, _is_silence_absorber(node_do), True, False)
+                        if any_blocked:
+                            return _apply_post("blocked", False, False, False, blocked_named)
+                        return _apply_post("miss", False, False, False, False)
+                any_blocked = False
+                blocked_named = False
+                for ch in sub_cands:
+                    pres = _probe(
+                        ch,
+                        parent_named=path_named,
+                        cur_in_mod=next_in_mod,
+                        cur_gamma=next_gamma,
+                        stack=stack,
+                    )
+                    if pres[0] == "match":
+                        return _apply_post(*pres)
+                    if pres[0] == "blocked":
+                        any_blocked = True
+                        blocked_named = blocked_named or pres[4]
+                if node_do is not None and (accept is None or accept(cur)):
+                    return _apply_post("match", path_named, _is_silence_absorber(node_do), True, False)
+                if any_blocked:
+                    return _apply_post("blocked", False, False, False, blocked_named)
+                return _apply_post("miss", False, False, False, False)
+
+            if kind == "sequence" and kids:
+                seq_named = path_named
+                seq_has_action = False
+                seq_all_silence = True
+                for ch in kids:
+                    pres = _probe(
+                        ch,
+                        parent_named=path_named,
+                        cur_in_mod=cur_in_mod,
+                        cur_gamma=cur_gamma,
+                        stack=stack,
+                    )
+                    if pres[0] != "match":
+                        if pres[0] == "blocked":
+                            return _apply_post("blocked", False, False, False, seq_named or pres[4])
+                        return _apply_post("miss", False, False, False, False)
+                    seq_named = seq_named or pres[1]
+                    if pres[3]:
+                        seq_has_action = True
+                        if not pres[2]:
+                            seq_all_silence = False
+                return _apply_post("match", seq_named, seq_has_action and seq_all_silence, seq_has_action, False)
+
+            if kind == "parallel" and kids:
+                policy = str(cur.get("policy") or "collect").lower()
+                eval_kids = (
+                    self._signal_index.candidate_children(cname, view, running=running)
+                    if (policy == "collect" and eval_when is None)
+                    else kids
+                )
+                matched_children: list[tuple[str, bool, bool, bool, bool]] = []
+                any_failed = False
+                any_blocked = False
+                blocked_named = False
+                for ch in eval_kids:
+                    pres = _probe(
+                        ch,
+                        parent_named=path_named,
+                        cur_in_mod=cur_in_mod,
+                        cur_gamma=cur_gamma,
+                        stack=stack,
+                    )
+                    if pres[0] == "match":
+                        matched_children.append(pres)
+                    else:
+                        any_failed = True
+                        if pres[0] == "blocked":
+                            any_blocked = True
+                            blocked_named = blocked_named or pres[4]
+                succeeded = (not any_failed and bool(eval_kids)) if policy == "all" else bool(matched_children)
+                if not succeeded:
+                    if any_blocked:
+                        return _apply_post("blocked", False, False, False, path_named or blocked_named)
+                    return _apply_post("miss", False, False, False, False)
+                par_named = path_named or any(p[1] for p in matched_children)
+                par_has_action = any(p[3] for p in matched_children)
+                par_silence = par_has_action and all(p[2] for p in matched_children if p[3])
+                return _apply_post("match", par_named, par_silence, par_has_action, False)
+
+            if node_do is None:
+                parent_node = self._by_name.get(cur.get("parent")) if cur.get("parent") else None
+                parent_kind = _infer_kind(parent_node, True) if parent_node else "selector"
+                if parent_kind == "sequence" and kind == "leaf":
+                    return _apply_post("match", path_named, False, False, False)
+                return _apply_post("miss", False, False, False, False)
+            if accept is not None and not accept(cur):
+                return _apply_post("miss", False, False, False, False)
+            return _apply_post("match", path_named, _is_silence_absorber(node_do), True, False)
+
+        return _rank_key_from_probe(
+            _probe(
+                node,
+                parent_named=False,
+                cur_in_mod=in_modulated,
+                cur_gamma=modulated_gamma,
+                stack=frozenset(call_stack),
+            )
+        )
+
     def _eval_node(
         self,
         node: dict[str, Any],
@@ -5093,9 +5367,18 @@ class Tree:
                         ev_kind = str(ev.get("kind") or "") if ev else ""
                         ranked = sorted(
                             ranked,
-                            key=lambda c: (
-                                0 if (ev_kind and _names_event(c.get("when"), ev_kind)) else 1,
-                                0 if _is_silence_absorber(c.get("do")) else 1,
+                            key=lambda c: self._modulated_child_rank_key(
+                                c,
+                                view,
+                                ev_kind=ev_kind,
+                                now=now,
+                                loops=loops,
+                                eval_when=eval_when,
+                                accept=accept,
+                                running=running,
+                                in_modulated=child_in_mod,
+                                modulated_gamma=child_gamma,
+                                call_stack=call_stack,
                             ),
                         )
                         cand_kids = ranked
