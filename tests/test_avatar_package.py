@@ -16,6 +16,17 @@ from test_avatar_protocol import (  # noqa: E402,F401
     ProtocolTargetsAndGuardsTests,
     SchemaFilesTests,
 )
+from test_embodiment_kernel import (  # noqa: E402,F401
+    TestBoundAssetCarrierAndSvgSecurity,
+    TestEd25519AndIdentityCertificate,
+    TestEmbodimentPurityGuards,
+    TestProceduralCarrierAndManifest,
+    TestReversibleAttachmentAlgebraAndOpenObjects,
+)
+from test_embodiment_projection import (  # noqa: E402,F401
+    ProjectionContractTests,
+    PythonNodeParityTests,
+)
 
 
 if __name__ == "__main__":

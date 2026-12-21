@@ -85,6 +85,7 @@ CORE_TESTS: tuple[str, ...] = (
     "test_ui_plugin_hooks",
     "test_error_traceback_and_none_content",
     "test_avatar_package",
+    "test_v2_m2_integration",
 )
 
 AGENT_CONTRACT_TESTS: tuple[str, ...] = (
@@ -233,6 +234,7 @@ AGENT_PYTHONPATH_PARTS: tuple[str, ...] = (
     "src",
     "packages/agent",
     "packages/app",
+    "packages/avatar",
     "packages/external-agents",
     "packages/workspace",
     "tests",
