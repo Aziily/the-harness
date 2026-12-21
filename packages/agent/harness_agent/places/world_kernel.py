@@ -282,19 +282,26 @@ class WorldKernel:
                 valid_prefix = next_offset
             offset = next_offset
         if valid_prefix < len(raw_bytes) and self.state_path is not None:
-            with file_lock(self.state_path.with_name(self.state_path.name + ".lock")):
-                with open(self.trajectory_path, "r+b") as out:
-                    out.truncate(valid_prefix)
-                    out.flush()
-                    try:
-                        os.fsync(out.fileno())
-                    except OSError:
-                        pass
+            # The caller holds the state lock: `max_version` is still the snapshot on disk.
+            with open(self.trajectory_path, "r+b") as out:
+                out.truncate(valid_prefix)
+                out.flush()
+                try:
+                    os.fsync(out.fileno())
+                except OSError:
+                    pass
         return [by_seq[seq] for seq in sorted(by_seq)]
 
     def _load(self) -> None:
         if self.state_path is None or not self.state_path.is_file():
             return
+        # Snapshot and trajectory are read as one pair, under the lock every commit holds from
+        # its trajectory append to its snapshot write. Read apart, a row another kernel is
+        # committing looks like an orphan tail beyond the snapshot, and healing it deletes it.
+        with file_lock(self.state_path.with_name(self.state_path.name + ".lock")):
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         try:
             raw = json.loads(atomic_read_text(self.state_path))
             if not isinstance(raw, dict) or raw.get("schema") != self.SCHEMA:

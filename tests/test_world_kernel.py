@@ -1229,6 +1229,80 @@ class PersistenceTests(unittest.TestCase):
         self.assertTrue(no_file.trajectory_since(6)["truncated"])
         self.assertFalse(no_file.trajectory_since(7)["truncated"])
 
+    def test_a_load_during_another_kernels_commit_never_drops_the_committed_wave(self):
+        # A second kernel opens the same state while the first is between "trajectory row
+        # appended" and "snapshot written". The loader must read snapshot and trajectory as one
+        # pair: judged against the older snapshot, the row being committed looks like an orphan
+        # tail, and healing it would delete a wave the writer goes on to commit.
+        writer_kernel, clock = kernel(self.path)
+        make(writer_kernel, "ann", vis=(PUBLIC_VIS,))
+        make(writer_kernel, "doc", owner="ann", vis=(PUBLIC_VIS,), payload={"n": 0})
+        for idx in (1, 2, 3):
+            clock.now += 1.0
+            self.assertTrue(writer_kernel.write_entity("doc", actor_id="ann", payload={"n": idx})["ok"])
+        base_version = writer_kernel.version
+
+        row_appended = threading.Event()
+        loader_at_lock = threading.Event()
+        release_writer = threading.Event()
+        outcome: dict[str, object] = {}
+        real_atomic_write = wk.atomic_write
+        real_file_lock = wk.file_lock
+
+        def paused_atomic_write(path, text, *args, **kwargs):
+            if threading.current_thread() is writer:
+                row_appended.set()
+                release_writer.wait(10)
+            return real_atomic_write(path, text, *args, **kwargs)
+
+        def observed_file_lock(path, *args, **kwargs):
+            if threading.current_thread() is loader:
+                loader_at_lock.set()
+            return real_file_lock(path, *args, **kwargs)
+
+        def write() -> None:
+            clock.now += 1.0
+            outcome["write"] = writer_kernel.write_entity("doc", actor_id="ann", payload={"n": "committed"})
+
+        def load() -> None:
+            try:
+                outcome["loaded"] = WorldKernel(self.path, clock=clock)
+            except BaseException as exc:  # reported by the assertions below
+                outcome["load_error"] = exc
+
+        writer = threading.Thread(target=write)
+        loader = threading.Thread(target=load)
+        with mock.patch.object(wk, "atomic_write", side_effect=paused_atomic_write), \
+                mock.patch.object(wk, "file_lock", side_effect=observed_file_lock):
+            writer.start()
+            self.assertTrue(row_appended.wait(10))
+            loader.start()
+            # The loader is now waiting for the lock the writer holds; whatever it read, it read before this.
+            self.assertTrue(loader_at_lock.wait(10))
+            release_writer.set()
+            writer.join(10)
+            loader.join(10)
+        self.assertFalse(writer.is_alive() or loader.is_alive())
+        self.assertNotIn("load_error", outcome)
+        self.assertTrue(outcome["write"]["ok"])
+        self.assertEqual(writer_kernel.version, base_version + 1)
+
+        rows = [
+            json.loads(line)
+            for line in writer_kernel.trajectory_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual([row["seq"] for row in rows], list(range(1, base_version + 2)))
+        # The loader saw one consistent pair: the committed wave, with its row.
+        loaded = outcome["loaded"]
+        self.assertEqual(loaded.version, base_version + 1)
+        self.assertEqual(loaded.trajectory_since(0), writer_kernel.trajectory_since(0))
+        reloaded = WorldKernel(self.path, clock=clock)
+        self.assertEqual(reloaded.get_entity("doc").payload["n"], "committed")
+        replay = reloaded.trajectory_since(0)
+        self.assertFalse(replay["truncated"])
+        self.assertEqual(replay, writer_kernel.trajectory_since(0))
+
 
 if __name__ == "__main__":
     unittest.main()
