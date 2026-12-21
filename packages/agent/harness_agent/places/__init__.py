@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import importlib
 
-_SUBMODULES = frozenset({"places", "chats", "commons", "channels", "feeds", "calendar", "showcase", "world_engine"})
+_SUBMODULES = frozenset({
+    "places",
+    "chats",
+    "commons",
+    "channels",
+    "feeds",
+    "calendar",
+    "showcase",
+    "world_engine",
+    "world_kernel",
+    "open_objects",
+})
 
 
 def __getattr__(name: str):
